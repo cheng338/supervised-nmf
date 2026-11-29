@@ -43,6 +43,7 @@ from sklearn.utils.validation import check_array, check_is_fitted
 from threadpoolctl import threadpool_info, threadpool_limits
 
 from ._completed_reuse import _ReuseUnavailable, _quiet_record
+from ._concurrency import ConcurrentOperationError, shared_state_guard, warning_state_guard
 from .classifier import NMFClassifier, _capture_projection
 
 _STUDY_LABEL_CONVERSION = NMFClassifier._labels_from_probabilities
@@ -54,7 +55,9 @@ from ._neighbors import _KNNQueryReuse, _has_euclidean_metric, _is_integer_index
 from ._search_diagnostics import screening_grid_diagnostics, mark_inactive_refinement
 from .decomposition import FeatureSPA
 from .screening import BinaryScreening
-from .validation import _validate_fixed_seed, _validate_threads, build_cv_folds, validate_metadata
+from .validation import (
+    _validate_cv_count, _validate_fixed_seed, _validate_threads, build_cv_folds, validate_metadata,
+)
 from .evaluation import (
     _check_transform_output,
     _diagnostics, _digest, _file_lock, _initialized_provenance, _jsonable, _nonconverged, _search_identity,
@@ -621,6 +624,8 @@ def _stored_training_representation(fitted, kind):
         declared_width = "missing" if width is missing else repr(width)
         detail = (f"shape={shape!r}, dtype={dtype}, n_samples_fit_={rows!r}, "
                   f"n_features_in_={declared_width}")
+    except ConcurrentOperationError:
+        raise
     except Exception as error:
         # A dependency can replace an attribute with a property or an opaque
         # exporter. Its read failure must also leave this fold uncommitted.
@@ -658,7 +663,7 @@ def _index_query_values(query):
         return query
     # sklearn handles sparse formats, nullable columns and numeric object arrays.
     # Each selected head emits its own conversion warnings on the original input.
-    with warnings.catch_warnings():
+    with warning_state_guard(), warnings.catch_warnings():
         warnings.simplefilter("ignore")
         return check_array(query, accept_sparse="csr", ensure_all_finite=False,
                            ensure_min_samples=0, ensure_min_features=0)
@@ -772,6 +777,8 @@ def _fold_order_eligible(configured, kind):
             return False
         template._validate_settings()
         return True
+    except ConcurrentOperationError:
+        raise
     except Exception:
         # Eligibility must not move an existing fit failure into preflight.
         return False
@@ -978,7 +985,7 @@ def _fit_neighbor_heads(knn_template, head_training_input, training_labels, neig
     models, fit_warnings = {}, {}
     for neighbors_count in neighbors:
         result = {"n_neighbors": neighbors_count, "fit_seconds": 0.0, "prediction_seconds": 0.0}
-        with warnings.catch_warnings(record=True) as caught:
+        with warning_state_guard(), warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             try:
                 classifier = clone(knn_template).set_params(n_neighbors=neighbors_count)
@@ -990,6 +997,8 @@ def _fit_neighbor_heads(knn_template, head_training_input, training_labels, neig
                 finally:
                     result["fit_seconds"] = time.perf_counter() - start
                 models[neighbors_count] = classifier
+            except ConcurrentOperationError:
+                raise
             except Exception as error:
                 result.update(status="failed", error_type=type(error).__name__, error=str(error))
         fit_warnings[neighbors_count] = list(caught)
@@ -1017,7 +1026,7 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
                       warnings=[])
         return
     try:
-        with warnings.catch_warnings(record=True) as caught:
+        with warning_state_guard(), warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             try:
                 fitted = clone(estimator).set_params(**clone(representation_parameters, safe=False))
@@ -1102,7 +1111,7 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
                 record["validation_representation_dtype"] = str(validation_values.dtype)
                 record["representation_shape"] = list(training_coordinates.shape)
                 record["status"] = "nonconverged" if _nonconverged(fitted, caught, projection) else "valid"
-            except _KNNTrainingStateCompatibilityError:
+            except (_KNNTrainingStateCompatibilityError, ConcurrentOperationError):
                 # Diagnostics can read the same unusable fitted state. Keep the
                 # original error on the failed attempt and its fold retryable.
                 fitted = None
@@ -1158,7 +1167,7 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
     for neighbors_count, classifier in models.items():
         result = record["neighbors"][str(neighbors_count)]
         shared_warnings = []
-        with warnings.catch_warnings(record=True) as caught:
+        with warning_state_guard(), warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             try:
                 threshold = fitted.decision_threshold_ if kind == "nmf" else None
@@ -1181,6 +1190,8 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
                 all_warnings = fit_warnings[neighbors_count] + list(caught) + shared_warnings
                 result.update(status="nonconverged" if _nonconverged(classifier, all_warnings) else "valid",
                               **_score_fields(scoring, score))
+            except ConcurrentOperationError:
+                raise
             except Exception as error:
                 result.update(status="failed", error_type=type(error).__name__, error=str(error))
         result["warnings"] = _warning_records(fit_warnings[neighbors_count] + list(caught) + shared_warnings)
@@ -1357,9 +1368,7 @@ def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=
     threads = _validate_threads(threads)
     seed = _validate_fixed_seed(seed)
     scoring = _validate_scoring(scoring)
-    if isinstance(cv, (bool, np.bool_)) or not isinstance(cv, Integral) or cv < 2:
-        raise ValueError("cv must be an integer >= 2.")
-    cv = int(cv)
+    cv = _validate_cv_count(cv)
     raw_y = y
     if _feature_names is None:
         _feature_names = _input_feature_names(X)
@@ -1511,7 +1520,10 @@ def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=
         try:
             if isinstance(screening_cache, _PersistentScreeningCache):
                 _preflight_statistics_receipts(directory, fingerprint, rep_groups, cv, screening_cache.store)
-            with (nullcontext() if _reuse_environment is not None else threadpool_limits(limits=threads)):
+            with ExitStack() as limits:
+                if _reuse_environment is None:
+                    limits.enter_context(shared_state_guard())
+                    limits.enter_context(threadpool_limits(limits=threads))
                 active_pools = threadpool_info()
                 if order["resolved"] == "fold":
                     schedule = ((key, group, ((fold, pair),))

@@ -8,6 +8,7 @@ from scipy.optimize import nnls
 from sklearn.base import BaseEstimator, ClassNamePrefixFeaturesOutMixin, TransformerMixin
 from sklearn.utils.validation import check_is_fitted
 
+from ._concurrency import warning_state_guard
 from ._feature_names import _check_input_features, _input_feature_names
 from .screening import _clear_fitted_attributes, _nonnegative_array
 from ._nnls import project_nnls
@@ -142,6 +143,11 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimato
         return options
 
     def fit(self, X, y=None):
+        # Norms of finite unnormalized columns can overflow and warn during selection.
+        with warning_state_guard():
+            return self._fit_anchors(X)
+
+    def _fit_anchors(self, X):
         _clear_fitted_attributes(self)
         self._projection_options()
         feature_names = _input_feature_names(X)
@@ -286,16 +292,19 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimato
         # Never overwrite the fitted basis. The guarded batched path falls
         # back to the public solver when numerical qualification fails.
         design = np.ascontiguousarray(self.components_.T)
-        if type(self) is FeatureSPA and type(self.projection_solver) is str and self.projection_solver == "qr" and type(self.components_) is np.ndarray:
+        # The parent process may receive joblib warnings while scheduling workers.
+        with warning_state_guard():
+            if type(self) is FeatureSPA and type(self.projection_solver) is str and self.projection_solver == "qr" and type(self.components_) is np.ndarray:
+                return project_rows(design, X, maxiter=self.nnls_max_iter,
+                    _qr_owner=self.components_, _qr_owned=design.flags.owndata,
+                    **self._projection_options())
             return project_rows(design, X, maxiter=self.nnls_max_iter,
-                _qr_owner=self.components_, _qr_owned=design.flags.owndata,
-                **self._projection_options())
-        return project_rows(design, X, maxiter=self.nnls_max_iter,
-                            **self._projection_options())
+                                **self._projection_options())
 
     def inverse_transform(self, W):
         check_is_fitted(self, "components_")
         W = _nonnegative_array(W)
         if W.shape[1] != self.n_components_:
             raise ValueError(f"W must have {self.n_components_} columns.")
-        return W @ self.components_
+        with warning_state_guard():
+            return W @ self.components_

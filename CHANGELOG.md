@@ -7,6 +7,25 @@ records retain their original scope.
 
 Release dates are GitHub publication dates in America/Indianapolis time.
 
+## 0.6.2 — 2026-11-29
+
+See the [release notes](docs/releases/release-0.6.2.md) for guidance on
+concurrent calls, fitted feature names and custom calibration folds.
+
+- Protect Python warning delivery and native numerical thread limits during
+  overlapping package calls. A caller can catch `supervised_nmf.ConcurrentOperationError`
+  and retry. KNN prediction checks whether the requested workers can run safely.
+- Add `NMFClassifier.get_feature_names_out()` for fitted SPA, CD and MU
+  coordinates. The classifier's standard transforms return NumPy arrays.
+- Identify the positive class for ranking metrics in evaluation summaries.
+  When the recorded fitted cutoff targets the other class, show its label and value.
+- Clarify fold-count errors in the public fold builder and all three calibration
+  searches. Document how to pass a reusable grouped partition through `folds=`.
+- Add a screened KNN baseline to the quick start and the scikit-learn
+  attribution for two identified passages to `THIRD_PARTY_NOTICES`.
+- Remove a shared KNN shortcut specific to Joblib 1.5.3, below the package's
+  existing minimum of 1.6.0.
+
 ## 0.6.1 — 2026-11-26
 
 See the [release notes](docs/releases/release-0.6.1.md) for upgrade guidance.

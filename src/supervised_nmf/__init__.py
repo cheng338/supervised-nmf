@@ -2,14 +2,15 @@
 
 import sys as _sys
 
+from ._concurrency import ConcurrentOperationError
 from .decomposition import FeatureSPA
 from .screening import BinaryScreening
 # Preserve numerical capability captures when the package is first imported.
 from . import _mu, _mu_rowwise
 
 __author__ = "Chang Cheng"
-__version__ = "0.6.1"
-__all__ = ["NMFClassifier", "FeatureSPA", "BinaryScreening"]
+__version__ = "0.6.2"
+__all__ = ["NMFClassifier", "FeatureSPA", "BinaryScreening", "ConcurrentOperationError"]
 
 
 def __getattr__(name):

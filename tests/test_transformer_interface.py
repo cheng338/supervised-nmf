@@ -7,6 +7,8 @@ import numpy as np
 import pytest
 from sklearn import config_context
 from sklearn.base import clone, is_classifier
+from sklearn.compose import ColumnTransformer
+from sklearn.exceptions import NotFittedError
 from sklearn.model_selection import StratifiedKFold, check_cv, cross_val_score
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
@@ -64,6 +66,9 @@ def test_fit_transform_uses_the_fitted_projection(binary_data, solver, classifie
     reference = clone(estimator).fit(X, y)
     transformed = estimator.fit_transform(X, y)
     assert isinstance(transformed, np.ndarray)
+    names = estimator.get_feature_names_out()
+    np.testing.assert_array_equal(names, ["nmfclassifier0", "nmfclassifier1"])
+    assert transformed.shape[1] == len(names)
     assert transformed.dtype == X.dtype == np.dtype("float64")
     np.testing.assert_allclose(transformed, reference.transform(X), rtol=2e-12, atol=2e-12)
     np.testing.assert_allclose(transformed, estimator.transform(X), rtol=2e-12, atol=2e-12)
@@ -125,10 +130,13 @@ def test_clone_pickle_and_projection_diagnostics_preserve_the_interface(binary_d
     restored = pickle.loads(pickle.dumps(estimator))
     assert is_classifier(restored)
     assert get_tags(restored).transformer_tags is not None
+    np.testing.assert_array_equal(restored.get_feature_names_out(), estimator.get_feature_names_out())
     np.testing.assert_array_equal(restored.predict(query), expected)
     unfitted = clone(restored)
     assert unfitted.get_params() == estimator.get_params()
     assert not hasattr(unfitted, "classifier_")
+    with pytest.raises(NotFittedError):
+        unfitted.get_feature_names_out()
     before = set(vars(restored))
     with _capture_projection(restored) as record:
         restored.predict(query)
@@ -158,8 +166,11 @@ def test_feature_pipeline_receives_projected_coordinates_in_explicit_mode(binary
     reference = clone(features).fit(X, y)
     head = KNeighborsClassifier(n_neighbors=3).fit(reference.transform(X), y)
     pipeline = Pipeline([("features", features), ("head", KNeighborsClassifier(n_neighbors=3))]).fit(X, y)
+    np.testing.assert_array_equal(pipeline[:-1].get_feature_names_out(), ["nmfclassifier0", "nmfclassifier1"])
     np.testing.assert_allclose(pipeline.named_steps["head"]._fit_X, reference.transform(X), rtol=2e-12, atol=2e-12)
     np.testing.assert_array_equal(pipeline.predict(query), head.predict(reference.transform(query)))
+    with pytest.raises(ValueError, match="set_output"):
+        pipeline.set_output(transform="pandas")
 
 
 @pytest.mark.parametrize("routing", [False, True])
@@ -168,8 +179,7 @@ def test_global_output_configuration_does_not_add_container_support(binary_data,
     X, y, query = binary_data
     expected = model().fit(X, y)
     estimator = model()
-    # The classifier does not expose feature names or a container-output API.
-    # These contexts must not require optional pandas/polars dependencies.
+    # Component names are available without opting into sklearn's container output.
     assert not hasattr(estimator, "set_output")
     with config_context(enable_metadata_routing=routing, transform_output=output):
         transformed = estimator.fit_transform(X, y)
@@ -179,6 +189,60 @@ def test_global_output_configuration_does_not_add_container_support(binary_data,
     np.testing.assert_allclose(transformed, expected.transform(X), rtol=2e-12, atol=2e-12)
     np.testing.assert_array_equal(queried, expected.transform(query))
     np.testing.assert_array_equal(prediction, expected.predict(query))
+
+
+def test_component_names_follow_the_fitted_rank(binary_data):
+    X, y, _ = binary_data
+    estimator = model()
+    with pytest.raises(NotFittedError):
+        estimator.get_feature_names_out()
+    estimator.fit(X, y).set_params(n_components=3)
+    inputs = [f"gene{i}" for i in range(X.shape[1])]
+    np.testing.assert_array_equal(estimator.get_feature_names_out(inputs), ["nmfclassifier0", "nmfclassifier1"])
+    with pytest.raises(ValueError, match="input_features"):
+        estimator.get_feature_names_out(inputs[:-1])
+    estimator.fit(X, y)
+    np.testing.assert_array_equal(estimator.get_feature_names_out(),
+                                  ["nmfclassifier0", "nmfclassifier1", "nmfclassifier2"])
+    with pytest.raises(ValueError):
+        estimator.fit(-X, y)
+    with pytest.raises(NotFittedError):
+        estimator.get_feature_names_out()
+
+
+def test_column_transformer_names_projected_components(binary_data):
+    X, y, _ = binary_data
+    columns = ColumnTransformer([("latent", model(), [1, 3, 5])])
+    projected = columns.fit_transform(X, y)
+    assert projected.shape == (len(X), 2)
+    np.testing.assert_array_equal(columns.get_feature_names_out(),
+                                  ["latent__nmfclassifier0", "latent__nmfclassifier1"])
+
+
+@pytest.mark.parametrize("output", ["pandas", "polars"])
+def test_subclasses_inherit_array_output(binary_data, output):
+    class PlainClassifier(NMFClassifier):
+        pass
+
+    class ShiftedClassifier(PlainClassifier):
+        def transform(self, X):
+            return super().transform(X) + 1
+
+        def fit_transform(self, X, y=None, **fit_params):
+            return super().fit_transform(X, y, **fit_params) + 2
+
+    X, y, query = binary_data
+    reference = model().fit(X, y)
+    training, projected = reference.transform(X), reference.transform(query)
+    with config_context(transform_output=output):
+        for estimator_type, train_offset, query_offset in ((PlainClassifier, 0, 0), (ShiftedClassifier, 3, 1)):
+            estimator = estimator_type(**reference.get_params())
+            assert not hasattr(estimator, "set_output")
+            fitted = estimator.fit_transform(X, y)
+            queried = estimator.transform(query)
+            assert isinstance(fitted, np.ndarray) and isinstance(queried, np.ndarray)
+            np.testing.assert_allclose(fitted, training + train_offset, rtol=2e-12, atol=2e-12)
+            np.testing.assert_allclose(queried, projected + query_offset, rtol=2e-12, atol=2e-12)
 
 
 def test_estimator_check_discovery_includes_both_interfaces():

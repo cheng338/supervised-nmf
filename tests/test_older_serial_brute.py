@@ -1,6 +1,7 @@
-"""The older qualified pair has a narrower stock-serial brute domain."""
+"""Full-head version eligibility and native behavior across dispatch policies."""
 
 from contextlib import ExitStack
+import sys
 import warnings
 
 import joblib
@@ -11,15 +12,30 @@ import sklearn
 from sklearn.neighbors import KNeighborsClassifier
 
 from supervised_nmf import _neighbors
+from supervised_nmf import ConcurrentOperationError
 
 
-PAIR = sklearn.__version__, joblib.__version__
-OLDER = PAIR == ("1.9.0", "1.5.3")
-CURRENT = PAIR == ("1.9.1", "1.6.0")
+QUALIFIED_RUNTIME = (sklearn.__version__, joblib.__version__) == ("1.9.1", "1.6.0")
 
 
 def warning_records(caught):
     return [(item.category, str(item.message)) for item in caught]
+
+
+@pytest.mark.parametrize("sklearn_version, joblib_version, eligible", [
+    ("1.9.0", "1.5.3", False),
+    ("1.9.0", "1.6.0", False),
+    ("1.9.1", "1.5.3", False),
+    ("1.9.1", "1.6.0", True),
+])
+def test_version_gate_applies_only_to_full_membership(sklearn_version, joblib_version, eligible, monkeypatch):
+    train = np.zeros((4, 2))
+    model = KNeighborsClassifier(n_neighbors=4, algorithm="brute", n_jobs=1).fit(train, [0, 1, 0, 1])
+    ordinary_context = _neighbors._native_callback_context(model, full_membership=False)
+    monkeypatch.setattr(_neighbors, "_SKLEARN_VERSION", sklearn_version)
+    monkeypatch.setattr(_neighbors, "_JOBLIB_CALLBACK_VERSION", joblib_version)
+    assert _neighbors._native_callback_context(model) is (eligible and ordinary_context)
+    assert _neighbors._native_callback_context(model, full_membership=False) is ordinary_context
 
 
 @pytest.mark.parametrize("mode", ["labels", "probabilities"])
@@ -27,7 +43,7 @@ def warning_records(caught):
     "ordinary", "explicit_one", "parallel_jobs", "assume_finite", "cython_disabled",
     "explicit_context", "custom_context", "registered_factory", "replaced_resolver", "tree",
 ])
-def test_older_serial_brute_uses_only_ordinary_dispatch(mode, policy, monkeypatch):
+def test_full_head_dispatch_preserves_native_results_warnings_and_callbacks(mode, policy, monkeypatch):
     train, query = np.zeros((24, 16)), np.zeros((3, 16))
     n_jobs = {"explicit_one": 1, "parallel_jobs": 2}.get(policy)
     algorithm = "kd_tree" if policy == "tree" else "brute"
@@ -83,14 +99,30 @@ def test_older_serial_brute_uses_only_ordinary_dispatch(mode, policy, monkeypatc
                 _study_call_contract=((24, probability, threshold, positive),),
             )
             assert not events
-            actual, _, shared = reuse.predict(
+            if (policy in {"custom_context", "registered_factory"}
+                    and not getattr(sys.flags, "context_aware_warnings", False)):
+                # The fitted head inherits an opaque resolver. Check rejection
+                # before the callback, then compare an explicit retry at its
+                # own native width, including its warning and callback records.
+                with pytest.raises(ConcurrentOperationError, match="n_jobs=1"):
+                    reuse.predict(24, probabilities=probability,
+                                  decision_threshold=threshold, positive_index=positive)
+                assert not events and not caught
+                model.set_params(n_jobs=1)
+                with warnings.catch_warnings(record=True) as native_warnings:
+                    warnings.simplefilter("always")
+                    expected = (model.predict_proba if probability else model.predict)(query)
+                native_events = list(events)
+                events.clear()
+            actual, metadata, shared = reuse.predict(
                 24, probabilities=probability, decision_threshold=threshold, positive_index=positive,
             )
         np.testing.assert_array_equal(actual, expected)
         assert events == native_events
         assert warning_records([*caught, *shared]) == warning_records(native_warnings)
         short = bool(reuse.query_records()[0].get("study_short_query_active"))
-        if not CURRENT:
-            assert short == (OLDER and policy in {"ordinary", "explicit_one"})
+        if not QUALIFIED_RUNTIME:
+            assert not short
+            assert metadata["public_fallback_query_rows"] == len(query)
         elif policy in {"ordinary", "explicit_one"}:
             assert short

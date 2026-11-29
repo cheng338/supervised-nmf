@@ -429,9 +429,10 @@ queries one neighbor. Tree queries keep their original width because full-tree
 membership does not establish equivalent rounded pruning for a shorter query.
 Unknown versions, custom callbacks/methods, unsupported numerical policies and
 unsafe magnitudes retain the existing route. The proof is currently qualified
-for scikit-learn 1.9.1 with Joblib 1.6.0. On scikit-learn 1.9.0 with
-Joblib 1.5.3, only dense brute-force heads using native pairwise kernels
-and ordinary serial dispatch qualify.
+for scikit-learn 1.9.1 with Joblib 1.6.0. The v0.6.1 implementation also
+qualified dense brute-force heads using native pairwise kernels and ordinary
+serial dispatch on scikit-learn 1.9.0 with Joblib 1.5.3. That combination
+falls below the supported Joblib minimum of 1.6.0.
 
 The caller constructs its operation-owned sequence only when the fitted-head
 dictionary contains the full-fold count. This also avoids unnecessary work if

@@ -11,7 +11,7 @@ from copy import deepcopy
 import inspect
 import pickle
 import sys
-from threading import Barrier, Event, Lock, get_ident
+from threading import Barrier
 from types import MethodType
 from unittest.mock import patch
 import warnings
@@ -24,7 +24,7 @@ from sklearn.exceptions import ConvergenceWarning
 from sklearn.neighbors import KNeighborsClassifier
 from threadpoolctl import threadpool_info, threadpool_limits
 
-from supervised_nmf import NMFClassifier
+from supervised_nmf import ConcurrentOperationError, NMFClassifier
 import supervised_nmf.classifier as classifier
 import supervised_nmf._mu as mu
 import supervised_nmf._mu_rowwise as rowwise
@@ -583,46 +583,38 @@ def test_actual_fit_projection_and_persistence_use_recovery_reuse(first_cap):
     assert (training.tobytes(), labels.tobytes(), basis.tobytes()) == before
 
 
-def test_same_model_concurrent_public_calls_have_owned_cache():
-    """Overlapping numerical work with LIFO exits of Python's warning contexts."""
+def test_same_model_concurrent_mu_calls_have_owned_cache():
+    """Keep both cache objects live while the two projections process their first row."""
     basis, query = reusable_data()
     model = public_model(basis)
     before = pickle.dumps(model), query.tobytes()
     expected = outcome(lambda: serial(fitted(basis, 9, 0.), query))
     assert expected[2] is None and not expected[1] and np.isfinite(expected[0]).all()
-    enter, exit_ = warnings.catch_warnings.__enter__.__code__, warnings.catch_warnings.__exit__.__code__
-    record = classifier._record_warnings.__code__
     first_basis = mu._row_log_basis.__code__
-    lock, barrier, inner_done = Lock(), Barrier(2), Event()
-    order, exits = [], []
-    warning_state = (warnings.filters, list(warnings.filters), warnings.showwarning, warnings._showwarnmsg_impl)
+    barrier = Barrier(2)
+
+    def pools():
+        return sorted(threadpool_info(), key=lambda p: p["filepath"])
+
     def solve():
-        tid, met = get_ident(), False
-        pools = threadpool_info()
-        assert pools and all(pool["num_threads"] == 1 for pool in pools)
+        met = False
+        initial_pools = pools()
+        assert initial_pools and all(pool["num_threads"] == 1 for pool in initial_pools)
         errors, callback = np.geterr(), np.geterrcall()
+
         def hook(frame, event, value):
             nonlocal met
-            if frame.f_back is not None and frame.f_back.f_code is record:
-                if frame.f_code is enter and event == "call":
-                    lock.acquire()
-                elif frame.f_code is enter and event == "return":
-                    order.append(tid)
-                    lock.release()
-                elif frame.f_code is exit_ and event == "call":
-                    if tid == order[0]:
-                        assert inner_done.wait(timeout=30)
-                elif frame.f_code is exit_ and event == "return":
-                    exits.append(tid)
             if frame.f_code is first_basis and event == "call" and not met:
                 met = True
-                barrier.wait(timeout=30)
+                barrier.wait(timeout=10)
+
         with observe(hook=hook) as trace:
-            try:
+            if getattr(sys.flags, "context_aware_warnings", False):
+                # Rowwise MU transform uses no native limiter. Context-local
+                # warning capture also permits both public calls to enter.
                 value = model.transform(query.copy())
-            finally:
-                if len(order) == 2 and tid == order[1]:
-                    inner_done.set()
+            else:
+                value = rowwise.transform_mu_rowwise(model.decomposition_, query.copy())
         assert met and trace["native"] == 0 and not trace["offers"]
         assert not trace["warnings"] and len(trace["scalars"]) == 4
         contexts = {context for context, _ in trace["scalars"]}
@@ -630,24 +622,68 @@ def test_same_model_concurrent_public_calls_have_owned_cache():
         for key in ("basis", "gram", "first_denominator"):
             assert [hit for name, hit in trace["reuse"] if name == key] == [False, True, True, True]
         assert np.geterr() == errors and np.geterrcall() is callback
-        assert sorted(threadpool_info(), key=lambda p: p["filepath"]) == sorted(pools, key=lambda p: p["filepath"])
+        assert pools() == initial_pools
         return value, contexts.pop()
+
     def worker():
-        # Some native limits belong to the calling thread. Establish the test
-        # budget there too, and restore that worker's original native state.
-        before_pools = threadpool_info()
-        with threadpool_limits(limits=1):
-            result = solve()
-        assert sorted(threadpool_info(), key=lambda p: p["filepath"]) == sorted(
-            before_pools, key=lambda p: p["filepath"])
-        return result
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        futures = [executor.submit(worker) for _ in range(2)]
-        results = [future.result(timeout=60) for future in futures]
-    assert exits == list(reversed(order)) and len(set(order)) == 2
+        try:
+            # Some native limits belong to the calling thread. The module
+            # fixture establishes the same budget on the main thread.
+            before_pools = pools()
+            with threadpool_limits(limits=1):
+                result = solve()
+            assert pools() == before_pools
+            return result
+        except BaseException:
+            barrier.abort()
+            raise
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        peer = executor.submit(worker)
+        try:
+            results = [solve(), peer.result(timeout=15)]
+        except BaseException:
+            barrier.abort()
+            raise
     assert results[0][1] != results[1][1]
     for value, _ in results:
         np.testing.assert_array_equal(value, expected[0])
-    assert warnings.filters is warning_state[0] and warnings.filters == warning_state[1]
-    assert (warnings.showwarning, warnings._showwarnmsg_impl) == warning_state[2:]
+    assert (pickle.dumps(model), query.tobytes()) == before
+
+
+@pytest.mark.skipif(getattr(sys.flags, "context_aware_warnings", False),
+                    reason="Requires process-wide Python warning capture")
+def test_same_model_rejected_public_mu_transform_can_retry():
+    basis, query = reusable_data()
+    model = public_model(basis)
+    before = pickle.dumps(model), query.tobytes()
+    expected = serial(fitted(basis, 9, 0.), query)
+    first_basis = mu._row_log_basis.__code__
+    attempted = False
+    with ThreadPoolExecutor(max_workers=1) as worker, warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        filters, original_filters, hook = warnings.filters, list(warnings.filters), warnings.showwarning
+
+        def compete(frame, event, value):
+            nonlocal attempted
+            if not attempted and frame.f_code is first_basis and event == "call":
+                attempted = True
+                with pytest.raises(ConcurrentOperationError):
+                    worker.submit(model.transform, query).result(timeout=5)
+
+        with observe(hook=compete):
+            admitted = model.transform(query)
+        assert attempted
+
+        def retry():
+            with threadpool_limits(limits=1):
+                return model.transform(query)
+
+        retried = worker.submit(retry).result(timeout=10)
+        assert warnings.filters is filters and warnings.filters == original_filters
+        assert warnings.showwarning is hook
+        warnings.warn("after public MU retry", UserWarning)
+    assert [(w.category, str(w.message)) for w in seen] == [(UserWarning, "after public MU retry")]
+    np.testing.assert_array_equal(admitted, expected)
+    np.testing.assert_array_equal(retried, expected)
     assert (pickle.dumps(model), query.tobytes()) == before

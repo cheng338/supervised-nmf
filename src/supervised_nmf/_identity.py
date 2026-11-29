@@ -26,6 +26,8 @@ import weakref
 import numpy as np
 from sklearn.base import BaseEstimator
 
+from ._concurrency import ConcurrentOperationError
+
 
 def _extended_float_json(value):
     """Encode an unboxable NumPy float exactly, without narrowing its range."""
@@ -889,6 +891,8 @@ class _Encoder:
                 self._error(path, "custom or frozen __sklearn_clone__ behavior can preserve state not described by constructor parameters")
             try:
                 parameters = value.get_params(deep=False)
+            except ConcurrentOperationError:
+                raise
             except Exception as error:
                 self._error(path, f"constructor parameters cannot be inspected ({type(error).__name__})")
             if type(parameters) is not dict:

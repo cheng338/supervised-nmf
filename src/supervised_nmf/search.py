@@ -160,6 +160,7 @@ def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
     groups = validate_metadata(groups, len(y), name="groups")
     data_ids = validate_metadata(data_ids, len(y), name="data_ids", unique=True)
     pairs = build_cv_folds(X, y, cv=cv, seed=seed, groups=groups, folds=folds)
+    cv = len(pairs)
     runtime = _runtime_identity(estimator, threads, candidates)
     identity = _jsonable({
         "schema_version": 2, "method": "bounded_coordinate_rank_expansion",

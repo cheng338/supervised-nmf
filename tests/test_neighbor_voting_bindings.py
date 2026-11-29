@@ -10,7 +10,6 @@ from unittest.mock import patch
 if __name__ == "__main__":
     sys.path[:] = json.loads(sys.argv[1])
 
-import joblib
 import numpy as np
 import pytest
 import sklearn
@@ -96,8 +95,8 @@ def check_changes(name, directory):
 
 
 @pytest.mark.skipif(
-    (sklearn.__version__, joblib.__version__) not in {("1.9.1", "1.6.0"), ("1.9.0", "1.5.3")},
-    reason="These voting bindings belong to the two qualified scikit-learn builds.",
+    sklearn.__version__ not in {"1.9.0", "1.9.1"},
+    reason="These probes exercise private voting functions in scikit-learn 1.9.0 and 1.9.1.",
 )
 @pytest.mark.parametrize("name", DEFINITIONS)
 def test_selected_voting_bindings(name, tmp_path):

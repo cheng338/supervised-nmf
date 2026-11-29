@@ -13,6 +13,7 @@ from sklearn import get_config
 from sklearn.utils.multiclass import check_classification_targets
 from sklearn.utils.validation import check_array, check_is_fitted
 
+from ._concurrency import warning_state_guard
 from ._feature_names import _check_input_features, _input_feature_names
 from ._labels import _check_labeled_data, _label_values, _validate_class_labels
 
@@ -25,7 +26,9 @@ def _clear_fitted_attributes(estimator):
 
 
 def _nonnegative_array(X):
-    X = check_array(X, accept_sparse=False, dtype=[np.float64, np.float32])
+    # sklearn temporarily promotes complex-cast warnings even for float arrays.
+    with warning_state_guard():
+        X = check_array(X, accept_sparse=False, dtype=[np.float64, np.float32])
     if np.any(X < 0):
         raise ValueError("Negative values in data. X must contain nonnegative values; preprocessing must be fitted on training data.")
     return X
@@ -36,7 +39,8 @@ def _binary_data(X, y):
     X, y, original_y = _check_labeled_data(X, y, accept_sparse=False, dtype=[np.float64, np.float32])
     if np.any(X < 0):
         raise ValueError("Negative values in data. X must contain nonnegative values.")
-    check_classification_targets(y)
+    with warning_state_guard():
+        check_classification_targets(y)
     classes, counts = np.unique(y, return_counts=True)
     _validate_class_labels(raw_y, y, classes=classes)
     if classes.size != 2:
@@ -285,11 +289,13 @@ class BinaryScreening(TransformerMixin, BaseEstimator):
         return tags
 
     def fit(self, X, y):
-        _clear_fitted_attributes(self)
-        self._validate_settings()
-        feature_names = _input_feature_names(X)
-        X, y, classes, counts = _binary_data(X, y)
-        return self._fit_statistics(X, _label_values(y), classes, counts, feature_names)
+        # Statistics respect the caller's NumPy warning policy, including underflow.
+        with warning_state_guard():
+            _clear_fitted_attributes(self)
+            self._validate_settings()
+            feature_names = _input_feature_names(X)
+            X, y, classes, counts = _binary_data(X, y)
+            return self._fit_statistics(X, _label_values(y), classes, counts, feature_names)
 
     def _validate_settings(self):
         if self.screening not in {"percentile", "absolute"}:

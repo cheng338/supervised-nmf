@@ -7,6 +7,7 @@ import warnings
 
 from sklearn.base import clone
 
+from ._concurrency import ConcurrentOperationError, warning_state_guard
 from .classifier import NMFClassifier
 from .screening import BinaryScreening
 
@@ -43,6 +44,8 @@ def screening_grid_diagnostics(estimator, candidates):
                             for key, value in parameters.items()}
             configured = clone(estimator).set_params(**replacements)
             nested = configured.get_params(deep=True)
+        except ConcurrentOperationError:
+            raise
         except Exception:
             # A failed candidate must retain its ordinary calibration failure,
             # rather than fail early because optional diagnostics inspected it.
@@ -76,11 +79,12 @@ def screening_grid_diagnostics(estimator, candidates):
         details = "; ".join(
             f"{entry['parameter']} (screening={entry['mode']!r}, "
             f"{len(entry['candidate_indices'])} candidate(s))" for entry in grouped)
-        warnings.warn(
-            "Inactive screening grid parameters do not affect feature selection: "
-            + details + ". Set screening explicitly and use mode-specific grids.",
-            UserWarning, stacklevel=2,
-        )
+        with warning_state_guard():
+            warnings.warn(
+                "Inactive screening grid parameters do not affect feature selection: "
+                + details + ". Set screening explicitly and use mode-specific grids.",
+                UserWarning, stacklevel=2,
+            )
     return {"candidates": rows, "inactive_parameters": grouped}
 
 

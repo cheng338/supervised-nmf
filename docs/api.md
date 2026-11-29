@@ -1,6 +1,6 @@
 # API reference
 
-This page describes version 0.6.1, including its solver-aware MU projection default. Per-observation MU
+This page describes version 0.6.2, including its solver-aware MU projection default. Per-observation MU
 projection was added as an option in 0.4.0; newly fitted MU models now select it
 through `mu_projection="auto"`. Version 0.3.3 introduced optional QR
 projection and MU numerical recovery. Optional KNN SD
@@ -46,7 +46,38 @@ scikit-learn's feature-name warning convention.
 `BinaryScreening.get_feature_names_out()` returns the selected input names.
 A standalone `FeatureSPA().set_output(transform="pandas")` returns coordinates
 with the original row index and component names such as `featurespa0`.
-The classifier's own coordinate transformations return arrays.
+`NMFClassifier.transform` and `fit_transform` return NumPy arrays. Call
+`model.get_feature_names_out()` on a fitted classifier to label their columns.
+With two components the names are `nmfclassifier0` and `nmfclassifier1` for
+SPA, CD and MU. These names identify coordinate positions within that fit.
+If you pass `input_features`, supply one name per original input column, in
+training order for a named fit.
+
+Subclasses can provide their own names on the class or fitted instance.
+Conditional providers and subclasses with custom attribute lookup keep
+control of name availability. Scikit-learn can use a subclass's own names
+to label its transform output when a table is requested. A subclass that
+explicitly enables `auto_wrap_output_keys=("transform",)` can use the
+stock component names when its attribute hook supplies none.
+Class decorators can install lookup hooks before a classifier is constructed
+or restored. The fallback uses the last user hook and preserves exceptions
+from other attributes.
+If a mixin follows `NMFClassifier` in the base list and provides names
+through a property, define that property before creating the classifier
+subclass. Its precedence over instance attributes is set at class creation.
+For a callable descriptor that implements assignment or deletion without
+implementing `__get__`, put the naming mixin first if you use cooperative
+`super()` across multiple inheritance or replace the descriptor later.
+A trailing descriptor of this kind is bound on the classifier subclass
+when that subclass is created.
+
+A pipeline ending in `NMFClassifier` can report those component names with
+`pipeline.get_feature_names_out()`. When a separate prediction step follows
+the classifier, use the transforming prefix, such as `pipeline[:-1]`.
+Requesting pandas output with `set_output` on the whole pipeline raises
+because the classifier returns arrays. To label the coordinates from a fitted
+classifier for a pandas query, use
+`pd.DataFrame(model.transform(X), index=X.index, columns=model.get_feature_names_out())`.
 
 Calibration and comparison checkpoints include the ordered names when
 present. Resume with the same schema. On a named search, the report's
@@ -716,13 +747,56 @@ convergence. Custom estimators with their own diagnostic contract retain their
 existing handling. Direct prediction methods keep their usual return values,
 warning forwarding and exception behavior.
 
-This state contract does not make simultaneous calls in one process generally
-thread-safe. Warning capture and some native thread-limit controls can interfere
-across threads. Use process workers with a per-worker numerical-thread budget
-for concurrent evaluations that require reliable warning and convergence
-records. Do not refit or change parameters while another call is running.
+When a call needs to capture process-wide Python warnings or set native thread
+limits, it takes ownership of that shared state until it has restored the
+limits or finished forwarding the warnings. If another Python thread needs
+the same state during that interval, it immediately raises
+`supervised_nmf.ConcurrentOperationError`, a subclass of `RuntimeError`.
+This applies across estimator instances. Dense input validation and head
+prediction can enter scikit-learn warning contexts, so a competing call may
+be rejected before checking the input width. Brute-force KNN queries also
+delegate native thread control to scikit-learn. Same-thread nesting is
+allowed. On interpreters running with context-aware warning capture, warning
+capture alone does not require exclusive ownership.
+
+After the owning call returns, the other caller can retry. Use separate
+processes with a per-worker numerical-thread budget when concurrent requests
+must all run. Independent application or third-party code can still change
+warning hooks and native limits outside the package's control. Keep refitting
+and changes to estimator parameters separate from prediction on that estimator.
 Third-party KNN query counters may change during prediction even though learned
 parameters do not; byte-identical serialization after prediction is not promised.
+
+On interpreters with process-wide warning filters, one KNN query can create
+competing scikit-learn worker threads. Before calling a KNN directly or as
+the final estimator in a pipeline, package prediction, evaluation and
+calibration check whether it can perform the requested calculation safely.
+They raise `ConcurrentOperationError` before dispatch if the worker count
+or execution method cannot be established safely. This includes custom
+Joblib backends whose worker-count callback would be needed to make the
+decision. Rejection precedes that callback and any warning it would emit.
+If a pipeline exposes its fitted steps only through a custom accessor, this
+check can also reject a serial call before identifying the final estimator.
+Use an ordinary pipeline with inspectable fitted steps in that case.
+
+To retry a stock KNN, set `n_jobs=1` on its fitted head. For calibration,
+set it on the estimator supplied to the search. The KNN created by
+`NMFClassifier` inherits Joblib's count by default, so running the call in
+`joblib.parallel_config(backend="threading", n_jobs=1)` also provides a
+one-worker retry for that head. Choosing a different worker
+count can change distances and votes near a tie. Successful calls preserve
+the requested calculation. Stock process-backed tree queries and qualified
+compiled brute-force queries can run at their requested width. Even with
+an outer process backend, scikit-learn can select threads for a chunked
+brute-force query. Qualifying compiled brute force requires the actual input
+to the head. A call that delegates an intact pipeline or a custom combined
+or margin method can therefore require a one-worker retry. The delegated
+method can change the input dtype and cause scikit-learn to select a different
+kernel. A direct stock query on known coordinates can still qualify. For
+ensembles or other estimators that launch their own
+internal queries, configure the inner KNN explicitly. Custom code that
+changes the backend, estimator or scikit-learn configuration during
+prediction also controls the resulting worker schedule.
 
 ### Training coordinates
 
@@ -1010,8 +1084,10 @@ this thread by calling `mkl_set_num_threads_local(0)` there.
 
 The controller discovers NumPy/SciPy libraries at first NNLS or
 projection use, which can occur during basis fitting.
-Some native thread-limit controls affect shared process state; use process
-workers for concurrent work.
+Some native thread-limit controls affect shared process state. Standalone
+`FeatureSPA.transform` uses the same ownership check as classifier projection,
+including when two estimators request different limits. Each loky worker
+process manages its own limits.
 Eligible process calls can prepare a shared reduction in the parent and bind
 it against each worker's current context. Calls with more chunks than requested
 workers may create a preparation; a single wave uses this path only when a
@@ -1905,6 +1981,9 @@ the search saves the completed report before issuing the warning. A retry
 can reuse those CV folds and runs the final refit stage again. With `refit=False`,
 `selected_parameters=None` identifies the absence of a qualified candidate.
 
+Process-local contention raises `supervised_nmf.ConcurrentOperationError`
+directly. The caller can retry the search after the competing call finishes.
+
 `CalibrationFallbackWarning` applies only to standalone refitting.
 `run_comparison` returns a report with an `is_fallback` field for each model,
 so callers can identify the substitution on fresh and resumed comparisons.
@@ -1987,9 +2066,11 @@ completed fits, with its ordinary overhead disclosed.
 
 General calibration owns its checkpoint file from the first read through the
 final write and return, including final refitting and fallback. A competing
-process or thread using the same destination receives `RuntimeError` promptly;
-retry after the active call finishes. Different checkpoint files remain
-independent, including files in the same directory. `checkpoint_path=None`
+process or thread using the same destination receives `RuntimeError` promptly.
+Retry after the active call finishes. Each checkpoint file has its own writer
+lock, including files in the same directory. Even with separate checkpoints,
+threads in one process can receive `ConcurrentOperationError` when their
+warning captures or native thread limits conflict. `checkpoint_path=None`
 creates no checkpoint, temporary file or lock marker. `save_data_manifest`
 likewise protects its complete create-or-verify operation, so a competing
 creator cannot silently replace a different manifest.
@@ -2015,13 +2096,33 @@ remain incompatible and are not migrated by this change.
 
 ### Groups, folds and sample identifiers
 
-Both `calibration_search` and `calibration_knn_grid` accept `groups`, `folds`,
-and `data_ids`. `groups` keeps rows from a subject together. `folds` supplies
-exact training/validation index pairs and must contain `cv` exhaustive splits;
-each validation row appears once and training indices are its complement.
-Every validation fold must contain both classes, and every training fold needs
-at least two observations per class. Supplied IDs and folds are validated and
-bound to checkpoints. See [tuning improvements](../research/engineering/tuning-improvements.md).
+`calibration_search`, `calibration_knn_grid`, and `calibration_rank_search`
+accept `groups`, `folds`, and `data_ids`. In all three, `cv` is an integer
+fold count of at least two. With `groups`, generated folds keep rows from
+each subject together. To use a scikit-learn splitter, pass its training and
+validation indices through `folds`.
+
+```python
+from sklearn.model_selection import GroupKFold
+from supervised_nmf.evaluation import calibration_search
+
+splitter = GroupKFold(n_splits=3)
+folds = list(splitter.split(X_train, y_train, groups_train))
+result = calibration_search(
+    estimator, param_grid, X_train, y_train,
+    cv=len(folds), folds=folds, groups=groups_train, refit=False,
+)
+```
+
+The list lets multiple searches and restarts reuse exactly the same ordered
+partition. A fresh split iterator also works for a single call. Passing
+`groups_train` to calibration lets it check subject separation independently.
+Each of the `cv` splits may be a training/validation index pair or a dictionary
+with `training_indices` and `validation_indices`. Each row must appear in
+validation exactly once, with the remaining rows used for training. Every
+validation fold must contain both classes, and every training fold needs at
+least two observations per class. Checkpoints bind the supplied IDs and the
+ordered folds. See [tuning improvements](../research/engineering/tuning-improvements.md).
 
 Evaluation metadata is optional, but independence is checked only when the
 corresponding metadata is supplied:
@@ -2151,6 +2252,15 @@ altering predictions or excluding rows. The summary includes accuracy and balanc
 accuracy, per-class precision and recall, evaluation and supplied training class
 counts, available subject counts, timing, and numerical-stage diagnostics.
 Missing training counts and unavailable metrics are reported explicitly.
+
+`format_evaluation_summary` identifies the positive class for the reported
+metrics from `metrics["positive_class"]` when the report supplies it. For
+example, with fitted classes `["case", "control"]`, average precision and the
+saved ranking scores refer to `"control"`. If the fitted classifier predicts
+`"case"` when its probability exceeds `0.4`, the summary also gives `"case"`
+and `0.4` as the separate decision rule. The labeled per-class rows give
+precision and recall for each class.
+
 Tuning and final fitting costs remain separate from prediction. Final fitting
 can include unsuccessful refit attempts; the fitted estimator's total already
 includes its screening, factorization, training projection and classifier stages.
@@ -2219,7 +2329,9 @@ Missing fitted attributes, including unavailable legacy fields, are omitted
 rather than inferred from constructor settings; explicit `None` is retained
 as JSON `null`. Loading does not synthesize missing legacy fitted fields. These fields
 are available in diagnostic dictionaries, including failed evaluation and
-calibration records; the text summary does not display them. Policy extraction
+calibration records. The text summary shows the fitted threshold label and
+cutoff when both are available and the active threshold targets a different
+class from the reported evaluation positive class. Policy extraction
 from arbitrary outer pipelines is outside this direct-estimator reporting scope.
 
 ### Prediction policies during evaluation
@@ -2484,8 +2596,10 @@ the training size. With BallTree, each fitted head makes its own prediction at
 the selected neighbor count. Widening that search can change which branches
 the tree visits. In the ordinary serial Joblib configuration (`n_jobs=None`
 or `1`), KDTree heads fitted by the grid on the same numeric array can
-share a full-width query. A head configured for multiple workers queries its
-selected width so its scheduler receives the expected calls. Pipeline
+share a full-width query. A multiworker head admitted under the warning
+policy above queries its selected width so its scheduler receives the
+expected calls. An unsafe or indeterminate schedule raises
+`ConcurrentOperationError` before dispatching the selected query. Pipeline
 calibration fits each neighbor classifier before preprocessing the validation
 fold, as an independent pipeline fit would. If validation changes the stored
 coordinates used by the fitted heads, each KDTree queries its selected neighbor

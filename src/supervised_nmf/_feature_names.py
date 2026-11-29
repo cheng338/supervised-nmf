@@ -1,10 +1,13 @@
 """Use sklearn's input-column contract alongside the existing numeric validators."""
 
+from contextlib import nullcontext
 from importlib import import_module
 
 import numpy as np
 from sklearn.base import BaseEstimator
 from sklearn.utils.validation import validate_data
+
+from ._concurrency import warning_state_guard
 
 
 def _check_input_features(estimator, X, *, reset):
@@ -12,7 +15,10 @@ def _check_input_features(estimator, X, *, reset):
         return
     # Width and values are checked by the existing numeric paths. Avoid
     # converting X twice, including for array-like containers without a shape.
-    validate_data(estimator, X, reset=reset, skip_check_array=True, ensure_2d=False)
+    # At prediction, sklearn warns when only one of fit and query has names.
+    # Another thread's active projection must not capture that warning.
+    with (nullcontext() if reset else warning_state_guard()):
+        validate_data(estimator, X, reset=reset, skip_check_array=True, ensure_2d=False)
     if reset and hasattr(estimator, "feature_names_in_"):
         names = estimator.feature_names_in_
         if len(set(names)) != len(names):

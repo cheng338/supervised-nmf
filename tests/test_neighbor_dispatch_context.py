@@ -1,6 +1,7 @@
 """Ordinary query sharing must preserve the selected estimator's callback sequence."""
 
 from contextlib import nullcontext
+import sys
 from unittest.mock import patch
 import warnings
 
@@ -82,6 +83,12 @@ def test_public_joblib_controls_reach_each_selected_head(route, jobs, registrati
     with threadpool_limits(1), config_context(enable_cython_pairwise_dist=route != "chunked_brute"):
         expected, native_events, _ = run(False)
         actual, shared_events, attempted = run(True)
+    if jobs is None and not getattr(sys.flags, "context_aware_warnings", False):
+        assert native_events and shared_events == [] and attempted == []
+        for failure, visible in actual:
+            assert failure[0] == "ConcurrentOperationError" and "n_jobs=1" in failure[1]
+            assert visible == []
+        return
     assert actual == expected and shared_events == native_events
     # For compiled brute with an explicit one, effective_n_jobs returns before
     # consulting either public Joblib control. Chunked brute still uses fallback.

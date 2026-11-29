@@ -16,7 +16,7 @@ from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
 from threadpoolctl import threadpool_limits
 
-from supervised_nmf import NMFClassifier, study
+from supervised_nmf import ConcurrentOperationError, NMFClassifier, study
 from supervised_nmf._neighbors import _KNNQueryReuse
 from tests._screening_recovery_support import science
 from tests.test_candidate_source_identity import load_replacement
@@ -68,7 +68,7 @@ def run_grid(problem, directory, kind="raw", ks=(1, 3, 48), *, model=None, grid=
 
 def native_proof_runtime():
     # Other supported dependency versions deliberately retain native fallback.
-    return (sklearn.__version__, joblib.__version__) in {("1.9.1", "1.6.0"), ("1.9.0", "1.5.3")}
+    return (sklearn.__version__, joblib.__version__) == ("1.9.1", "1.6.0")
 
 
 @pytest.mark.parametrize("unit", ["ns", "D"])
@@ -224,7 +224,7 @@ def test_failed_endpoint_fit_does_not_offer_an_owned_call_contract(problem, tmp_
 
 @pytest.mark.parametrize("jobs", [None, 2])
 @pytest.mark.parametrize("mode", ["silent", "warning", "error"])
-def test_custom_joblib_backend_retains_native_sole_head_effects(problem, tmp_path, jobs, mode):
+def test_custom_joblib_backend_obeys_sole_head_warning_policy(problem, tmp_path, jobs, mode):
     X, y, folds = problem
 
     class Backend(ThreadingBackend):
@@ -241,28 +241,40 @@ def test_custom_joblib_backend_retains_native_sole_head_effects(problem, tmp_pat
                     raise ValueError("native backend error")
             return 1
 
-    reference_backend = Backend()
-    expected = []
-    with parallel_backend(reference_backend, n_jobs=2):
-        reference_backend.events.clear()
-        for train, validation in folds:
-            model = estimator("raw", jobs=jobs).set_params(n_neighbors=48).fit(X[train], y[train])
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                try:
-                    prediction = model.predict(X[validation])
-                    outcome = {"score": float(np.mean(prediction == y[validation]))}
-                except ValueError as error:
-                    outcome = {"error_type": type(error).__name__, "error": str(error)}
-            outcome["warnings"] = [(w.category.__name__, str(w.message)) for w in caught]
-            expected.append(outcome)
+    def native_folds(width):
+        backend, expected = Backend(), []
+        with parallel_backend(backend, n_jobs=2):
+            backend.events.clear()
+            for train, validation in folds:
+                model = estimator("raw", jobs=width).set_params(n_neighbors=48).fit(X[train], y[train])
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    try:
+                        prediction = model.predict(X[validation])
+                        outcome = {"score": float(np.mean(prediction == y[validation]))}
+                    except ValueError as error:
+                        outcome = {"error_type": type(error).__name__, "error": str(error)}
+                outcome["warnings"] = [(w.category.__name__, str(w.message)) for w in caught]
+                expected.append(outcome)
+        return expected, backend.events
+
+    expected, native_events = native_folds(jobs)
+    assert native_events
+    if not getattr(sys.flags, "context_aware_warnings", False):
+        refused = Backend()
+        with parallel_backend(refused, n_jobs=2):
+            refused.events.clear()
+            with pytest.raises(ConcurrentOperationError, match="n_jobs=1"):
+                run_grid(problem, tmp_path / "refused", ks=(48,), model=estimator("raw", jobs=jobs))
+        assert not refused.events and not (tmp_path / "refused" / "report.json").exists()
+        jobs = 1
+        expected, native_events = native_folds(jobs)
 
     actual_backend = Backend()
     with parallel_backend(actual_backend, n_jobs=2):
         actual_backend.events.clear()
-        report = run_grid(problem, tmp_path, ks=(48,), model=estimator("raw", jobs=jobs))
-    assert actual_backend.events == reference_backend.events
-    assert actual_backend.events
+        report = run_grid(problem, tmp_path / "admitted", ks=(48,), model=estimator("raw", jobs=jobs))
+    assert actual_backend.events == native_events
     for row, native in zip(report["representation_folds"], expected):
         head = row["neighbors"]["48"]
         assert [(w["category"], w["message"]) for w in head["warnings"]] == native["warnings"]
@@ -271,8 +283,10 @@ def test_custom_joblib_backend_retains_native_sole_head_effects(problem, tmp_pat
             assert (head["error_type"], head["error"]) == (native["error_type"], native["error"])
         else:
             assert head["status"] == "valid" and head["score"] == native["score"]
-            assert not head["neighbor_query_reuse"].get("full_membership_certified", False)
-        assert not any(q.get("study_short_query_active", False) for q in row["neighbor_queries"])
+            if jobs != 1:
+                assert not head["neighbor_query_reuse"].get("full_membership_certified", False)
+        if jobs != 1:
+            assert not any(q.get("study_short_query_active", False) for q in row["neighbor_queries"])
     assert_accounting(report)
 
 

@@ -56,6 +56,8 @@ from sklearn.svm import LinearSVC
 from sklearn.utils.validation import check_is_fitted, check_random_state
 from threadpoolctl import threadpool_info, threadpool_limits
 
+from ._concurrency import ConcurrentOperationError, shared_state_guard, warning_state_guard
+
 from .classifier import (NMFClassifier, _capture_projection, _record_warnings, _uses_projection_diagnostics,
                          _knn_probabilities_preserve_labels)
 from .decomposition import FeatureSPA
@@ -67,6 +69,7 @@ from ._calibration_report import (
     _scalar_rows_required, load_calibration_report,
 )
 from ._feature_names import _input_feature_names, _named_frame_backend, _named_matrix
+from ._knn_execution import check_knn_query
 from ._identity import (
     _extended_float_json, _share_calibration_observation, _source_bytes, configuration_identity, implementation_sources,
 )
@@ -424,7 +427,7 @@ def provenance(threads=1):
 def _initialized_provenance(threads):
     # A first BLAS operation can load a previously unseen OpenMP library.
     # Stabilize that inventory before freezing it, without using study data.
-    with threadpool_limits(limits=threads):
+    with shared_state_guard(), threadpool_limits(limits=threads):
         probe = np.eye(4)
         probe @ probe
         return provenance(threads)
@@ -642,7 +645,7 @@ def _score_calibration_fold(scoring, truth, predictions, classes, caught, record
             break
     # The scorer warns about an empty confusion row. A missing prediction
     # can drop an observation while leaving both class rows populated.
-    with warnings.catch_warnings():
+    with warning_state_guard(), warnings.catch_warnings():
         warnings.simplefilter("ignore")
         matrix = confusion_matrix(truth, predictions)
         retained, correct = int(matrix.sum()), int(matrix.trace())
@@ -926,7 +929,7 @@ def _rank_coordinate(value):
         if isinstance(value, (float, np.floating)):
             number = float(value)
             return number if math.isfinite(number) else None
-    except (MemoryError, RecursionError):
+    except (MemoryError, RecursionError, ConcurrentOperationError):
         raise
     except Exception:
         # Advisory bounds must not discard a completed fit when the parameter's
@@ -1156,12 +1159,14 @@ class _SerialTimingError(RuntimeError):
 def _serial_timing_phase(record):
     """Record the process, effective numerical limits and measured call interval."""
     record["verified"] = False
-    with ExitStack() as limits:
+    with shared_state_guard(), ExitStack() as limits:
         try:
             limits.enter_context(parallel_config(n_jobs=1))
             limits.enter_context(threadpool_limits(limits=1))
             pools = threadpool_info()
             workers = effective_n_jobs(None)
+        except ConcurrentOperationError:
+            raise
         except Exception as error:
             raise _SerialTimingError("Could not establish the serial timing limits.") from error
         if not pools:
@@ -1191,6 +1196,8 @@ def _serial_timing_phase(record):
             # before a model exception can be treated as a scientific failure.
             try:
                 final_pools = threadpool_info()
+            except ConcurrentOperationError:
+                raise
             except Exception as error:
                 raise _SerialTimingError("Could not verify the final native thread limits.") from error
             if final_pools != pools:
@@ -1207,6 +1214,8 @@ def _serial_worker_overrides(model):
         return {name: 1 for name, value in model.get_params().items()
                 if name.rsplit("__", 1)[-1] in {"n_jobs", "projection_workers", "projection_native_threads"}
                 and isinstance(value, Integral) and value != 1}
+    except ConcurrentOperationError:
+        raise
     except Exception as error:
         raise _SerialTimingError("Could not inspect the estimator's worker settings.") from error
 
@@ -1234,6 +1243,8 @@ def _serial_comparison_fit(model, X, y, attempt):
     if overrides:
         try:
             model = model.set_params(**overrides)
+        except ConcurrentOperationError:
+            raise
         except Exception as error:
             raise _SerialTimingError("Could not set the estimator's serial timing parameters.") from error
         _check_serial_workers(model)
@@ -1518,7 +1529,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=5, seed=0,
         if not closed_cv:
             report["state"] = "calibrating"
             checkpoint()
-        with threadpool_limits(limits=threads):
+        with shared_state_guard(), threadpool_limits(limits=threads):
             remaining_folds = any(len(c["folds"]) < cv for c in report["candidates"])
             if closed_cv and remaining_folds:
                 raise ValueError("The closed serial comparison requires all original CV folds.")
@@ -1557,7 +1568,9 @@ def calibration_search(estimator, param_grid, X, y, *, cv=5, seed=0,
                                 inference_start = time.perf_counter()
                                 try:
                                     with _capture_projection(fitted) as projection:
-                                        predictions = fitted.predict(_named_matrix(X[validation], names))
+                                        fold_X = _named_matrix(X[validation], names)
+                                        check_knn_query(fitted, fold_X)
+                                        predictions = fitted.predict(fold_X)
                                 finally:
                                     record["prediction_seconds"] = time.perf_counter() - inference_start
                                 # Scoring can be interrupted after it observes class counts.
@@ -1575,6 +1588,8 @@ def calibration_search(estimator, param_grid, X, y, *, cv=5, seed=0,
                                 record.update(score_record)
                                 nonconverged = _nonconverged(fitted, caught, projection, fold_record=record)
                                 record["status"] = "nonconverged" if nonconverged else "valid"
+                            except ConcurrentOperationError:
+                                raise
                             except Exception as error:
                                 record.update(status="failed", error_type=type(error).__name__, error=str(error))
                         record["warnings"] = _warning_records(caught, classify_convergence=True)
@@ -1651,7 +1666,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=5, seed=0,
                     try:
                         return _serial_comparison_fit(model, _named_matrix(X, names), labels, attempt)
                     except BaseException as error:
-                        if isinstance(error, _SerialTimingError) or not isinstance(error, Exception):
+                        if isinstance(error, (_SerialTimingError, ConcurrentOperationError)) or not isinstance(error, Exception):
                             receipt = attempt.get("fit_timing", {})
                             if "started_utc" in receipt:
                                 status = "timing_verification_failed" if isinstance(error, _SerialTimingError) else "interrupted"
@@ -1662,7 +1677,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=5, seed=0,
                                 else:
                                     report[cost_field] += seconds
                                 report["final_fit_attempts"].append(attempt)
-                            elif not isinstance(error, Exception):
+                            elif isinstance(error, ConcurrentOperationError) or not isinstance(error, Exception):
                                 attempt.update(status="interrupted_before_fit", error_type=type(error).__name__, seconds=None)
                                 report["final_fit_attempts"].append(attempt)
                             report.pop("pending_final_fit")
@@ -1682,7 +1697,8 @@ def calibration_search(estimator, param_grid, X, y, *, cv=5, seed=0,
                     check_configuration()
                     attempt = {"candidate_index": candidate["index"], "parameters": candidate["parameters"]}
                     attempt_start = time.perf_counter()
-                    with warnings.catch_warnings(record=True) as caught:
+                    # Deferred comparison refits run after the CV limit has exited.
+                    with warning_state_guard(), warnings.catch_warnings(record=True) as caught:
                         warnings.simplefilter("always")
                         try:
                             parameters = clone(candidates[candidate["index"]], safe=False)
@@ -1698,6 +1714,8 @@ def calibration_search(estimator, param_grid, X, y, *, cv=5, seed=0,
                             attempt["status"] = "nonconverged" if _nonconverged(model, caught) else "valid"
                             if attempt["status"] == "valid":
                                 fitted, selected = model, candidate
+                        except ConcurrentOperationError:
+                            raise
                         except Exception as error:
                             if serial_final and isinstance(error, _SerialTimingError):
                                 raise
@@ -1765,12 +1783,13 @@ def calibration_search(estimator, param_grid, X, y, *, cv=5, seed=0,
             fitted, selected = fit_selected()
         result = complete(fitted, selected)
     if _comparison_recovery is None and result.report["is_fallback"]:
-        warnings.warn(
-            "No calibration candidate passed every fold and the full-training refit. "
-            "Using a training-majority fallback (DummyClassifier). "
-            "See report['candidates'] and report['final_fit_attempts'] for details.",
-            CalibrationFallbackWarning, stacklevel=2,
-        )
+        with warning_state_guard():
+            warnings.warn(
+                "No calibration candidate passed every fold and the full-training refit. "
+                "Using a training-majority fallback (DummyClassifier). "
+                "See report['candidates'] and report['final_fit_attempts'] for details.",
+                CalibrationFallbackWarning, stacklevel=2,
+            )
     return result
 
 
@@ -2127,18 +2146,22 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                   hasattr(estimator, "predict_with_decision_function")))):
             score_X = _private_input(score_X)
     start = time.perf_counter()
-    limits = threadpool_limits(limits=threads) if _serial_timing is None else _serial_timing_phase(_serial_timing)
-    with (limits as finish_serial_timing, warnings.catch_warnings(record=True) as caught,
+    with (shared_state_guard(),
+          (threadpool_limits(limits=threads) if _serial_timing is None
+           else _serial_timing_phase(_serial_timing)) as finish_serial_timing,
+          warnings.catch_warnings(record=True) as caught,
           _capture_projection(estimator) as projection):
         warnings.simplefilter("always")
         try:
             probability = margin = None
             if hasattr(estimator, "predict_with_probabilities"):
+                check_knn_query(estimator)
                 predicted, all_probabilities = estimator.predict_with_probabilities(X)
                 probability = all_probabilities[:, 1]
                 prediction_operation = "joint_label_and_probability_prediction_one_projection"
             elif (hasattr(estimator, "predict_with_decision_function")
                   and not hasattr(estimator, "predict_proba")):
+                check_knn_query(estimator)
                 predicted, margin = estimator.predict_with_decision_function(X)
                 prediction_operation = "joint_label_and_margin_prediction_one_projection"
             elif _evaluation_pipeline_can_share(estimator):
@@ -2148,10 +2171,13 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                     projected = transform.transform(projected)
                 head = estimator.steps[-1][1]
                 if _evaluation_knn_can_reuse(head, projected):
+                    check_knn_query(head, projected)
                     all_probabilities = head.predict_proba(projected)
-                    predicted = (head.classes_[all_probabilities.argmax(axis=1)]
-                                 if _knn_probabilities_preserve_labels(head, projected, all_probabilities)
-                                 else head.predict(projected))
+                    if _knn_probabilities_preserve_labels(head, projected, all_probabilities):
+                        predicted = head.classes_[all_probabilities.argmax(axis=1)]
+                    else:
+                        check_knn_query(head, projected)
+                        predicted = head.predict(projected)
                     probability = all_probabilities[:, 1]
                     prediction_operation = "joint_label_and_probability_prediction_one_projection"
                 elif _evaluation_svc_can_reuse(head):
@@ -2166,28 +2192,37 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                             (type(head) not in (LogisticRegression, _TrackedLogisticRegression) or
                              any(name in vars(head) for name in ("predict", "predict_proba", "decision_function")))):
                         labels_input = _private_input(projected)
+                    check_knn_query(head, labels_input)
                     predicted = head.predict(labels_input)
                     if hasattr(estimator, "predict_proba"):
+                        check_knn_query(head, projected)
                         probability = head.predict_proba(projected)[:, 1]
                         prediction_operation = "joint_label_and_probability_prediction_one_projection"
                     elif hasattr(estimator, "decision_function"):
+                        check_knn_query(head)
                         margin = head.decision_function(projected)
                         prediction_operation = "joint_label_and_margin_prediction_one_projection"
                     else:
                         prediction_operation = "predict_only"
             elif _evaluation_knn_can_reuse(estimator, X):
+                check_knn_query(estimator, X)
                 all_probabilities = estimator.predict_proba(X)
-                predicted = (estimator.classes_[all_probabilities.argmax(axis=1)]
-                             if _knn_probabilities_preserve_labels(estimator, X, all_probabilities)
-                             else estimator.predict(X))
+                if _knn_probabilities_preserve_labels(estimator, X, all_probabilities):
+                    predicted = estimator.classes_[all_probabilities.argmax(axis=1)]
+                else:
+                    check_knn_query(estimator, X)
+                    predicted = estimator.predict(X)
                 probability = all_probabilities[:, 1]
                 prediction_operation = "joint_label_and_probability_prediction_no_projection"
             else:
+                check_knn_query(estimator, X)
                 predicted = estimator.predict(X)
                 if hasattr(estimator, "predict_proba"):
+                    check_knn_query(estimator, score_X)
                     probability = estimator.predict_proba(score_X)[:, 1]
                     prediction_operation = "predict_plus_predict_proba_calls"
                 elif hasattr(estimator, "decision_function"):
+                    check_knn_query(estimator)
                     margin = estimator.decision_function(score_X)
                     prediction_operation = "predict_plus_decision_function_calls"
                 else:
@@ -2201,6 +2236,8 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                 if margin.shape != (len(y),) or not np.all(np.isfinite(margin)):
                     raise ValueError("Decision margins must be a finite one-dimensional binary score.")
             predicted = _label_values(_validate_class_labels(predicted))
+        except ConcurrentOperationError:
+            raise
         except Exception as error:
             if _serial_timing is not None:
                 finish_serial_timing()
@@ -2211,26 +2248,27 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                     "support_diagnostics": support_diagnostics, "training_majority_reference": majority_reference,
                     "data_sha256": _data_fingerprint(source_X, original_y, feature_names)}
     elapsed = time.perf_counter() - start if _serial_timing is None else _serial_timing["seconds"]
-    precision, recall, f1, support = precision_recall_fscore_support(y, predicted, labels=classes,
-                                                                     zero_division=0)
-    both_classes = len(np.unique(y)) == 2
-    auc = ap = None
-    ranking_score = probability if probability is not None else margin
-    score_type = "probability" if probability is not None else "decision_margin" if margin is not None else None
-    if ranking_score is not None:
-        if both_classes:
+    # Metric functions also enter sklearn's array-validation warning contexts.
+    with warning_state_guard():
+        precision, recall, f1, support = precision_recall_fscore_support(y, predicted, labels=classes,
+                                                                         zero_division=0)
+        both_classes = len(np.unique(y)) == 2
+        auc = ap = None
+        ranking_score = probability if probability is not None else margin
+        score_type = "probability" if probability is not None else "decision_margin" if margin is not None else None
+        if ranking_score is not None and both_classes:
             auc = float(roc_auc_score(y == positive, ranking_score))
             ap = float(average_precision_score(y == positive, ranking_score))
-    metrics = {"accuracy": float(accuracy_score(y, predicted)),
-               "balanced_accuracy": float(balanced_accuracy_score(y, predicted)) if both_classes else None,
-               "roc_auc": auc, "average_precision": ap,
-               "precision": float(precision[1]), "recall": float(recall[1]), "f1": float(f1[1]),
-               "positive_class": _jsonable(positive),
-               "confusion_matrix": confusion_matrix(y, predicted, labels=classes).tolist(),
-               "confusion_matrix_labels": _jsonable(classes),
-               "per_class": [{"label": _jsonable(label), "precision": float(precision[i]),
-                              "recall": float(recall[i]), "f1": float(f1[i]), "support": int(support[i])}
-                             for i, label in enumerate(classes)]}
+        metrics = {"accuracy": float(accuracy_score(y, predicted)),
+                   "balanced_accuracy": float(balanced_accuracy_score(y, predicted)) if both_classes else None,
+                   "roc_auc": auc, "average_precision": ap,
+                   "precision": float(precision[1]), "recall": float(recall[1]), "f1": float(f1[1]),
+                   "positive_class": _jsonable(positive),
+                   "confusion_matrix": confusion_matrix(y, predicted, labels=classes).tolist(),
+                   "confusion_matrix_labels": _jsonable(classes),
+                   "per_class": [{"label": _jsonable(label), "precision": float(precision[i]),
+                                  "recall": float(recall[i]), "f1": float(f1[i]), "support": int(support[i])}
+                                 for i, label in enumerate(classes)]}
     if not both_classes:
         metrics["undefined_reason"] = "Evaluation split contains only one class; balanced accuracy and ranking metrics omitted."
     return {**calibration_metadata,
@@ -2269,12 +2307,20 @@ def format_evaluation_summary(report):
         return "unavailable" if value is None else str(value)
 
     metrics = evaluation.get("metrics", {})
+    diagnostics = evaluation.get("diagnostics", {})
     support = evaluation.get("support_diagnostics", {})
     reference = evaluation.get("training_majority_reference", {})
     if metrics:
         lines += ["", "| Metric | Value |", "| --- | --- |"]
         for key in ("accuracy", "balanced_accuracy", "roc_auc", "average_precision"):
             lines.append(f"| {key.replace('_', ' ').capitalize()} | {number(metrics.get(key))} |")
+        ranking_class = metrics.get("positive_class")
+        if ranking_class is not None:
+            lines += ["", f"Ranking metrics use {ranking_class!r} as the positive class."]
+            threshold = diagnostics.get("decision_threshold")
+            threshold_class = diagnostics.get("positive_label")
+            if threshold is not None and threshold_class is not None and threshold_class != ranking_class:
+                lines.append(f"The fitted decision threshold is {threshold} for {threshold_class!r}.")
         if evaluation.get("ranking_score_type") == "decision_margin":
             lines += ["", "Ranking metrics use decision margins; probabilities are unavailable."]
         if metrics.get("undefined_reason"):
@@ -2307,7 +2353,6 @@ def format_evaluation_summary(report):
             lines.append(f"Low subject support: fewer than {support['min_groups']} distinct subjects.")
         if not support.get("group_overlap_checked"):
             lines.append("Training/evaluation subject overlap was not checked: paired subject metadata was not supplied.")
-    diagnostics = evaluation.get("diagnostics", {})
     phases = (("Overall fit", "converged", "convergence_warnings"),
               ("Factorization", "factorization_converged", "factorization_convergence_warnings"),
               ("Training projection", "training_projection_converged", "training_projection_convergence_warnings"),
@@ -2714,6 +2759,8 @@ def run_comparison(models, X_train, y_train, X_validation, y_validation, *,
                                                         threads=1 if serial_final else threads,
                                                         sample_ids=validation_ids, train_y=y_train,
                                                         **prediction_options)
+        except ConcurrentOperationError:
+            raise
         except Exception as error:
             if serial_final and isinstance(error, _SerialTimingError):
                 raise

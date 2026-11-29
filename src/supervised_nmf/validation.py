@@ -11,6 +11,7 @@ from numbers import Integral
 import numpy as np
 from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 
+from ._concurrency import warning_state_guard
 from ._labels import _label_values, _validate_class_labels
 
 
@@ -99,6 +100,20 @@ def _validate_fixed_seed(value):
     if not 0 <= value <= 2 ** 32 - 1:
         raise ValueError(message)
     return value
+
+
+def _validate_cv_count(cv):
+    """Return an integer fold count before checking the available class support."""
+    if (isinstance(cv, (bool, np.bool_, np.timedelta64, np.datetime64))
+            or not isinstance(cv, Integral)):
+        raise ValueError(
+            "cv must be an integer fold count. For custom splits, pass cv=k and "
+            "folds=pairs or folds=splitter.split(...)."
+        )
+    cv = int(cv)
+    if cv < 2:
+        raise ValueError("cv must be >= 2.")
+    return cv
 
 
 def validate_metadata(values, n_samples, *, name, unique=False):
@@ -459,10 +474,9 @@ def build_cv_folds(X, y, *, cv=5, seed=0, groups=None, folds=None, _validation_c
     _validate_class_labels(raw_y, y, classes=classes)
     if len(classes) != 2:
         raise ValueError("Calibration currently requires exactly two classes.")
-    if (isinstance(cv, (bool, np.bool_)) or not isinstance(cv, Integral)
-            or cv < 2 or counts.min() < cv):
-        raise ValueError("Every class must have at least cv samples; cv must be >= 2.")
-    cv = int(cv)
+    cv = _validate_cv_count(cv)
+    if counts.min() < cv:
+        raise ValueError("Every class must have at least cv samples.")
     groups = validate_metadata(groups, len(y), name="groups")
     group_keys = None if groups is None else _metadata_keys(groups)
     if group_keys is not None and len(set(group_keys.tolist())) < cv:
@@ -471,8 +485,11 @@ def build_cv_folds(X, y, *, cv=5, seed=0, groups=None, folds=None, _validation_c
         splitter = (StratifiedKFold(n_splits=cv, shuffle=True, random_state=seed)
                     if groups is None else
                     StratifiedGroupKFold(n_splits=cv, shuffle=True, random_state=seed))
-        folds = splitter.split(X, y) if groups is None else splitter.split(X, y, group_keys)
-    folds = list(folds)
+        # The splitter validates its input lazily using sklearn's warning contexts.
+        with warning_state_guard():
+            folds = list(splitter.split(X, y) if groups is None else splitter.split(X, y, group_keys))
+    else:
+        folds = list(folds)
     if len(folds) != cv:
         raise ValueError("Explicit folds must contain exactly cv splits.")
     normalized = []

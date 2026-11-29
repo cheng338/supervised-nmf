@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from numbers import Integral, Real
+from types import FunctionType
 import time
 import warnings
 
@@ -17,10 +18,12 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import LinearSVC
 from sklearn.utils.metaestimators import available_if
-from sklearn.utils.validation import check_consistent_length, check_is_fitted
+from sklearn.utils.validation import _generate_get_feature_names_out, check_consistent_length, check_is_fitted
 
 from .decomposition import FeatureSPA
+from ._concurrency import shared_state_guard, warning_state_guard
 from ._feature_names import _check_input_features
+from ._knn_execution import check_knn_query, knn_may_set_native_limits
 from ._labels import _label_values, _validate_class_label, _validate_class_labels
 from ._mu import transform_mu
 from ._mu_rowwise import transform_mu_rowwise
@@ -63,25 +66,25 @@ def _capture_projection(estimator):
 def _record_warnings(operation, *, diagnostics=None):
     caught = []
     succeeded = False
-    try:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", ConvergenceWarning)
-            result = operation()
-        succeeded = True
-    finally:
-        if diagnostics is not None:
-            diagnostics["last_transform_warnings"] = tuple(
-                str(w.message) for w in caught if issubclass(w.category, ConvergenceWarning))
-        # Failed fits can emit useful diagnostics before raising. Forward those
-        # too, so the comparison runner retains every failed attempt's warning.
-        for warning in caught:
-            try:
-                warnings.warn(warning.message, warning.category, stacklevel=3)
-            except Warning:
-                # A caller may promote warnings to exceptions. Do not replace
-                # an already pending solver error with a forwarded warning.
-                if succeeded:
-                    raise
+    # Replay belongs to the same scope: another projection could otherwise
+    # capture these messages and report the wrong model as nonconverged.
+    with warning_state_guard():
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ConvergenceWarning)
+                result = operation()
+            succeeded = True
+        finally:
+            if diagnostics is not None:
+                diagnostics["last_transform_warnings"] = tuple(
+                    str(w.message) for w in caught if issubclass(w.category, ConvergenceWarning))
+            for warning in caught:
+                try:
+                    warnings.warn(warning.message, warning.category, stacklevel=3)
+                except Warning:
+                    # A promoted warning must not replace a pending solver error.
+                    if succeeded:
+                        raise
     messages = tuple(str(w.message) for w in caught if issubclass(w.category, ConvergenceWarning))
     return result, messages
 
@@ -98,6 +101,14 @@ def _head_supports(method):
             return classifier in {"knn", "logistic"}
         return classifier in {"logistic", "linear_svm"}
     return check
+
+
+def _head_query_scope(head):
+    # sklearn validates dense inputs inside a warning context. Brute-force
+    # neighbor reductions also set BLAS limits inside the query.
+    if knn_may_set_native_limits(head):
+        return shared_state_guard()
+    return warning_state_guard()
 
 
 def _knn_probabilities_preserve_labels(head, coordinates, probabilities):
@@ -124,7 +135,208 @@ def _knn_probabilities_preserve_labels(head, coordinates, probabilities):
             and not (largest[:, -1] - largest[:, 0] <= guard).any())
 
 
-class NMFClassifier(ClassifierMixin, TransformerMixin, BaseEstimator):
+def _custom_attribute_lookup(owner):
+    return (owner.__getattribute__ is not object.__getattribute__
+            or any("__getattr__" in vars(base) for base in owner.__mro__))
+
+
+_NAME_MISSING = object()
+
+
+def _type_attribute(obj, name):
+    """Find a special method in the type hierarchy, bypassing instance attributes."""
+    for base in type(obj).__mro__:
+        if name in vars(base):
+            return vars(base)[name]
+    return _NAME_MISSING
+
+
+def _bind_attribute(attribute, instance):
+    getter = _type_attribute(attribute, "__get__")
+    if getter is _NAME_MISSING:
+        return attribute
+    return getter(attribute, instance, type(instance))
+
+
+def _component_name_provider(owner):
+    for base in owner.__mro__:
+        namespace = vars(base)
+        provider = namespace.get("get_feature_names_out", _NAME_MISSING)
+        if (provider is not _NAME_MISSING and base is not _ClassifierComponentNames
+                and not isinstance(provider, _InheritedNameRoute)
+                and provider is not namespace.get("_snmf_mirrored_name_provider", _NAME_MISSING)):
+            return provider
+    return _NAME_MISSING
+
+
+class _FallbackNameMethod:
+    """Let Python handle instance shadowing and super() lookup."""
+
+    def __init__(self, method):
+        self.method = method
+
+    def __get__(self, instance, owner):
+        mro = owner.__mro__
+        if any("get_feature_names_out" in vars(base) for base in mro[mro.index(_ClassifierComponentNames) + 1:]):
+            target = owner if instance is None else instance
+            return super(_ClassifierComponentNames, target).get_feature_names_out
+        if (instance is not None and _custom_attribute_lookup(owner)
+                and _component_name_provider(owner) is _NAME_MISSING):
+            # Let normal lookup finish, including a subclass that handles a
+            # miss inside __getattribute__ before Python calls __getattr__.
+            raise AttributeError("get_feature_names_out")
+        return self.method.__get__(instance, owner)
+
+
+class _InheritedNameRoute:
+    """Continue at the next C3 entry, including when called via super()."""
+
+    def __init__(self, declaring_class):
+        self.declaring_class = declaring_class
+
+    def __get__(self, instance, owner):
+        target = owner if instance is None else instance
+        return super(self.declaring_class, target).get_feature_names_out
+
+
+class _DataNameRoute(_InheritedNameRoute):
+    """Give a trailing data provider native priority over instance attributes."""
+
+    @staticmethod
+    def _mutation(instance, name):
+        provider = _component_name_provider(type(instance))
+        operation = _type_attribute(provider, name)
+        if operation is _NAME_MISSING:
+            raise AttributeError(name)
+        return _bind_attribute(operation, provider)
+
+    def __set__(self, instance, value):
+        self._mutation(instance, "__set__")(instance, value)
+
+    def __delete__(self, instance):
+        self._mutation(instance, "__delete__")(instance)
+
+
+def _preserve_name_descriptor_precedence(cls):
+    # An earlier stock fallback or inherited route can hide a trailing
+    # provider's descriptor kind. Change only its instance-attribute priority.
+    namespace = next(vars(base) for base in cls.__mro__ if "get_feature_names_out" in vars(base))
+    first = namespace["get_feature_names_out"]
+    mirrored = first is namespace.get("_snmf_mirrored_name_provider", _NAME_MISSING)
+    if not mirrored and not isinstance(first, (_FallbackNameMethod, _InheritedNameRoute)):
+        return
+    provider = _component_name_provider(cls)
+    data_provider = (_type_attribute(provider, "__set__") is not _NAME_MISSING
+                     or _type_attribute(provider, "__delete__") is not _NAME_MISSING)
+    if mirrored or (data_provider and _type_attribute(provider, "__get__") is _NAME_MISSING):
+        # A setter/deleter without __get__ leaves direct reads to the instance
+        # dictionary, while super() returns the provider itself. Expose the
+        # actual object so both operations use Python's native lookup. On a
+        # descendant, resolve the genuine C3 provider past any earlier mirror.
+        if provider is _NAME_MISSING:
+            provider = vars(_ClassifierComponentNames)["get_feature_names_out"]
+        if first is not provider:
+            cls.get_feature_names_out = provider
+            cls._snmf_mirrored_name_provider = provider
+        return
+    if data_provider != isinstance(first, _DataNameRoute):
+        route = _DataNameRoute if data_provider else _InheritedNameRoute
+        cls.get_feature_names_out = route(cls)
+
+
+class _ProviderOutputKeys:
+    """Enable sklearn's native wrapping only for an independently supplied name provider."""
+
+    def __init__(self, keys):
+        self.keys = keys
+
+    def __get__(self, instance, owner):
+        if instance is not None and (
+            "get_feature_names_out" in object.__getattribute__(instance, "__dict__")
+            or _component_name_provider(owner) is not _NAME_MISSING
+            or _custom_attribute_lookup(owner)
+        ):
+            # sklearn checks availability on this instance before wrapping.
+            return self.keys
+        return ()
+
+
+def _last_lookup_hook(cls):
+    if any("__getattr__" in vars(base) for base in cls.__mro__):
+        return "__getattr__"
+    return "__getattribute__"
+
+
+def _enable_stock_name_fallback(cls):
+    """Offer stock names only after the final user-defined lookup declines."""
+    if "transform" not in cls._sklearn_auto_wrap_output_keys or not _custom_attribute_lookup(cls):
+        return
+    hook_name = _last_lookup_hook(cls)
+    current_hook = getattr(cls, hook_name)
+    if getattr(current_hook, "_snmf_stock_name_fallback", None) is current_hook:
+        return
+    local_hook = vars(cls).get(hook_name, _NAME_MISSING)
+    if local_hook is _NAME_MISSING:
+        def call_user(self, name):
+            return getattr(super(cls, self), hook_name)(name)
+    elif type(local_hook) is FunctionType:
+        call_user = local_hook
+    else:
+        def call_user(self, name):
+            return _bind_attribute(local_hook, self)(name)
+
+    def fallback(self, name):
+        try:
+            return call_user(self, name)
+        except AttributeError:
+            if name != "get_feature_names_out":
+                raise
+            owner = type(self)
+            # Let a more-derived hook see the miss. With no __getattr__,
+            # re-raising also preserves the primary hook's original exception.
+            if (getattr(owner, _last_lookup_hook(owner)) is not fallback
+                    or "transform" not in owner._sklearn_auto_wrap_output_keys
+                    or name in object.__getattribute__(self, "__dict__")
+                    or _component_name_provider(owner) is not _NAME_MISSING):
+                raise
+        return _ClassifierComponentNames.get_feature_names_out.__get__(self, owner)
+
+    fallback._snmf_stock_name_fallback = fallback
+    setattr(cls, hook_name, fallback)
+
+
+class _ClassifierComponentNames:
+    # The stock classifier publishes names but returns positional arrays.
+    _sklearn_auto_wrap_output_keys = frozenset()
+
+    def __init_subclass__(cls, **kwargs):
+        use_provider_policy = (
+            "auto_wrap_output_keys" not in kwargs and not cls._sklearn_auto_wrap_output_keys
+        )
+        # sklearn wraps only methods defined on the class being created. Keep
+        # those wrappers available to subclasses that opt in or supply names
+        # of their own, even when they inherit our transform methods.
+        super().__init_subclass__(**kwargs)
+        _preserve_name_descriptor_precedence(cls)
+        if use_provider_policy:
+            cls._sklearn_auto_wrap_output_keys = _ProviderOutputKeys(cls._sklearn_auto_wrap_output_keys)
+        else:
+            _enable_stock_name_fallback(cls)
+
+    def __setstate__(self, state):
+        # A decorator may install its hook after __init_subclass__ has run.
+        if type(self) is not NMFClassifier:
+            _enable_stock_name_fallback(type(self))
+        return super().__setstate__(state)
+
+    @_FallbackNameMethod
+    def get_feature_names_out(self, input_features=None):
+        """Return the fitted coordinate names, validating any supplied input names."""
+        check_is_fitted(self, "n_components_")
+        return _generate_get_feature_names_out(self, self.n_components_, input_features)
+
+
+class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin, BaseEstimator):
     """Binary supervised NMF classifier with an overridable practical default.
 
     ``solver='spa'`` and ``screening='absolute'`` are practical starting defaults
@@ -299,9 +511,10 @@ class NMFClassifier(ClassifierMixin, TransformerMixin, BaseEstimator):
     persisted with the estimator. Evaluation reports contain call-local
     projection diagnostics; ``last_transform_*`` attributes are no longer written
     on the model. A failed prediction does not change the fit's ``converged_``.
-    Third-party query counters may still change. Use separate processes for
-    concurrent evaluations requiring warning isolation; warning capture and
-    native thread controls do not provide a general thread-safety guarantee.
+    Third-party query counters may still change. If another thread owns shared
+    warning or native-limit state needed by this call, the call raises
+    ``ConcurrentOperationError``. Nested calls on the owning
+    thread are supported. Use separate processes for concurrent evaluations.
     """
 
     def __init__(self, n_components=2, *, solver="spa", screening="absolute", percentile=10.0,
@@ -316,6 +529,8 @@ class NMFClassifier(ClassifierMixin, TransformerMixin, BaseEstimator):
                  decision_threshold=None, positive_label=None,
                  projection_solver="auto", projection_workers=1,
                  projection_batch_size=256, projection_native_threads=1):
+        if type(self) is not NMFClassifier:
+            _enable_stock_name_fallback(type(self))
         self.n_components = n_components
         self.solver = solver
         self.screening = screening
@@ -386,12 +601,13 @@ class NMFClassifier(ClassifierMixin, TransformerMixin, BaseEstimator):
         return self._fit(X, y, prepared_selector=selector)
 
     def _fit(self, X, y, prepared_selector=None):
-        _clear_fitted_attributes(self)
-        try:
-            return self._fit_impl(X, y, prepared_selector)
-        except Exception:
+        with warning_state_guard():
             _clear_fitted_attributes(self)
-            raise
+            try:
+                return self._fit_impl(X, y, prepared_selector)
+            except Exception:
+                _clear_fitted_attributes(self)
+                raise
 
     def _fit_impl(self, X, y, prepared_selector=None):
         start = time.perf_counter()
@@ -677,19 +893,23 @@ class NMFClassifier(ClassifierMixin, TransformerMixin, BaseEstimator):
 
     def predict(self, X):
         check_is_fitted(self, "classifier_")
-        head, coordinates = self._head_input(self._prediction_coordinates(X))
-        if self.decision_threshold_ is None:
-            return head.predict(coordinates)
-        return self._labels_from_probabilities(head.predict_proba(coordinates))
+        coordinates = self._prediction_coordinates(X)
+        with _head_query_scope(self.classifier_):
+            head, coordinates = self._head_input(coordinates)
+            check_knn_query(head, coordinates)
+            if self.decision_threshold_ is None:
+                return head.predict(coordinates)
+            return self._labels_from_probabilities(head.predict_proba(coordinates))
 
     def score(self, X, y, sample_weight=None):
         """Return sklearn accuracy while rejecting unsupported target labels."""
         from sklearn.metrics import accuracy_score
 
         predicted = self.predict(X)
-        check_consistent_length(y, predicted, sample_weight)
-        y = _validate_class_labels(y)
-        return accuracy_score(_label_values(y), _label_values(predicted), sample_weight=sample_weight)
+        with warning_state_guard():
+            check_consistent_length(y, predicted, sample_weight)
+            y = _validate_class_labels(y)
+            return accuracy_score(_label_values(y), _label_values(predicted), sample_weight=sample_weight)
 
     def _prediction_coordinates(self, X):
         coordinates = self.transform(X)
@@ -715,7 +935,11 @@ class NMFClassifier(ClassifierMixin, TransformerMixin, BaseEstimator):
     @available_if(_head_supports("predict_proba"))
     def predict_proba(self, X):
         check_is_fitted(self, "classifier_")
-        return self.classifier_.predict_proba(self._prediction_coordinates(X))
+        head = self.classifier_
+        coordinates = self._prediction_coordinates(X)
+        with _head_query_scope(head):
+            check_knn_query(head, coordinates)
+            return head.predict_proba(coordinates)
 
     @available_if(_head_supports("predict_proba"))
     def predict_with_probabilities(self, X):
@@ -731,23 +955,30 @@ class NMFClassifier(ClassifierMixin, TransformerMixin, BaseEstimator):
         weights also retain their native decision.
         """
         check_is_fitted(self, "classifier_")
-        head, coordinates = self._head_input(self._prediction_coordinates(X))
-        probabilities = head.predict_proba(coordinates)
-        if self.decision_threshold_ is not None:
-            labels = self._labels_from_probabilities(probabilities)
-        elif (type(head) is KNeighborsClassifier
-              and _knn_probabilities_preserve_labels(head, coordinates, probabilities)):
-            labels = self.classes_[probabilities.argmax(axis=1)]
-        else:
-            labels = head.predict(coordinates)
+        coordinates = self._prediction_coordinates(X)
+        with _head_query_scope(self.classifier_):
+            head, coordinates = self._head_input(coordinates)
+            check_knn_query(head, coordinates)
+            probabilities = head.predict_proba(coordinates)
+            if self.decision_threshold_ is not None:
+                labels = self._labels_from_probabilities(probabilities)
+            elif (type(head) is KNeighborsClassifier
+                  and _knn_probabilities_preserve_labels(head, coordinates, probabilities)):
+                labels = self.classes_[probabilities.argmax(axis=1)]
+            else:
+                check_knn_query(head, coordinates)
+                labels = head.predict(coordinates)
         return labels, probabilities
 
     @available_if(_head_supports("decision_function"))
     def decision_function(self, X):
         """Return genuine margins toward classes_[1], with one projection."""
         check_is_fitted(self, "classifier_")
-        head, coordinates = self._head_input(self._prediction_coordinates(X))
-        return head.decision_function(coordinates)
+        coordinates = self._prediction_coordinates(X)
+        with _head_query_scope(self.classifier_):
+            head, coordinates = self._head_input(coordinates)
+            check_knn_query(head)
+            return head.decision_function(coordinates)
 
     @available_if(_head_supports("decision_function"))
     def predict_with_decision_function(self, X):
@@ -759,14 +990,18 @@ class NMFClassifier(ClassifierMixin, TransformerMixin, BaseEstimator):
         ``classes_[0]``.
         """
         check_is_fitted(self, "classifier_")
-        head, coordinates = self._head_input(self._prediction_coordinates(X))
-        margins = head.decision_function(coordinates)
-        if self.decision_threshold_ is not None:
-            labels = self._labels_from_probabilities(head.predict_proba(coordinates))
-        else:
-            # Both supported binary margin heads use sklearn's strict > 0
-            # rule. Reuse this score instead of multiplying by the head twice.
-            labels = self.classes_[(margins > 0).astype(np.intp)]
+        coordinates = self._prediction_coordinates(X)
+        with _head_query_scope(self.classifier_):
+            head, coordinates = self._head_input(coordinates)
+            check_knn_query(head)
+            margins = head.decision_function(coordinates)
+            if self.decision_threshold_ is not None:
+                check_knn_query(head, coordinates)
+                labels = self._labels_from_probabilities(head.predict_proba(coordinates))
+            else:
+                # Both supported binary margin heads use sklearn's strict > 0
+                # rule. Reuse this score instead of multiplying by the head twice.
+                labels = self.classes_[(margins > 0).astype(np.intp)]
         return labels, margins
 
     def get_support(self, indices=False):

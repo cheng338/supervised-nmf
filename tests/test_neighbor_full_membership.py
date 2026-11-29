@@ -14,14 +14,13 @@ from sklearn.neighbors import KNeighborsClassifier, NearestNeighbors
 from threadpoolctl import threadpool_limits
 
 import supervised_nmf._neighbors as neighbors
+from supervised_nmf import ConcurrentOperationError
 
 
 ORDINARY = dict(divide="warn", over="warn", under="ignore", invalid="warn")
 QUALIFIED_RUNTIME = sklearn.__version__ == "1.9.1" and joblib.__version__ == "1.6.0"
-SERIAL_BRUTE_RUNTIME = QUALIFIED_RUNTIME or (
-    sklearn.__version__ == "1.9.0" and joblib.__version__ == "1.5.3")
 requires_qualified_runtime = pytest.mark.skipif(
-    not SERIAL_BRUTE_RUNTIME,
+    not QUALIFIED_RUNTIME,
     reason="The stock serial brute full-membership proof requires a qualified pair.",
 )
 
@@ -129,8 +128,8 @@ def test_full_membership_preserves_native_ties_thresholds_and_diagnostics(dtype,
     assert metadata["near_boundary_rows"] == metadata["invalid_vote_rows"] == 0
     assert metadata["uncertain_rows"] == len(Q)  # Certification must not erase diagnostics.
     for current in (label_meta, metadata):
-        assert bool(current.get("full_membership_certified")) is (SERIAL_BRUTE_RUNTIME if algorithm == "brute" else QUALIFIED_RUNTIME)
-        if (SERIAL_BRUTE_RUNTIME if algorithm == "brute" else QUALIFIED_RUNTIME):
+        assert bool(current.get("full_membership_certified")) is QUALIFIED_RUNTIME
+        if QUALIFIED_RUNTIME:
             assert current["accelerated"] and current["public_fallback_query_rows"] == 0
         else:
             assert current["public_fallback_query_rows"] == len(Q)
@@ -149,7 +148,7 @@ def test_supported_layouts_and_returned_arrays_preserve_input_ownership(layout):
     reuse = neighbors._KNNQueryReuse(models, Q)
     first, metadata, _ = predict(reuse, 24)
     assert_probability(first, expected)
-    assert bool(metadata.get("full_membership_certified")) is SERIAL_BRUTE_RUNTIME
+    assert bool(metadata.get("full_membership_certified")) is QUALIFIED_RUNTIME
     first[:] = 17
     second, _, _ = predict(reuse, 24)
     assert_probability(second, expected)
@@ -224,11 +223,11 @@ def test_owned_query_width_and_once_only_accounting_match_native(order):
             actual, metadata, caught = predict(reuse, k)
             assert_probability(actual, expected[k])
             assert not caught
-            if k == 24 and SERIAL_BRUTE_RUNTIME:
+            if k == 24 and QUALIFIED_RUNTIME:
                 assert metadata["full_membership_vote_basis"] == "short_query_training_histogram"
                 assert metadata["full_membership_certified"]
     record = reuse.query_records()[0]
-    if SERIAL_BRUTE_RUNTIME:
+    if QUALIFIED_RUNTIME:
         count = 1 if len(models) == 1 else 4
         assert record["shared_query_neighbor_counts"] == [count]
         assert record["study_short_query_active"]
@@ -329,7 +328,7 @@ def test_optional_histogram_allocation_failure_preserves_native_output_and_retry
         actual, metadata, _ = predict(reuse, 24)
     assert_probability(actual, expected)
     assert not metadata.get("full_membership_certified", False)
-    if SERIAL_BRUTE_RUNTIME:
+    if QUALIFIED_RUNTIME:
         assert failed
         if route == "owned_multi":
             assert reuse.query_records()[0]["shared_query_neighbor_counts"] == [4, 24]
@@ -341,7 +340,7 @@ def test_optional_histogram_allocation_failure_preserves_native_output_and_retry
         _study_call_contract=contract(models) if route != "generic" else None)
     result, retried, _ = predict(retry, 24)
     assert_probability(result, expected)
-    assert bool(retried.get("full_membership_certified")) is SERIAL_BRUTE_RUNTIME
+    assert bool(retried.get("full_membership_certified")) is QUALIFIED_RUNTIME
 
 
 class ReportingBackend(ThreadingBackend):
@@ -480,7 +479,8 @@ def observe_full_native_route(models, Q, backend, *, adapter):
                 reuse = neighbors._KNNQueryReuse(models, Q)
                 predict(reuse, 1)
                 value, metadata, shared = predict(reuse, 24)
-                assert not metadata.get("full_membership_certified", False)
+                if models[24].n_jobs != 1:
+                    assert not metadata.get("full_membership_certified", False)
             else:
                 models[1].predict_proba(Q)
                 value = models[24].predict_proba(Q)
@@ -494,13 +494,25 @@ def observe_full_native_route(models, Q, backend, *, adapter):
 
 @pytest.mark.parametrize("n_jobs", [None, 2])
 @pytest.mark.parametrize("behavior", ["silent", "warning", "error"])
-def test_public_custom_backend_keeps_warning_error_and_callback_sequence(n_jobs, behavior):
+def test_custom_worker_resolution_obeys_warning_policy(n_jobs, behavior):
     _, Q, _, models = problem(zero=True, n_jobs=n_jobs)
     reference = observe_full_native_route(models, Q, ReportingBackend(behavior), adapter=False)
     actual = observe_full_native_route(models, Q, ReportingBackend(behavior), adapter=True)
-    assert actual[1:] == reference[1:]
     if QUALIFIED_RUNTIME:
-        assert len(actual[-1]) == 2
+        assert len(reference[-1]) == 2
+    if not getattr(sys.flags, "context_aware_warnings", False):
+        value, failure, shared, visible, callbacks = actual
+        assert value is None and failure[0] is ConcurrentOperationError
+        assert "n_jobs=1" in failure[1]
+        assert shared == visible == callbacks == []
+        for model in models.values():
+            model.set_params(n_jobs=1)
+        retry = observe_full_native_route(models, Q, ReportingBackend(behavior), adapter=True)
+        serial = observe_full_native_route(models, Q, ReportingBackend(behavior), adapter=False)
+        assert retry[1:] == serial[1:]
+        assert_probability(retry[0], serial[0])
+        return
+    assert actual[1:] == reference[1:]
     if reference[0] is None:
         assert actual[0] is None
     else:

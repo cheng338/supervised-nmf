@@ -34,18 +34,18 @@ the original work has yet to be selected. See [LICENSE](LICENSE) and the
 # Installation
 
 Use Python 3.11 or later. Download the wheel from the
-[GitHub release](https://github.com/cheng338/supervised-nmf/releases/tag/v0.6.1),
+[GitHub release](https://github.com/cheng338/supervised-nmf/releases/tag/v0.6.2),
 then run this command in the download directory.
 
 ```sh
-python -m pip install ./supervised_nmf-0.6.1-py3-none-any.whl
+python -m pip install ./supervised_nmf-0.6.2-py3-none-any.whl
 ```
 
 For the examples, tests and study scripts, use the matching source archive or
 clone the release.
 
 ```sh
-git clone --branch v0.6.1 https://github.com/cheng338/supervised-nmf.git
+git clone --branch v0.6.2 https://github.com/cheng338/supervised-nmf.git
 cd supervised-nmf
 python -m pip install .
 ```
@@ -73,6 +73,9 @@ X_train, X_test, y_train, y_test = train_test_split(
 model = NMFClassifier(random_state=42).fit(X_train, y_train)
 print(model.predict(X_test[:5]))
 ```
+
+[Compare this untuned fit with screened KNN](#compare-with-screened-knn)
+on the same split.
 
 To inspect the fit, use `model.selected_features_` for the retained feature
 indices, `model.components_` for the basis in the original feature space, and
@@ -125,6 +128,30 @@ The [calibration guide](docs/api.md#calibration-and-reporting) covers automatic
 refitting, fallback models and checkpoint reuse. The
 [grouped example](examples/grouped_tuning.py) works through subject-separated
 tuning and final evaluation.
+
+## Compare with screened KNN
+
+The `model` from the quick start runs KNN on two SPA coordinates. The
+baseline below runs KNN directly on the screened features. Both use an
+absolute pooled-t cutoff of 2.0 and five neighbors.
+
+```python
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import make_pipeline
+
+from supervised_nmf import BinaryScreening
+
+screened_knn = make_pipeline(
+    BinaryScreening(score_threshold=2.0),
+    KNeighborsClassifier(n_neighbors=5),
+)
+screened_knn.fit(X_train, y_train)
+print(f"SPA + KNN accuracy: {model.score(X_test, y_test):.0%}")
+print(f"Screening + KNN accuracy: {screened_knn.score(X_test, y_test):.0%}")
+```
+
+These accuracies describe this simulated split. For a new dataset, tune each
+model on the same training folds before scoring either on the reserved test set.
 
 # Solvers and classifiers
 
@@ -188,5 +215,5 @@ python -I scripts/check_wheel.py
 
 # Changelog
 
-See the [0.6.1 release notes](docs/releases/release-0.6.1.md) for upgrade guidance
+See the [0.6.2 release notes](docs/releases/release-0.6.2.md) for upgrade guidance
 and the [changelog](CHANGELOG.md) for release history.

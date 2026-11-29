@@ -5,6 +5,8 @@ from itertools import repeat
 import numpy as np
 from sklearn.utils.validation import check_X_y
 
+from ._concurrency import warning_state_guard
+
 
 _TERMINAL_NUL_MESSAGE = (
     "Class labels ending in a NUL codepoint (\\x00) are not supported; "
@@ -24,7 +26,9 @@ def _label_values(y):
 def _check_labeled_data(X, y, **options):
     """Return validated X, working labels, and labels in the input dtype."""
     target = _label_values(y)
-    X, checked = check_X_y(X, target, **options)
+    # sklearn's dense check opens a warning filter and may warn about column y.
+    with warning_state_guard():
+        X, checked = check_X_y(X, target, **options)
     if target is y:
         return X, _label_values(checked), checked
     return X, checked, np.asarray(y).reshape(checked.shape)

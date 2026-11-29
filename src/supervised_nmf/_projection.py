@@ -18,6 +18,7 @@ import scipy as _scipy
 import threadpoolctl as _threadpoolctl
 from threadpoolctl import ThreadpoolController
 
+from ._concurrency import ConcurrentOperationError, shared_state_guard
 from ._nnls import project_nnls, _QRPrepared, _QRFitCapture, _qr_context
 
 
@@ -319,7 +320,7 @@ def _qr_call_bind(payload):
 
 def _project_shared_block(design, rows, solver, maxiter, batch_size,
                           native_threads, payload):
-    with _native_controller().limit(limits=native_threads):
+    with shared_state_guard(), _native_controller().limit(limits=native_threads):
         prepared = _qr_call_bind(payload)
         return project_nnls(design, rows, solver=solver, maxiter=maxiter,
                             batch_size=batch_size, _qr_prepared=prepared)
@@ -330,13 +331,15 @@ def _qr_parent_payload(design, native_threads, prepared, allow_prepare):
     try:
         if _qr_native_context() is None:
             return None, None
-        with _native_controller().limit(limits=native_threads):
+        with shared_state_guard(), _native_controller().limit(limits=native_threads):
             from ._nnls import _prepare_qr_entry
             entry = _prepare_qr_entry(design, _prepared=prepared, _owned=True,
                                       _allow_prepare=allow_prepare)
         if type(entry) is not _QRPrepared:
             return None, None
         return entry, entry._transport_payload()
+    except ConcurrentOperationError:
+        raise
     except Exception:
         # Only optional parent context/matching/preparation and payload work.
         return None, None
@@ -388,7 +391,7 @@ def _qr_registry_publish(owner, entry):
 
 def _project_weak_block(design, rows, solver, maxiter, batch_size,
                         native_threads, owner, owned=False):
-    with _native_controller().limit(limits=native_threads):
+    with shared_state_guard(), _native_controller().limit(limits=native_threads):
         prepared = capture = None
         # Current public validation still runs inside project_nnls. These are
         # only cheap declines for new optional registry work.
@@ -429,9 +432,8 @@ def validate_projection_parameters(projection_solver, projection_workers,
 
 
 def _project_block(design, rows, solver, maxiter, batch_size, native_threads):
-    # Each process owns its thread controller; callers must not wrap this in
-    # a threading backend with overlapping process-wide controllers.
-    with _native_controller().limit(limits=native_threads):
+    # The limiter sets native caps during construction, so acquire ownership first.
+    with shared_state_guard(), _native_controller().limit(limits=native_threads):
         return project_nnls(design, rows, solver=solver, maxiter=maxiter,
                             batch_size=batch_size)
 

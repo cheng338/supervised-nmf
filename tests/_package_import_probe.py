@@ -147,7 +147,7 @@ def run_case(case, output):
     assert evidence['before']['raw_class'] is False
     assert evidence['before']['module_loaded'] is False
     if case == 'namespace':
-        assert module.__all__ == ['NMFClassifier', 'FeatureSPA', 'BinaryScreening']
+        assert module.__all__ == ['NMFClassifier', 'FeatureSPA', 'BinaryScreening', 'ConcurrentOperationError']
         assert set(module.__all__) | {'classifier'} <= set(dir(module))
         for name in ('missing_public_export', '__missing_private_export__'):
             assert not hasattr(module, name)
@@ -176,6 +176,7 @@ def run_case(case, output):
             assert set(exports) - {'__builtins__'} == set(module.__all__)
             assert exports['FeatureSPA'] is module.FeatureSPA
             assert exports['BinaryScreening'] is module.BinaryScreening
+            assert exports['ConcurrentOperationError'] is module.ConcurrentOperationError
             first = exports['NMFClassifier']
         from supervised_nmf import NMFClassifier
         from supervised_nmf.classifier import NMFClassifier as direct

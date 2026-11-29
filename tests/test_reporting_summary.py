@@ -2,7 +2,11 @@
 
 from copy import deepcopy
 
-from supervised_nmf.evaluation import format_evaluation_summary
+import numpy as np
+import pytest
+
+from supervised_nmf import NMFClassifier
+from supervised_nmf.evaluation import evaluate_classifier, format_evaluation_summary
 
 
 def imbalanced_report():
@@ -35,6 +39,63 @@ def test_high_accuracy_does_not_hide_minority_failure_or_class_balance():
     assert report == before
 
 
+def test_threshold_on_first_class_keeps_second_class_ranking_in_report_and_summary():
+    query = np.array([[1.], [2.], [3.], [4.]])
+    X_train = np.repeat(query, 4, axis=0)
+    # Each query has four exact neighbors with a known number of control labels.
+    y_train = [
+        "case", "control", "control", "control",
+        "case", "case", "control", "control",
+        "case", "case", "case", "control",
+        "case", "case", "case", "case",
+    ]
+    model = NMFClassifier(n_components=1, screening="none", n_neighbors=4,
+                          projection_solver="scipy", decision_threshold=.5,
+                          positive_label="case").fit(X_train, y_train)
+    model.set_params(decision_threshold=0., positive_label="control")
+    report = evaluate_classifier(model, query, ["case", "control", "case", "case"])
+    predictions, metrics = report["predictions"], report["metrics"]
+    assert predictions["positive_class_probability"] == [.75, .5, .25, 0.]
+    assert predictions["predicted_labels"] == ["control", "control", "case", "case"]
+    assert metrics["positive_class"] == "control"
+    assert metrics["confusion_matrix_labels"] == ["case", "control"]
+    assert metrics["confusion_matrix"] == [[2, 1], [0, 1]]
+    assert metrics["average_precision"] == .5
+    assert (metrics["precision"], metrics["recall"], metrics["f1"]) == pytest.approx((.5, 1., 2 / 3))
+
+    text = format_evaluation_summary({"evaluation": report})
+    assert "Ranking metrics use 'control' as the positive class." in text
+    assert "The fitted decision threshold is 0.5 for 'case'." in text
+
+
+@pytest.mark.parametrize(("diagnostics", "threshold_sentence"), [
+    ({"decision_threshold": 0., "positive_label": -1}, "The fitted decision threshold is 0.0 for -1."),
+    ({"decision_threshold": .5000000000000001, "positive_label": -1},
+     "The fitted decision threshold is 0.5000000000000001 for -1."),
+    ({"decision_threshold": .5, "positive_label": 0}, None),
+    ({"decision_threshold": None, "positive_label": -1}, None),
+    ({"decision_threshold": .5}, None),
+    ({}, None),
+])
+def test_summary_uses_available_class_and_active_threshold_metadata(diagnostics, threshold_sentence):
+    report = {"metrics": {"positive_class": 0, "roc_auc": None, "average_precision": None},
+              "diagnostics": diagnostics}
+    text = format_evaluation_summary(report)
+    assert "Ranking metrics use 0 as the positive class." in text
+    if threshold_sentence is None:
+        assert "The fitted decision threshold" not in text
+    else:
+        assert threshold_sentence in text
+
+
+def test_empty_and_multiline_class_labels_remain_distinguishable_in_summary():
+    report = {"metrics": {"positive_class": "two\nlines"},
+              "diagnostics": {"positive_label": "", "decision_threshold": .5}}
+    text = format_evaluation_summary(report)
+    assert "Ranking metrics use 'two\\nlines' as the positive class." in text
+    assert "The fitted decision threshold is 0.5 for ''." in text
+
+
 def test_missing_training_counts_are_not_inferred_from_evaluation():
     report = imbalanced_report()
     report.pop("training_majority_reference")
@@ -65,11 +126,13 @@ def test_failed_prediction_still_reports_known_counts_without_fabricating_metric
     assert "| negative | unavailable | unavailable | 10 | unavailable |" in text
     assert "| positive | unavailable | unavailable | 2 | unavailable |" in text
     assert "| Accuracy |" not in text
+    assert "as the positive class" not in text
 
 
 def test_legacy_missing_precision_and_undefined_metrics_stay_explicit():
     report = {
         "status": "valid",
+        "diagnostics": {"decision_threshold": .5, "positive_label": "other"},
         "metrics": {
             "accuracy": 1, "balanced_accuracy": None,
             "undefined_reason": "Evaluation split contains only one class.",
@@ -80,6 +143,8 @@ def test_legacy_missing_precision_and_undefined_metrics_stay_explicit():
     assert "| Balanced accuracy | unavailable |" in text
     assert "Evaluation split contains only one class." in text
     assert "| absent\\|class | unavailable | 0 | 0 | unavailable |" in text
+    assert "as the positive class" not in text
+    assert "The fitted decision threshold" not in text
 
 
 def test_refit_cost_and_fitted_estimator_components_are_not_added():

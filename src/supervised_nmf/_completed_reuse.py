@@ -6,6 +6,8 @@ import math
 import sys
 import warnings
 
+from ._concurrency import ConcurrentOperationError, native_state_guard, warning_state_guard
+
 
 class _ReuseUnavailable(Exception):
     """An explicit scheduling qualification failed; ordinary spawn remains authoritative."""
@@ -135,6 +137,8 @@ def _try_completed(items, workers, *, describe, invoke):
         descriptors = [describe(item) for item in items]
         hints = all(threads == 1 and (directory / "identity.json").is_file() and (directory / "report.json").is_file()
                     for _, _, directory, threads in descriptors)
+    except ConcurrentOperationError:
+        raise
     except Exception:
         return None
     if not hints:
@@ -143,13 +147,15 @@ def _try_completed(items, workers, *, describe, invoke):
     from ._search_diagnostics import screening_grid_diagnostics
     # This context exists only before any executor/thread is created. The unchanged
     # spawned call emits warnings/errors when prequalification sees a warning.
-    with warnings.catch_warnings(record=True) as caught:
+    with warning_state_guard(), warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         try:
             for estimator, grid, _, _ in descriptors:
                 if not _closed_model(estimator) or not _plain(grid):
                     return None
                 screening_grid_diagnostics(estimator, list(ParameterGrid(grid)))
+        except ConcurrentOperationError:
+            raise
         except Exception:
             # This was only a hint. Ordinary source/data/grid validation decides
             # the authoritative error and its precedence after full spawn.
@@ -168,27 +174,28 @@ def _try_completed(items, workers, *, describe, invoke):
     from threadpoolctl import threadpool_limits
     from .evaluation import _initialized_provenance, provenance
     # Warm before the outer context is created, so it sees probe-loaded libraries.
-    with warnings.catch_warnings(record=True) as caught:
+    with warning_state_guard(), warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         _initialized_provenance(1)
     if caught:
         return None
     try:
-        with threadpool_limits(limits=1):
+        with native_state_guard(), threadpool_limits(limits=1):
             environment = _ReadOnlyEnvironment(provenance(1), provenance=provenance, numpy=np, sklearn=sklearn)
 
             def ordered_reuse():
-                # This is one fresh Python participant. Its real native counts
-                # and thread-local NumPy/sklearn state qualify before any work.
-                environment(1)
-                results = []
-                for item in items:
-                    result = invoke(item, environment)
-                    if result is None:
-                        raise _ReuseUnavailable("incomplete_or_parent_identity")
-                    results.append(result)
-                environment(1)
-                return results
+                # The coordinator owns native limits. This sole worker performs
+                # the sklearn checks and owns their warning contexts.
+                with warning_state_guard():
+                    environment(1)
+                    results = []
+                    for item in items:
+                        result = invoke(item, environment)
+                        if result is None:
+                            raise _ReuseUnavailable("incomplete_or_parent_identity")
+                        results.append(result)
+                    environment(1)
+                    return results
 
             # One submitted callable owns the ordered sequence. A miss, internal
             # qualification signal or authoritative error stops that sequence;

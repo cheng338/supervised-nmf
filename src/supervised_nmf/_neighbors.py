@@ -18,6 +18,8 @@ import numpy as np
 from sklearn.neighbors import KNeighborsClassifier, KDTree, BallTree
 from sklearn import __version__ as _SKLEARN_VERSION, get_config
 
+from ._concurrency import ConcurrentOperationError, warning_state_guard
+from ._knn_execution import check_knn_query
 from ._labels import _label_values
 
 try:
@@ -63,14 +65,9 @@ _FULL_MEMBERSHIP_TREES = {
 from joblib import __version__ as _JOBLIB_CALLBACK_VERSION
 from joblib import parallel as _callback_parallel
 from sklearn.neighbors import _base as _callback_neighbors_base
-from sklearn import utils as _sklearn_utils
 from sklearn.utils import parallel as _tree_parallel
 
 _CALLBACK_MISSING = object()
-# The classifier can retain the generator after the optional utils re-export
-# disappears. Its native prediction remains available in that configuration.
-_tree_slices = vars(_sklearn_utils).get(
-    "gen_even_slices", vars(_callback_neighbors_base).get("gen_even_slices", _CALLBACK_MISSING))
 
 
 def _callback_static(owner, name):
@@ -94,7 +91,6 @@ for _name in ("SequentialBackend", "ThreadingBackend", "LokyBackend", "Multiproc
     _owner = getattr(_callback_parallel, _name, None)
     if isinstance(_owner, type):
         _CALLBACK_STOCK[_owner] = tuple(_callback_static(_owner, name) for name in _CALLBACK_CLASS_FIELDS)
-_TREE_BACKEND_CONFIGURES = tuple((owner, _callback_static(owner, "configure")) for owner in _CALLBACK_STOCK)
 
 
 def _plain_tree_dispatch():
@@ -123,28 +119,6 @@ def _plain_tree_dispatch():
     return (threading_backend is not None and threading_backend is providers.get("ThreadingBackend")
             and (default == "threading" or
                  (loky_backend is not None and loky_backend is providers.get("LokyBackend"))))
-
-
-def _older_serial_brute(model):
-    """Admit the separately qualified older pair only in its stock serial brute domain."""
-    state = object.__getattribute__(model, "__dict__")
-    jobs, method = state.get("n_jobs"), state.get("_fit_method")
-    if (not (jobs is None or (type(jobs) is int and jobs == 1))
-            or type(method) is not str or method != "brute"
-            or _tree_slices is _CALLBACK_MISSING
-            or vars(_sklearn_utils).get("gen_even_slices", _CALLBACK_MISSING) is not _tree_slices
-            or vars(_callback_neighbors_base).get("gen_even_slices") is not _tree_slices
-            or not _plain_tree_dispatch()
-            or not all(_callback_static(owner, "configure") is configure
-                       for owner, configure in _TREE_BACKEND_CONFIGURES)):
-        return False
-    # The existing native callback guard checks stock Joblib resolvers,
-    # backend methods and default sentinels for n_jobs=None. Under ordinary
-    # defaults, stock effective_n_jobs(None) resolves to one.
-    config = get_config()
-    return (config.get("enable_cython_pairwise_dist") is True
-            and config.get("array_api_dispatch") is False
-            and config.get("assume_finite") is False)
 
 
 @lru_cache(maxsize=12)
@@ -691,10 +665,8 @@ def _native_callback_context(model, *, full_membership=True, verified_serial_tre
                 or "__sklearn_tags__" in model.__dict__
                 or "__sklearn_is_fitted__" in model.__dict__):
             return False
-        if full_membership:
-            pair = (_SKLEARN_VERSION, _JOBLIB_CALLBACK_VERSION)
-            if pair != ("1.9.1", "1.6.0") and (pair != ("1.9.0", "1.5.3") or not _older_serial_brute(model)):
-                return False
+        if full_membership and (_SKLEARN_VERSION, _JOBLIB_CALLBACK_VERSION) != ("1.9.1", "1.6.0"):
+            return False
         jobs = model.n_jobs
         if type(jobs) is int and jobs == 1:
             # Original effective_n_jobs returns here without backend lookup.
@@ -866,15 +838,19 @@ class _KNNQueryReuse:
     def _query(self, group):
         if group["queried"]:
             return
-        group["queried"] = True
         model = group["model"]
         start = time.perf_counter()
-        with warnings.catch_warnings(record=True) as caught:
+        with warning_state_guard(), warnings.catch_warnings(record=True) as caught:
+            group["queried"] = True
             warnings.simplefilter("always")
             try:
                 count = min(len(model._fit_X), max(group["ks"]) + 1)
+                check_knn_query(model, self.query)
                 group["distances"], group["indices"] = model.kneighbors(
                     self.query, n_neighbors=count)
+            except ConcurrentOperationError:
+                group["queried"] = False
+                raise
             except Exception as error:
                 # An optimization error must not suppress a valid smaller-k
                 # candidate. Each public selected-k call is still attempted.
@@ -1410,10 +1386,13 @@ class _KNNQueryReuse:
             model = group["model"]
             error = None
             start = time.perf_counter()
-            with warnings.catch_warnings(record=True) as caught:
+            with warning_state_guard(), warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 try:
+                    check_knn_query(model, self.query)
                     distances, indices = model.kneighbors(self.query, n_neighbors=plan["count"])
+                except ConcurrentOperationError:
+                    raise
                 except Exception as failure:
                     error = failure
                 finally:
@@ -1487,6 +1466,7 @@ class _KNNQueryReuse:
             return None
 
     def _public(self, model, probabilities):
+        check_knn_query(model, self.query)
         return (model.predict_proba(self.query) if probabilities
                 else model.predict(self.query))
 

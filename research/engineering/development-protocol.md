@@ -2,10 +2,12 @@
 
 Author: Chang Cheng.
 
-This record follows development through version 0.5.0. Timing and validation
-results apply to the source, hosts and workloads described in each study. The
-study workspace retains the raw observations, source snapshots and test logs.
-See the [0.5.0 release notes](../../docs/releases/release-0.5.0.md) for the published behavior.
+The original studies in this record cover development through version 0.5.0.
+Later annotations identify changes to the behavior described here. Timing and
+validation results apply to the source, hosts and workloads described in each
+study. The study workspace retains the raw observations, source snapshots and
+test logs. See the [0.5.0 release notes](../../docs/releases/release-0.5.0.md)
+for that release and the [changelog](../../CHANGELOG.md) for subsequent releases.
 
 ## Shared runtime identity observation
 

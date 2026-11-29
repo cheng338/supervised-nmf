@@ -2375,9 +2375,11 @@ call `kneighbors` independently. When one of those two methods is replaced,
 the verified stock method can still receive the fitted array. The replacement
 receives a private copy. This also applies when an NMF projection returns
 the fitted KNN coordinates themselves. A replacement `kneighbors` affects
-both calls, so each receives a private copy. Other scikit-learn versions and
-weighting policies require both prediction methods to pass the native checks
-before evaluation borrows the fitted array.
+both calls, so each receives a private copy. When evaluation calls both head
+methods under another scikit-learn version or weighting policy, it requires
+both to pass the native checks before borrowing the fitted array. An NMF
+classifier with an explicit fitted threshold takes its labels from the
+probability call alone.
 Other estimators receive private feature values. For a wrapper that relies
 on recognizing the exact fitted array, evaluate its fitted KNN directly
 on the corresponding coordinates to obtain native self-distances.

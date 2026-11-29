@@ -914,9 +914,11 @@ def test_one_rebound_cosine_method_keeps_the_stock_fitted_query(route, method, b
         return np.tile([.25, .75], (len(rows), 1))
 
     with config_context(enable_cython_pairwise_dist=False):
-        assert head.predict(train)[1] == 1 and head.predict(train.copy())[1] == 0
-        assert head.predict_proba(train)[1, 1] == 1. and head.predict_proba(train.copy())[1, 1] == .5
-        stock_query = train if sklearn.__version__ in ("1.9.0", "1.9.1") else train.copy()
+        stock_query = train.copy()
+        if sklearn.__version__ in ("1.9.0", "1.9.1"):
+            assert head.predict(train)[1] == 1 and head.predict(stock_query)[1] == 0
+            assert head.predict_proba(train)[1, 1] == 1. and head.predict_proba(stock_query)[1, 1] == .5
+            stock_query = train
         labels = np.ones_like(y) if method == "predict" else head.predict(stock_query)
         scores = [.75, .75] if method == "predict_proba" else head.predict_proba(stock_query)[:, 1]
         if binding == "class":

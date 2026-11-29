@@ -11,7 +11,7 @@ from sklearn.model_selection import GroupKFold, StratifiedKFold
 from sklearn.neighbors import KNeighborsClassifier
 
 from supervised_nmf import ConcurrentOperationError, evaluation, study
-from supervised_nmf._concurrency import shared_state_guard, warning_state_guard
+from supervised_nmf._concurrency import native_state_guard, shared_state_guard, warning_state_guard
 from supervised_nmf.validation import build_cv_folds
 
 
@@ -70,6 +70,28 @@ def test_evaluator_propagates_nested_contention(data):
     model = _ContendingClassifier("predict").fit(X, y)
     with pytest.raises(ConcurrentOperationError):
         evaluation.evaluate_classifier(model, X, y)
+
+
+@pytest.mark.skipif(getattr(sys.flags, "context_aware_warnings", False),
+                    reason="Requires process-wide warning capture")
+def test_provenance_inventory_owns_only_warning_state(monkeypatch):
+    calls = []
+    sentinel = RuntimeWarning("inventory warning")
+
+    def inventory():
+        calls.append(1)
+        warnings.warn(sentinel, stacklevel=1)
+        return []
+
+    monkeypatch.setattr(evaluation, "threadpool_info", inventory)
+    with warning_state_guard(), warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always")
+        with pytest.raises(ConcurrentOperationError):
+            _in_worker(evaluation.provenance)
+        assert not calls and not captured
+    with native_state_guard(), pytest.warns(RuntimeWarning) as delivered:
+        assert _in_worker(evaluation.provenance)["threadpools"] == []
+    assert len(calls) == 1 and delivered[0].message is sentinel
 
 
 @pytest.mark.skipif(getattr(sys.flags, "context_aware_warnings", False),

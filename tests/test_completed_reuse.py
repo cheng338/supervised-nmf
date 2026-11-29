@@ -93,6 +93,29 @@ def dummy(tmp_path, count=2):
     return list(range(count)), describe
 
 
+@pytest.mark.skipif(getattr(sys.flags, "context_aware_warnings", False),
+                    reason="Requires process-wide warning capture")
+def test_reuse_limiter_construction_owns_warnings_before_worker_handoff(tmp_path, monkeypatch):
+    items, describe = dummy(tmp_path, 1)
+    original_limits = threadpoolctl.threadpool_limits
+    constructions = []
+
+    def acquire_warning_guard():
+        with reuse.warning_state_guard():
+            pass
+
+    with RealThreadPoolExecutor(max_workers=1) as competitor:
+        def checked_limits(*args, **kwargs):
+            with pytest.raises(reuse.ConcurrentOperationError):
+                competitor.submit(acquire_warning_guard).result(timeout=5)
+            constructions.append(1)
+            return original_limits(*args, **kwargs)
+
+        monkeypatch.setattr(threadpoolctl, "threadpool_limits", checked_limits)
+        result = reuse._try_completed(items, 1, describe=describe, invoke=lambda item, env: item)
+    assert len(constructions) == 1 and result == items
+
+
 @pytest.mark.parametrize("workers,count", [(1, 2), (8, 1)])
 def test_actual_completed_science_guards_and_no_worker_setter(tmp_path, monkeypatch, completed, workers, count):
     directories, original, describe, invoke, _, _ = completed

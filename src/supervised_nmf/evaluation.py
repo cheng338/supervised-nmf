@@ -417,11 +417,15 @@ def provenance(threads=1):
         if not any(module_file.samefile(path) for path in sources):
             raise FileNotFoundError(errno.ENOENT, "Running module is missing from the package source manifest", module_file)
     source_hashes = {p.name: hashlib.sha256(_source_bytes(p)).hexdigest() for p in sources}
-    return {"python": platform.python_version(), "platform": platform.platform(),
+    info = {"python": platform.python_version(), "platform": platform.platform(),
             "processor": platform.processor(), "logical_cpus": os.cpu_count(),
             "conda_environment": os.environ.get("CONDA_DEFAULT_ENV"),
             "versions": versions, "source_sha256": source_hashes,
-            "native_threads_requested": threads, "threadpools": threadpool_info()}
+            "native_threads_requested": threads}
+    # Discovering incompatible OpenMP runtimes can emit a warning on this thread.
+    with warning_state_guard():
+        info["threadpools"] = threadpool_info()
+    return info
 
 
 def _initialized_provenance(threads):

@@ -22,6 +22,10 @@ estimator supplied to calibration. For a default head that inherits its worker
 count from Joblib, run the call inside
 `joblib.parallel_config(backend="threading", n_jobs=1)`. The caller chooses
 whether to change worker count because doing so can change a vote near a tie.
+If you change the worker count or Joblib backend for a checkpointed search,
+use a fresh checkpoint file or directory so every fold runs under the new
+settings. After temporary contention, you can resume an eligible checkpoint
+with the original settings.
 See [prediction state and diagnostics](https://github.com/cheng338/supervised-nmf/blob/v0.6.2/docs/api.md#prediction-state-and-diagnostics)
 for the supported parallel paths and pipeline cases.
 

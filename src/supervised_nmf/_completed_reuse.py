@@ -1,5 +1,6 @@
 """Private guarded reuse of completed Linux study checkpoints."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from contextvars import Context
 import json
 import math
@@ -180,7 +181,11 @@ def _try_completed(items, workers, *, describe, invoke):
     if caught:
         return None
     try:
-        with native_state_guard(), threadpool_limits(limits=1):
+        with native_state_guard(), ExitStack() as limits:
+            # The limiter inventories libraries during construction. Release
+            # warning ownership before the worker performs its own checks.
+            with warning_state_guard():
+                limits.enter_context(threadpool_limits(limits=1))
             environment = _ReadOnlyEnvironment(provenance(1), provenance=provenance, numpy=np, sklearn=sklearn)
 
             def ordered_reuse():

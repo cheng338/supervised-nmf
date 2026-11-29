@@ -780,15 +780,22 @@ check can also reject a serial call before identifying the final estimator.
 Use an ordinary pipeline with inspectable fitted steps in that case.
 
 To retry a stock KNN, set `n_jobs=1` on its fitted head. For calibration,
-set it on the estimator supplied to the search. The KNN created by
-`NMFClassifier` inherits Joblib's count by default, so running the call in
+set it on the supplied KNN estimator or pipeline step and check any `n_jobs`
+values in the parameter grid. The KNN created by `NMFClassifier` inherits
+Joblib's count by default, so running the call in
 `joblib.parallel_config(backend="threading", n_jobs=1)` also provides a
 one-worker retry for that head. Choosing a different worker
-count can change distances and votes near a tie. Successful calls preserve
-the requested calculation. Stock process-backed tree queries and qualified
-compiled brute-force queries can run at their requested width. Even with
-an outer process backend, scikit-learn can select threads for a chunked
-brute-force query. Qualifying compiled brute force requires the actual input
+count can change distances and votes near a tie. If you change the KNN worker
+count or Joblib backend for a checkpointed search, start with a fresh checkpoint
+file or directory so every fold uses the same settings. Standalone calibration
+can reuse saved folds when only the inherited Joblib settings change. After
+temporary contention, you can resume an eligible checkpoint with the original
+settings.
+
+Successful calls preserve the requested calculation. Stock process-backed tree
+queries and qualified compiled brute-force queries can run at their requested
+width. Even with an outer process backend, scikit-learn can select threads
+for a chunked brute-force query. Qualifying compiled brute force requires the actual input
 to the head. A call that delegates an intact pipeline or a custom combined
 or margin method can therefore require a one-worker retry. The delegated
 method can change the input dtype and cause scikit-learn to select a different

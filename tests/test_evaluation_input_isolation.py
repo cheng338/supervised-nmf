@@ -1,5 +1,6 @@
 """Held-out predictions and fingerprints refer to the original array values."""
 
+import multiprocessing
 from threading import Lock
 
 import numpy as np
@@ -12,6 +13,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import FunctionTransformer, StandardScaler
 from sklearn.svm import LinearSVC
 
+from supervised_nmf import ConcurrentOperationError
 from supervised_nmf.evaluation import _private_input, data_fingerprint, evaluate_classifier, run_comparison
 
 
@@ -91,12 +93,19 @@ class LockedCoordinates:
         return values.copy() if copy else values
 
 
+class ProcessLockedCoordinates(LockedCoordinates):
+    def __init__(self, values):
+        self.values = values
+        self.lock = multiprocessing.get_context("spawn").Lock()
+
+
 class InheritedLogistic(LogisticRegression):
     pass
 
 
-@pytest.mark.parametrize("project", [LockedCoordinates, lambda rows: [memoryview(row) for row in rows]],
-                         ids=["array_provider", "buffer_sequence"])
+@pytest.mark.parametrize("project", [LockedCoordinates, lambda rows: [memoryview(row) for row in rows],
+                                     ProcessLockedCoordinates],
+                         ids=["array_provider", "buffer_sequence", "process_lock"])
 @pytest.mark.parametrize("head", [LogisticRegression(), LinearSVC(dual=False), InheritedLogistic()],
                          ids=["logistic", "svm", "inherited_logistic"])
 def test_numeric_head_accepts_projection_with_an_uncopyable_resource(head, project):
@@ -112,6 +121,24 @@ def test_numeric_head_accepts_projection_with_an_uncopyable_resource(head, proje
         np.testing.assert_allclose(report["predictions"]["positive_class_decision_margin"], model.decision_function(query))
     else:
         np.testing.assert_allclose(report["predictions"]["positive_class_probability"], model.predict_proba(query)[:, 1])
+
+
+@pytest.mark.parametrize("error", [MemoryError, ConcurrentOperationError])
+def test_resource_or_contention_error_takes_precedence_over_materialization(error):
+    class InterruptedCoordinates(LockedCoordinates):
+        def __deepcopy__(self, memo):
+            raise error("copy interrupted")
+
+    train = np.arange(6.)[:, None]
+    truth = np.array([0, 0, 0, 1, 1, 1])
+    model = make_pipeline(FunctionTransformer(InterruptedCoordinates), LogisticRegression()).fit(train, truth)
+    if error is ConcurrentOperationError:
+        with pytest.raises(ConcurrentOperationError, match="copy interrupted"):
+            evaluate_classifier(model, train, truth)
+    else:
+        report = evaluate_classifier(model, train, truth)
+        assert report["status"] == "failed"
+        assert (report["error_type"], report["error"]) == ("MemoryError", "copy interrupted")
 
 
 @pytest.mark.parametrize("readonly", [False, True])

@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from contextlib import contextmanager, ExitStack, nullcontext
-from copy import Error as CopyError, deepcopy
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
@@ -2260,11 +2260,15 @@ def _public_query_needs_original(estimator, raw):
 def _evaluation_head_input(head, projected):
     if _evaluation_knn_needs_original(head, projected):
         return projected
+    if type(projected) in (np.ndarray, memoryview):
+        return _private_query(projected)
     try:
         return _private_query(projected)
-    except (TypeError, NotImplementedError, CopyError):
-        # An unnamed numeric projection may contain an uncopyable resource,
-        # including a buffer nested in a sequence. Isolate its numeric values.
+    except (ConcurrentOperationError, MemoryError):
+        raise
+    except Exception:
+        # Copy hooks and resource reducers have no common exception for an
+        # unsupported copy. Only fall back for an unnamed numeric projection.
         if _input_feature_names(projected) is not None:
             raise
         values = np.asarray(projected)

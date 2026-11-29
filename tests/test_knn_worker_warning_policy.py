@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+from types import MethodType
 import warnings
 
 import joblib
@@ -870,11 +871,157 @@ def test_custom_knn_callbacks_receive_private_training_query(hook, monkeypatch):
         monkeypatch.setattr(KNeighborsClassifier, "predict_proba", lambda self, rows: probability(rows))
         estimator = Pipeline([("knn", head)])
     with config_context(enable_cython_pairwise_dist=False):
+        if hook == "class_probability":
+            expected_labels = head.predict(original.copy())
         report = evaluate_classifier(estimator, train, y)
     assert report["status"] == "valid", report
     assert seen and not any(seen)
     np.testing.assert_array_equal(train, original)
     assert report["data_sha256"] == data_fingerprint(original, y)
+    if hook == "class_probability":
+        np.testing.assert_array_equal(report["predictions"]["predicted_labels"], expected_labels)
+        np.testing.assert_array_equal(report["predictions"]["positive_class_probability"], [.75, .75])
+
+
+@pytest.mark.parametrize("route", ["direct", "pipeline", "nmf", "nmf_threshold"])
+@pytest.mark.parametrize("method", ["predict", "predict_proba", "kneighbors"])
+@pytest.mark.parametrize("binding", ["class", "instance"])
+def test_rebound_knn_preserves_native_labels_scores_and_inputs(binding, method, route, monkeypatch):
+    train = np.array([[0.], [1.], [9.], [10.]])
+    original = train.copy()
+    y = np.array([0, 0, 1, 1])
+    calls = []
+
+    def replacement(self, rows, *args, **kwargs):
+        calls.append((np.shares_memory(rows, train), rows.copy()))
+        rows.fill(17.)
+        if method == "predict":
+            return np.ones(len(rows), dtype=int)
+        if method == "predict_proba":
+            return np.tile([.25, .75], (len(rows), 1))
+        # Two public calls deliberately select different neighbors.
+        index = 0 if len(calls) == 1 else len(train) - 1
+        return np.ones((len(rows), 1)), np.full((len(rows), 1), index)
+
+    if route.startswith("nmf"):
+        estimator = NMFClassifier(screening="none", n_components=1, n_neighbors=1, weights="distance",
+                                  decision_threshold=.8 if route == "nmf_threshold" else None).fit(train, y)
+        head = estimator.classifier_
+        estimator.transform = lambda rows: train
+    else:
+        head = KNeighborsClassifier(n_neighbors=1, algorithm="kd_tree", weights="distance", n_jobs=1).fit(train, y)
+        estimator = head
+        if route == "pipeline":
+            transform = FunctionTransformer(lambda rows: train).fit(train)
+            estimator = Pipeline([("projection", transform), ("knn", head)])
+    if binding == "class":
+        monkeypatch.setattr(KNeighborsClassifier, method, replacement)
+    else:
+        monkeypatch.setattr(head, method, MethodType(replacement, head))
+
+    if route == "nmf_threshold":
+        expected_scores = head.predict_proba(original.copy())[:, 1]
+        expected_labels = (expected_scores > .8).astype(int)
+    else:
+        expected_labels = head.predict(original.copy())
+        expected_scores = head.predict_proba(original.copy())[:, 1]
+    expected_calls = len(calls)
+    calls.clear()
+    report = evaluate_classifier(estimator, train, y)
+    assert report["status"] == "valid", report
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], expected_labels)
+    np.testing.assert_array_equal(report["predictions"]["positive_class_probability"], expected_scores)
+    assert len(calls) == expected_calls
+    for borrowed, values in calls:
+        assert not borrowed
+        np.testing.assert_array_equal(values, original)
+    np.testing.assert_array_equal(train, original)
+    assert report["data_sha256"] == data_fingerprint(original, y)
+
+
+@pytest.mark.parametrize("binding", ["class", "instance"])
+def test_nmf_threshold_ignores_unused_predict_override_on_fitted_cosine_query(binding, monkeypatch):
+    from tests.test_weighted_knn_consistency import wrapper
+
+    train = np.array([[1., 0.], [0., 0.]])
+    y = np.array([0, 1])
+    head = KNeighborsClassifier(n_neighbors=2, algorithm="brute", weights="distance",
+                                metric="cosine", n_jobs=1).fit(train, y)
+    model = wrapper(head, threshold=.75)
+    model.transform = lambda rows: train
+
+    def unused(*args):
+        pytest.fail("fitted threshold called predict")
+
+    monkeypatch.setattr(KNeighborsClassifier if binding == "class" else head, "predict", unused)
+    with config_context(enable_cython_pairwise_dist=False):
+        expected = head.predict_proba(train)[:, 1]
+        assert expected[1] > .75 and head.predict_proba(train.copy())[1, 1] <= .75
+        labels, probabilities = model.predict_with_probabilities(train)
+    np.testing.assert_array_equal(probabilities[:, 1], expected)
+    np.testing.assert_array_equal(labels, expected > .75)
+
+
+def test_nmf_rebound_prediction_accepts_uncopyable_numeric_projection(monkeypatch):
+    from tests.test_evaluation_input_isolation import LockedCoordinates
+    from tests.test_weighted_knn_consistency import wrapper
+
+    train = np.arange(6., dtype=float)[:, None]
+    y = np.array([0, 0, 0, 1, 1, 1])
+    head = KNeighborsClassifier(n_neighbors=1, weights="distance", n_jobs=1).fit(train, y)
+    model = wrapper(head)
+    projection = LockedCoordinates(train.copy())
+    model.transform = lambda rows: projection
+
+    def predict(rows):
+        rows.fill(17.)
+        return np.ones(len(rows), dtype=int)
+
+    monkeypatch.setattr(head, "predict", predict)
+    labels, scores = model.predict_with_probabilities(train)
+    np.testing.assert_array_equal(labels, np.ones_like(y))
+    np.testing.assert_array_equal(scores, head.predict_proba(train.copy()))
+    np.testing.assert_array_equal(projection.values, train)
+
+
+@pytest.mark.parametrize("lookup", ["__getattribute__", "__getattr__"])
+def test_dynamic_knn_lookup_declines_reuse_and_fitted_query_before_binding(lookup, monkeypatch):
+    from supervised_nmf.evaluation import _evaluation_knn_can_reuse, _evaluation_knn_needs_original
+
+    train = np.array([[1., 0.], [0., 0.]])
+    head = KNeighborsClassifier(n_neighbors=1, algorithm="brute", n_jobs=1).fit(train, [0, 1])
+
+    def dynamic(self, name):
+        pytest.fail(f"qualification invoked dynamic lookup for {name}")
+
+    monkeypatch.setattr(KNeighborsClassifier, lookup, dynamic, raising=False)
+    assert not _evaluation_knn_can_reuse(head, train)
+    assert not _evaluation_knn_needs_original(head, train)
+
+
+def test_knn_prediction_method_restored_after_preimport_class_override():
+    script = """
+from functools import wraps
+import sys
+from sklearn.neighbors import KNeighborsClassifier
+sys.path.insert(0, sys.argv[1])
+head = KNeighborsClassifier()
+original = KNeighborsClassifier.predict_proba
+@wraps(original)
+def replacement(self, rows):
+    raise AssertionError("unexpected call during qualification")
+KNeighborsClassifier.predict_proba = replacement
+from supervised_nmf._neighbors import _native_knn_prediction_methods
+assert not _native_knn_prediction_methods(head)
+KNeighborsClassifier.predict_proba = original
+assert _native_knn_prediction_methods(head)
+KNeighborsClassifier.predict_proba = replacement
+assert not _native_knn_prediction_methods(head)
+KNeighborsClassifier.predict_proba = original
+assert _native_knn_prediction_methods(head)
+"""
+    src = Path(supervised_nmf.__file__).resolve().parent.parent
+    subprocess.run([sys.executable, "-I", "-B", "-c", script, str(src)], check=True)
 
 
 @pytest.mark.parametrize("strict", [False, True])

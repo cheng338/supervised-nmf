@@ -958,6 +958,22 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         coordinates = self._prediction_coordinates(X)
         with _head_query_scope(self.classifier_):
             head, coordinates = self._head_input(coordinates)
+            if type(head) is KNeighborsClassifier:
+                from ._neighbors import _native_knn_prediction_methods
+
+                if not _native_knn_prediction_methods(head, probability_only=self.decision_threshold_ is not None):
+                    from ._input_copy import _private_head_query
+
+                    # A replacement can mutate even a transformer-owned array.
+                    # Native labels and scores each start from the same projection.
+                    score_input = _private_head_query(coordinates)
+                    if self.decision_threshold_ is None:
+                        label_input = _private_head_query(coordinates)
+                        check_knn_query(head, label_input)
+                        labels = head.predict(label_input)
+                        check_knn_query(head, score_input)
+                        return labels, head.predict_proba(score_input)
+                    coordinates = score_input
             check_knn_query(head, coordinates)
             probabilities = head.predict_proba(coordinates)
             if self.decision_threshold_ is not None:

@@ -15,7 +15,7 @@ from pathlib import Path
 from types import CodeType, FunctionType, GetSetDescriptorType
 
 import numpy as np
-from sklearn.neighbors import KNeighborsClassifier, KDTree, BallTree
+from sklearn.neighbors import KNeighborsClassifier, KDTree, BallTree, _classification
 from sklearn import __version__ as _SKLEARN_VERSION, get_config
 
 from ._concurrency import ConcurrentOperationError, warning_state_guard
@@ -515,17 +515,76 @@ def _capture_callback_bindings(slots, functions):
     return True
 
 
+_KNN_PREDICTION_METHODS = (
+    (KNeighborsClassifier, _classification, "KNeighborsClassifier", "predict"),
+    (KNeighborsClassifier, _classification, "KNeighborsClassifier", "predict_proba"),
+    (KNeighborsClassifier, _callback_neighbors_base, "KNeighborsMixin", "kneighbors"),
+)
+_KNN_PREDICTION_BINDINGS = {}
+
+
+def _capture_query_method(receiver, module, owner_name, name, slots, functions):
+    owner = vars(module).get(owner_name)
+    for ancestor in receiver.__mro__:
+        namespace = vars(ancestor)
+        descriptor = namespace.get(name, _CALLBACK_MISSING)
+        slots.append((namespace, name, descriptor))
+        if ancestor is owner:
+            break
+        if descriptor is not _CALLBACK_MISSING:
+            return False
+    else:
+        return False
+    function = descriptor
+    if receiver is not KNeighborsClassifier:
+        if type(descriptor) is not classmethod:
+            return False
+        function = descriptor.__func__
+    return _capture_query_function(function, module, owner_name + "." + name, slots, functions)
+
+
+def _unchanged_query_bindings(slots, functions):
+    return (all(namespace.get(name, _CALLBACK_MISSING) is value for namespace, name, value in slots)
+            and all(function.__code__ is code and function.__defaults__ is defaults
+                    and function.__kwdefaults__ is keywords
+                    for function, code, defaults, keywords in functions))
+
+
+def _plain_knn_method_lookup():
+    return (_callback_static(KNeighborsClassifier, "__getattribute__") is object.__getattribute__
+            and _callback_static(KNeighborsClassifier, "__getattr__") is _CALLBACK_MISSING)
+
+
+def _native_knn_prediction_methods(head, *, probability_only=False):
+    """Qualify the instance and class bindings used for this KNN prediction."""
+    if not _plain_knn_method_lookup():
+        return False
+    methods = _KNN_PREDICTION_METHODS[1:] if probability_only else _KNN_PREDICTION_METHODS
+    state = vars(head)
+    if any(name in state for _, _, _, name in methods):
+        return False
+    bindings = _KNN_PREDICTION_BINDINGS.get(probability_only)
+    if bindings is None:
+        # Verify the installed methods once. A pre-import replacement is never
+        # captured as stock and the original can qualify after restoration.
+        slots, functions = [], []
+        for receiver, module, owner, name in methods:
+            if not _capture_query_method(receiver, module, owner, name, slots, functions):
+                return False
+        bindings = KNeighborsClassifier.__mro__, slots, functions
+        _KNN_PREDICTION_BINDINGS[probability_only] = bindings
+    mro, slots, functions = bindings
+    return KNeighborsClassifier.__mro__ is mro and _unchanged_query_bindings(slots, functions)
+
+
 def _capture_query_bindings(brute):
     """Capture raw lookup slots only after comparing them with the installed definitions."""
-    from sklearn.neighbors import _classification
     from sklearn.utils import _tags, arrayfuncs, extmath, fixes, validation
 
     if vars(_classification).get("KNeighborsClassifier") is not KNeighborsClassifier:
         return None
-    methods = [(KNeighborsClassifier, _callback_neighbors_base, "KNeighborsMixin", "kneighbors"),
-               (KNeighborsClassifier, _callback_neighbors_base, "KNeighborsMixin", "_kneighbors_reduce_func"),
-               (KNeighborsClassifier, _classification, "KNeighborsClassifier", "predict"),
-               (KNeighborsClassifier, _classification, "KNeighborsClassifier", "predict_proba")]
+    methods = [*_KNN_PREDICTION_METHODS,
+               (KNeighborsClassifier, _callback_neighbors_base, "KNeighborsMixin", "_kneighbors_reduce_func")]
     slots, functions = [], []
     if not _capture_callback_bindings(slots, functions):
         return None
@@ -601,24 +660,7 @@ def _capture_query_bindings(brute):
                             (dispatch, _dispatcher, metrics_owner, "valid_metrics")))
 
     for receiver, module, owner_name, name in methods:
-        owner = vars(module).get(owner_name)
-        for ancestor in receiver.__mro__:
-            namespace = vars(ancestor)
-            descriptor = namespace.get(name, _CALLBACK_MISSING)
-            slots.append((namespace, name, descriptor))
-            if ancestor is owner:
-                break
-            if descriptor is not _CALLBACK_MISSING:
-                return None
-        else:
-            return None
-        function = descriptor
-        if receiver is not KNeighborsClassifier:
-            if type(descriptor) is not classmethod:
-                return None
-            function = descriptor.__func__
-        qualified_name = owner_name + "." + name
-        if not _capture_query_function(function, module, qualified_name, slots, functions):
+        if not _capture_query_method(receiver, module, owner_name, name, slots, functions):
             return None
     return slots, functions, hierarchies, cells, tree_state
 
@@ -655,10 +697,7 @@ def _native_query_bindings(state, shared_state):
     except (IndexError, KeyError, RuntimeError, ValueError):  # emptied cell or concurrently changed state
         return False
     return (all(owner.__mro__ is mro for owner, mro in hierarchies)
-            and all(namespace.get(name, _CALLBACK_MISSING) is value for namespace, name, value in slots)
-            and all(function.__code__ is code and function.__defaults__ is defaults
-                    and function.__kwdefaults__ is keywords
-                    for function, code, defaults, keywords in functions))
+            and _unchanged_query_bindings(slots, functions))
 
 
 def _native_callback_context(model, *, full_membership=True, verified_serial_tree=False):

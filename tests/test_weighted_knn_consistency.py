@@ -1,4 +1,6 @@
 """Weighted KNN convenience paths must preserve the native fitted decision."""
+from contextlib import contextmanager
+import sys
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -36,6 +38,23 @@ def wrapper(head, threshold=None, positive_index=1):
     return model
 
 
+@contextmanager
+def native_label_inputs(head):
+    code = KNeighborsClassifier.predict.__code__
+    calls = []
+
+    def profile(frame, event, arg):
+        if event == "call" and frame.f_code is code and frame.f_locals["self"] is head:
+            calls.append(frame.f_locals["X"])
+
+    previous = sys.getprofile()
+    try:
+        sys.setprofile(profile)
+        yield calls
+    finally:
+        sys.setprofile(previous)
+
+
 @pytest.mark.parametrize("labels", [np.array([0, 1]), np.array(["absent", "present"])])
 def test_roundoff_tie_combined_labels_match_native_predict(labels):
     X, y, query = near_tie_data()
@@ -44,11 +63,11 @@ def test_roundoff_tie_combined_labels_match_native_predict(labels):
     expected = head.predict(query)
     expected_proba = head.predict_proba(query)
     assert abs(expected_proba[0, 1] - .5) < 1e-14
-    with patch.object(head, "kneighbors", wraps=head.kneighbors) as neighbors:
+    with native_queries({head.n_neighbors: head}) as neighbors:
         predicted, probability = model.predict_with_probabilities(query)
     np.testing.assert_array_equal(predicted, expected)
     np.testing.assert_array_equal(probability, expected_proba)
-    assert neighbors.call_count == 2
+    assert len(neighbors) == 2
     model.transform.assert_called_once_with(query)
 
 
@@ -74,10 +93,10 @@ def test_unambiguous_votes_keep_one_neighbor_query(dtype, weights, algorithm):
     head = KNeighborsClassifier(n_neighbors=3, weights=weights, algorithm=algorithm).fit(X, y)
     expected, expected_proba = head.predict(query), head.predict_proba(query)
     model = wrapper(head)
-    with patch.object(head, "kneighbors", wraps=head.kneighbors) as neighbors:
+    with native_queries({head.n_neighbors: head}) as neighbors:
         predicted, probability = model.predict_with_probabilities(query)
     # sklearn's native uniform/brute path bypasses Python kneighbors.
-    assert neighbors.call_count <= 1
+    assert len(neighbors) <= 1
     np.testing.assert_array_equal(predicted, expected)
     np.testing.assert_array_equal(probability, expected_proba)
     model.transform.assert_called_once_with(query)
@@ -89,9 +108,9 @@ def test_roundoff_fallback_preserves_whole_query_batch():
     head = KNeighborsClassifier(n_neighbors=32, weights="distance", algorithm="kd_tree").fit(X, y)
     model = wrapper(head)
     expected = head.predict(query)
-    with patch.object(head, "predict", wraps=head.predict) as native:
+    with native_label_inputs(head) as calls:
         predicted, _ = model.predict_with_probabilities(query)
-    native.assert_called_once_with(query)
+    assert len(calls) == 1 and calls[0] is query
     np.testing.assert_array_equal(predicted, expected)
     model.transform.assert_called_once_with(query)
 
@@ -136,9 +155,9 @@ def test_callable_weights_delegate_to_native_decision():
     query = np.array([[.2], [4.9]])
     model = wrapper(head)
     expected = head.predict(query)
-    with patch.object(head, "predict", wraps=head.predict) as native:
+    with native_label_inputs(head) as calls:
         predicted, _ = model.predict_with_probabilities(query)
-    native.assert_called_once_with(query)
+    assert len(calls) == 1 and calls[0] is query
     np.testing.assert_array_equal(predicted, expected)
     model.transform.assert_called_once_with(query)
 

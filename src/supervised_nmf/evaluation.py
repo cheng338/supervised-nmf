@@ -10,7 +10,6 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from contextlib import contextmanager, ExitStack, nullcontext
-from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
@@ -70,11 +69,12 @@ from ._calibration_report import (
 )
 from ._feature_names import _input_feature_names, _named_frame_backend, _named_matrix
 from ._knn_execution import check_knn_query
+from ._input_copy import _private_head_query, _private_input, _private_query
 from ._identity import (
     _extended_float_json, _share_calibration_observation, _source_bytes, configuration_identity, implementation_sources,
 )
 from ._labels import _check_labeled_data, _label_values, _validate_class_label, _validate_class_labels
-from ._neighbors import _is_integer_index, _native_query_bindings
+from ._neighbors import _is_integer_index, _native_knn_prediction_methods, _native_query_bindings, _plain_knn_method_lookup
 from ._search_diagnostics import mark_inactive_refinement, screening_grid_diagnostics
 from .screening import BinaryScreening, _clear_fitted_attributes
 from .validation import (
@@ -1230,61 +1230,6 @@ def _check_serial_workers(model):
         raise _SerialTimingError(f"Serial timing requires one worker and one native thread for {', '.join(overrides)}.")
 
 
-def _private_input(array):
-    """Copy input for an independent call, preserving table metadata or array flags."""
-    if isinstance(array, memoryview):
-        # deepcopy cannot copy a memoryview. Keep its numeric buffer interface.
-        private = np.array(array, copy=True, order="K")
-        if array.readonly:
-            private.flags.writeable = False
-        return memoryview(private)
-    if not isinstance(array, np.ndarray):
-        return deepcopy(array)
-    private = array.copy(order="K")
-    if not array.flags.writeable:
-        private.flags.writeable = False
-    return private
-
-
-def _private_query(array):
-    """Give a query independent storage while retaining numerical dispatch layout."""
-    if type(array) is not np.ndarray or array.ndim != 2 or array.dtype.kind not in "buifc":
-        return _private_input(array)
-    if not array.size or (array.flags.aligned and (array.flags.c_contiguous or array.flags.f_contiguous)):
-        private = _private_input(array)
-        if not array.flags.aligned:
-            private.flags.aligned = False
-        return private
-
-    itemsize = array.itemsize
-    strides = list(array.strides)
-    span = itemsize + sum((size - 1) * abs(step) for size, step in zip(array.shape, strides))
-    if span > 2 * array.nbytes:
-        # Widely spaced elements can cover a much larger buffer than the query.
-        # Keep the inner axis, stride signs, unit steps and gaps with bounded padding.
-        fast = min(range(2), key=lambda axis: abs(strides[axis]))
-        slow = 1 - fast
-        strides[fast] = max(-2 * itemsize, min(strides[fast], 2 * itemsize))
-        if strides[slow]:
-            padded = 2 * array.shape[fast] * itemsize
-            strides[slow] = padded if strides[slow] > 0 else -padded
-
-    travel = [(size - 1) * step for size, step in zip(array.shape, strides)]
-    span = itemsize + sum(abs(distance) for distance in travel)
-    offset = sum(-distance for distance in travel if distance < 0)
-    alignment = array.dtype.alignment
-    storage = np.empty(span + alignment - 1, dtype=np.uint8)
-    # Match the first element's alignment even when it lies above negative strides.
-    offset += (array.ctypes.data - storage.ctypes.data - offset) % alignment
-    private = np.ndarray(array.shape, array.dtype, buffer=storage, offset=offset, strides=strides)
-    private[...] = array
-    if not array.flags.aligned:
-        private.flags.aligned = False
-    if not array.flags.writeable:
-        private.flags.writeable = False
-    return private
-
-
 def _serial_comparison_fit(model, X, y, attempt):
     # Change only the final clone. Explicit worker options take precedence
     # over an outer Joblib context and the native threadpool controller.
@@ -1351,7 +1296,9 @@ def calibration_search(estimator, param_grid, X, y, *, cv=5, seed=0,
 
     A checkpoint destination has one cooperating writer for the entire call,
     including refit. A concurrent call using the same destination raises
-    RuntimeError; different checkpoint files remain independent. The adjacent
+    ``RuntimeError``. Each checkpoint file has its own writer lock. Searches
+    in the same process can still raise ``ConcurrentOperationError`` when
+    they contend for warning capture or native thread limits. The adjacent
     ``.<filename>.lock`` marker persists after release and must not be removed
     or replaced. Its presence alone does not mean the checkpoint is busy.
     With ``checkpoint_path=None``, no checkpoint files or locks are created.
@@ -2078,12 +2025,11 @@ def _evaluation_ordinary_numpy_error_policy():
 def _evaluation_knn_can_reuse(head, coordinates):
     """A narrow stock KNN boundary; callbacks keep native call order."""
     return (type(head) is KNeighborsClassifier
-            and not any(name in vars(head) for name in
-                        ("predict", "predict_proba", "kneighbors"))
-            and type(head.weights) is str and head.weights in ("uniform", "distance")
-            and type(head.metric) is str and head.metric != "pyfunc"
             and type(coordinates) in (np.ndarray, np.memmap)
-            and _evaluation_ordinary_numpy_error_policy())
+            and _evaluation_ordinary_numpy_error_policy()
+            and _native_knn_prediction_methods(head)
+            and type(head.weights) is str and head.weights in ("uniform", "distance")
+            and type(head.metric) is str and head.metric != "pyfunc")
 
 
 def _numeric_distance_options(options):
@@ -2131,7 +2077,8 @@ def _evaluation_native_knn_class(cls):
 
 def _evaluation_knn_needs_original(head, coordinates):
     """Retain fitted-query identity for stock brute neighbor self-distances."""
-    if type(coordinates) is not np.ndarray or not _evaluation_native_knn_class(type(head)):
+    if (type(coordinates) is not np.ndarray or not _evaluation_native_knn_class(type(head))
+            or not _plain_knn_method_lookup()):
         return False
     state = vars(head)
     train = state.get("_fit_X")
@@ -2260,21 +2207,7 @@ def _public_query_needs_original(estimator, raw):
 def _evaluation_head_input(head, projected):
     if _evaluation_knn_needs_original(head, projected):
         return projected
-    if type(projected) in (np.ndarray, memoryview):
-        return _private_query(projected)
-    try:
-        return _private_query(projected)
-    except (ConcurrentOperationError, MemoryError):
-        raise
-    except Exception:
-        # Copy hooks and resource reducers have no common exception for an
-        # unsupported copy. Only fall back for an unnamed numeric projection.
-        if _input_feature_names(projected) is not None:
-            raise
-        values = np.asarray(projected)
-        if values.ndim != 2 or values.dtype.kind not in "buif":
-            raise
-        return _private_query(values)
+    return _private_head_query(projected)
 
 
 def _unchanged_knn_training_query(head, raw, projected):

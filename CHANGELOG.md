@@ -22,6 +22,8 @@ concurrent calls, fitted feature names and custom calibration folds.
 - Preserve the evaluation input when a pipeline transforms a NumPy array in
   place. Labels and scores now use the same original feature values, and the
   report fingerprints the original data.
+- When an application replaces a KNN prediction or neighbor-query method,
+  evaluation respects the head's label rule and any fitted decision threshold.
 - Clarify fold-count errors in the public fold builder and all three calibration
   searches. Document how to pass a reusable grouped partition through `folds=`.
 - Add a screened KNN baseline to the quick start and the scikit-learn

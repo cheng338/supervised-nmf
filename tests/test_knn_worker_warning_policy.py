@@ -17,9 +17,10 @@ import sklearn
 from sklearn import config_context
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics._pairwise_distances_reduction import ArgKmin
+from sklearn.model_selection import GridSearchCV, RandomizedSearchCV
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import FunctionTransformer, StandardScaler
 from sklearn.utils.parallel import _FuncWrapper
 
 import supervised_nmf
@@ -27,7 +28,7 @@ from supervised_nmf import ConcurrentOperationError, NMFClassifier
 from supervised_nmf._concurrency import native_state_guard
 from supervised_nmf._knn_execution import check_knn_query
 from supervised_nmf._neighbors import _KNNQueryReuse
-from supervised_nmf.evaluation import calibration_search, evaluate_classifier
+from supervised_nmf.evaluation import calibration_search, data_fingerprint, evaluate_classifier
 
 
 GLOBAL_FILTERS = not getattr(sys.flags, "context_aware_warnings", False)
@@ -695,3 +696,308 @@ def test_mixed_dtype_brute_nmf_margin():
         head.set_params(n_jobs=1)
         expected = head.predict_proba(coordinates.astype(np.float32))[:, 1] - .5
         np.testing.assert_array_equal(model.decision_function(Q), expected)
+
+
+@pytest.mark.parametrize("route", ["direct", "passthrough", "stored_projection", "identity",
+                                   "equal_copy", "inplace_change"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_stock_cosine_knn_preserves_self_distances(route, strict):
+    train = np.array([[1., 0.], [0., 0.]])
+    y = np.array([0, 1])
+    head = KNeighborsClassifier(n_neighbors=2, algorithm="brute", weights="distance",
+                                metric="cosine", n_jobs=1).fit(train, y)
+    assert head._fit_X is train
+    estimator, query = head, train
+    if route == "passthrough":
+        estimator = Pipeline([("identity", "passthrough"), ("knn", head)])
+    elif route != "direct":
+        def change_second_row(rows):
+            rows[1] = rows[0]
+            return rows
+
+        functions = {"stored_projection": lambda rows: train, "identity": None,
+                     "equal_copy": np.copy, "inplace_change": change_second_row}
+        transform = FunctionTransformer(functions[route]).fit(train)
+        estimator = Pipeline([("project", transform), ("knn", head)])
+        if route == "stored_projection":
+            query = train + 2.
+    original = query.copy()
+    with config_context(enable_cython_pairwise_dist=False), np.errstate(over="raise" if strict else "warn"):
+        expected_labels = estimator.predict(query.copy() if route == "inplace_change" else query)
+        expected_scores = estimator.predict_proba(query.copy() if route == "inplace_change" else query)[:, 1]
+        second_score = {"equal_copy": .5, "inplace_change": 0.}.get(route, 1.)
+        np.testing.assert_array_equal(expected_scores, [0., second_score])
+        report = evaluate_classifier(estimator, query, y)
+    assert report["status"] == "valid", report
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], expected_labels)
+    np.testing.assert_array_equal(report["predictions"]["positive_class_probability"], expected_scores)
+    np.testing.assert_array_equal(query, original)
+
+
+class InheritedKNN(KNeighborsClassifier):
+    pass
+
+
+class FitOnlyKNN(InheritedKNN):
+    def fit(self, X, y):
+        return super().fit(X, y)
+
+
+@pytest.mark.parametrize("head_type", [InheritedKNN, FitOnlyKNN])
+@pytest.mark.parametrize("route", ["direct", "identity", "stored_projection"])
+def test_inherited_cosine_knn_preserves_native_zero_row_vote(head_type, route):
+    train = np.array([[1., 0.], [0., 0.]])
+    y = np.array([0, 1])
+    head = head_type(n_neighbors=2, algorithm="brute", weights="distance",
+                     metric="cosine", n_jobs=1).fit(train, y)
+    estimator, query = head, train
+    if route != "direct":
+        transform = FunctionTransformer()
+        if route == "stored_projection":
+            transform.func = lambda rows: train
+            query = train + 2.
+        estimator = Pipeline([("project", transform.fit(train)), ("knn", head)])
+    with config_context(enable_cython_pairwise_dist=False):
+        labels = estimator.predict(query)
+        scores = estimator.predict_proba(query)[:, 1]
+        report = evaluate_classifier(estimator, query, y)
+
+    assert report["status"] == "valid", report
+    np.testing.assert_array_equal(labels, [0, 1])
+    np.testing.assert_array_equal(scores, [0., 1.])
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], labels)
+    np.testing.assert_array_equal(report["predictions"]["positive_class_probability"], scores)
+
+
+def test_knn_predict_override_cannot_overwrite_retained_training_projection():
+    train = np.array([[1., 0.], [0., 0.]])
+    original = train.copy()
+    y = np.array([0, 1])
+    calls = []
+
+    class MutatingKNN(FitOnlyKNN):
+        def predict(self, X):
+            calls.append(np.shares_memory(X, train))
+            X[...] = -2.
+            return np.ones(len(X), dtype=int)
+
+    head = MutatingKNN(n_neighbors=2, algorithm="brute", weights="distance",
+                       metric="cosine", n_jobs=1).fit(train, y)
+    query = train + 2.
+    estimator = Pipeline([("project", FunctionTransformer(lambda rows: train).fit(query)), ("knn", head)])
+    with config_context(enable_cython_pairwise_dist=False):
+        scores = head.predict_proba(original.copy())[:, 1]
+        report = evaluate_classifier(estimator, query, y)
+
+    assert report["status"] == "valid", report
+    assert calls == [False]
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], [1, 1])
+    np.testing.assert_array_equal(report["predictions"]["positive_class_probability"], scores)
+    np.testing.assert_array_equal(train, original)
+
+
+@global_filters_only
+def test_strided_stock_knn_query_preserves_worker_guard():
+    train, y = data()
+    head = KNeighborsClassifier(algorithm="brute", n_neighbors=3, n_jobs=2).fit(train, y)
+    query = train[::2]
+    with config_context(enable_cython_pairwise_dist=True):
+        assert not ArgKmin.is_usable_for(query, train, head.effective_metric_)
+        assert ArgKmin.is_usable_for(query.copy(), train, head.effective_metric_)
+        identity = FunctionTransformer().fit(train)
+        for estimator in (head, Pipeline([("knn", head)]), Pipeline([("identity", identity), ("knn", head)])):
+            with reject_before_workers():
+                evaluate_classifier(estimator, query, y[::2])
+
+
+@pytest.mark.parametrize("weights", ["distance", lambda distances: (distances == 0).astype(float) + .1],
+                         ids=["distance", "callable"])
+def test_stock_cosine_training_query_with_empty_metric_params(weights):
+    train = np.array([[1., 0.], [0., 0.]])
+    y = np.array([0, 1])
+    head = KNeighborsClassifier(n_neighbors=2, algorithm="brute", metric="cosine",
+                                metric_params={}, weights=weights, n_jobs=1).fit(train, y)
+    with config_context(enable_cython_pairwise_dist=False):
+        labels = head.predict(train)
+        probabilities = head.predict_proba(train)[:, 1]
+        assert probabilities[1] > .5
+        report = evaluate_classifier(head, train, y)
+    assert report["status"] == "valid", report
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], labels)
+    np.testing.assert_array_equal(report["predictions"]["positive_class_probability"], probabilities)
+
+
+def test_stock_knn_recognizes_training_query_returned_through_intermediate_container():
+    train = np.array([[1., 0.], [0., 0.]])
+    y = np.array([0, 1])
+    head = KNeighborsClassifier(n_neighbors=2, algorithm="brute", metric="cosine",
+                                weights="distance", n_jobs=1).fit(train, y)
+    model = Pipeline([("wrap", FunctionTransformer(lambda rows: (rows,)).fit(train)),
+                      ("unwrap", FunctionTransformer(lambda wrapped: wrapped[0]).fit((train,))),
+                      ("knn", head)])
+    with config_context(enable_cython_pairwise_dist=False):
+        scores = model.predict_proba(train)[:, 1]
+        np.testing.assert_array_equal(scores, [0., 1.])
+        report = evaluate_classifier(model, train, y)
+    assert report["status"] == "valid", report
+    np.testing.assert_array_equal(report["predictions"]["positive_class_probability"], scores)
+
+
+@pytest.mark.parametrize("hook", ["combined", "class_probability", "callable_metric"])
+def test_custom_knn_callbacks_receive_private_training_query(hook, monkeypatch):
+    train = np.array([[1., 0.], [0., 0.]])
+    original = train.copy()
+    y = np.array([0, 1])
+    seen = []
+
+    def metric(query_row, training_row):
+        seen.append(np.shares_memory(query_row, train))
+        distance = float(np.linalg.norm(query_row - training_row))
+        query_row[...] = 17.
+        return distance
+
+    def probability(rows):
+        seen.append(np.shares_memory(rows, train))
+        rows[...] = 17.
+        return np.tile([.25, .75], (len(rows), 1))
+
+    head = KNeighborsClassifier(n_neighbors=2, algorithm="brute", weights="distance", n_jobs=1,
+                                metric=metric if hook == "callable_metric" else "cosine").fit(train, y)
+    estimator = head
+    if hook == "combined":
+        head.predict_with_probabilities = lambda rows: (y.copy(), probability(rows))
+    elif hook == "class_probability":
+        monkeypatch.setattr(KNeighborsClassifier, "predict_proba", lambda self, rows: probability(rows))
+        estimator = Pipeline([("knn", head)])
+    with config_context(enable_cython_pairwise_dist=False):
+        report = evaluate_classifier(estimator, train, y)
+    assert report["status"] == "valid", report
+    assert seen and not any(seen)
+    np.testing.assert_array_equal(train, original)
+    assert report["data_sha256"] == data_fingerprint(original, y)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("prefix", ["none", "passthrough", "function"])
+def test_nested_transparent_pipelines_preserve_public_cosine_predictions(prefix, strict):
+    train = np.array([[1., 0.], [0., 0.]])
+    y = np.array([0, 1])
+    model = KNeighborsClassifier(n_neighbors=2, algorithm="brute", weights="distance",
+                                 metric="cosine", n_jobs=1)
+    for _ in range(3):
+        stages = []
+        if prefix == "passthrough":
+            stages = [("skip", None), ("pass", "passthrough")]
+        elif prefix == "function":
+            stages = [("identity", FunctionTransformer().set_output(transform="default"))]
+        model = Pipeline([*stages, ("model", model)])
+    model.fit(train, y)
+    with config_context(enable_cython_pairwise_dist=False), np.errstate(over="raise" if strict else "warn"):
+        labels = model.predict(train)
+        scores = model.predict_proba(train)[:, 1]
+        report = evaluate_classifier(model, train, y)
+
+    assert report["status"] == "valid", report
+    assert report["prediction_operation"] == "predict_plus_predict_proba_calls"
+    np.testing.assert_array_equal(scores, [0., 1.])
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], labels)
+    np.testing.assert_array_equal(report["predictions"]["positive_class_probability"], scores)
+
+
+@pytest.mark.parametrize("hook", ["transform_function", "transform_method", "pipeline_method"])
+def test_nested_pipeline_custom_operations_keep_private_inputs_and_public_order(hook, monkeypatch):
+    train = np.array([[1., 0.], [0., 0.]])
+    original = train.copy()
+    y = np.array([0, 1])
+    head = KNeighborsClassifier(n_neighbors=2, algorithm="brute", weights="distance",
+                                metric="cosine", n_jobs=1)
+    transform = FunctionTransformer()
+    inner = Pipeline([("identity", transform), ("knn", head)])
+    model = Pipeline([("inner", inner)]).fit(train, y)
+    calls = []
+
+    def change(rows, name):
+        calls.append((name, np.shares_memory(rows, train), rows.copy()))
+        rows[0] = [0., 1.]
+        return rows
+
+    if hook == "pipeline_method":
+        predict, probability = inner.predict, inner.predict_proba
+        monkeypatch.setattr(inner, "predict", lambda rows: predict(change(rows, "labels")))
+        monkeypatch.setattr(inner, "predict_proba", lambda rows: probability(change(rows, "scores")))
+    elif hook == "transform_method":
+        monkeypatch.setattr(FunctionTransformer, "transform", lambda self, rows: change(rows, "transform"))
+    else:
+        transform.func = lambda rows: change(rows, "transform")
+
+    with config_context(enable_cython_pairwise_dist=False):
+        labels = model.predict(train.copy())
+        scores = model.predict_proba(train.copy())[:, 1]
+        calls.clear()
+        report = evaluate_classifier(model, train, y)
+
+    assert report["status"] == "valid", report
+    assert [name for name, _, _ in calls] == (["labels", "scores"] if hook == "pipeline_method"
+                                               else ["transform", "transform"])
+    for _, borrowed, before in calls:
+        assert not borrowed
+        np.testing.assert_array_equal(before, original)
+    np.testing.assert_array_equal(train, original)
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], labels)
+    np.testing.assert_array_equal(report["predictions"]["positive_class_probability"], scores)
+
+
+def test_nested_pipeline_identity_guard_declines_changed_output_and_cycles():
+    from supervised_nmf.evaluation import _public_query_needs_original
+
+    train = np.array([[1., 0.], [0., 0.]])
+    y = np.array([0, 1])
+    transform = FunctionTransformer()
+    head = KNeighborsClassifier(n_neighbors=2, algorithm="brute", weights="distance",
+                                metric="cosine", n_jobs=1)
+    model = Pipeline([("identity", transform), ("model", Pipeline([("knn", head)]))]).fit(train, y)
+    assert _public_query_needs_original(model, train)
+    with config_context(transform_output="pandas"):
+        assert not _public_query_needs_original(model, train)
+    with config_context(enable_metadata_routing=True):
+        assert not _public_query_needs_original(model, train)
+    transform.set_output(transform="pandas")
+    assert not _public_query_needs_original(model, train)
+    transform.set_output(transform="default")
+    model.steps[-1] = ("cycle", model)
+    assert not _public_query_needs_original(model, train)
+
+
+@pytest.mark.parametrize("search_type", [GridSearchCV, RandomizedSearchCV])
+def test_refitted_search_preserves_fitted_cosine_query_and_isolates_overrides(search_type, monkeypatch):
+    train = np.column_stack((np.arange(8, -1, -1, dtype=float), np.zeros(9)))
+    original = train.copy()
+    y = np.repeat([0, 1], [6, 3])
+    head = KNeighborsClassifier(algorithm="brute", weights="distance", metric="cosine", n_jobs=1)
+    if search_type is GridSearchCV:
+        search = GridSearchCV(head, {"n_neighbors": [6]}, cv=3, n_jobs=1)
+    else:
+        pipeline = Pipeline([("identity", FunctionTransformer()), ("head", head)])
+        search = RandomizedSearchCV(pipeline, {"head__n_neighbors": [6]}, n_iter=1, cv=3, n_jobs=1, random_state=7)
+    with config_context(enable_cython_pairwise_dist=False):
+        search.fit(train, y)
+        labels = search.predict(train)
+        scores = search.predict_proba(train)[:, 1]
+        assert scores[-1] == 1 and search.predict_proba(train.copy())[-1, 1] <= .5
+        report = evaluate_classifier(search, train, y)
+        assert report["status"] == "valid", report
+        np.testing.assert_array_equal(report["predictions"]["predicted_labels"], labels)
+        np.testing.assert_array_equal(report["predictions"]["positive_class_probability"], scores)
+
+        calls = []
+
+        def delegate(method, call, rows):
+            calls.append((method, np.shares_memory(rows, train)))
+            rows[-1] = [1., 0.]
+            return call(rows)
+
+        monkeypatch.setattr(search, "_wrap_namespace_error", delegate)
+        custom = evaluate_classifier(search, train, y)
+    assert custom["status"] == "valid", custom
+    assert calls == [("predict", False), ("predict_proba", False)]
+    np.testing.assert_array_equal(train, original)

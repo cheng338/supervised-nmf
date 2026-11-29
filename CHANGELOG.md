@@ -19,6 +19,9 @@ concurrent calls, fitted feature names and custom calibration folds.
   coordinates. The classifier's standard transforms return NumPy arrays.
 - Identify the positive class for ranking metrics in evaluation summaries.
   When the recorded fitted cutoff targets the other class, show its label and value.
+- Preserve the evaluation input when a pipeline transforms a NumPy array in
+  place. Labels and scores now use the same original feature values, and the
+  report fingerprints the original data.
 - Clarify fold-count errors in the public fold builder and all three calibration
   searches. Document how to pass a reusable grouped partition through `folds=`.
 - Add a screened KNN baseline to the quick start and the scikit-learn

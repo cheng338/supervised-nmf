@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from contextlib import contextmanager, ExitStack, nullcontext
-from copy import deepcopy
+from copy import Error as CopyError, deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
@@ -48,10 +48,10 @@ from sklearn.metrics import (
     accuracy_score, average_precision_score, balanced_accuracy_score,
     confusion_matrix, precision_recall_fscore_support, roc_auc_score,
 )
-from sklearn.model_selection import ParameterGrid
+from sklearn.model_selection import GridSearchCV, ParameterGrid, RandomizedSearchCV
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import MinMaxScaler, StandardScaler
+from sklearn.preprocessing import FunctionTransformer, MinMaxScaler, StandardScaler, _function_transformer
 from sklearn.svm import LinearSVC
 from sklearn.utils.validation import check_is_fitted, check_random_state
 from threadpoolctl import threadpool_info, threadpool_limits
@@ -74,7 +74,7 @@ from ._identity import (
     _extended_float_json, _share_calibration_observation, _source_bytes, configuration_identity, implementation_sources,
 )
 from ._labels import _check_labeled_data, _label_values, _validate_class_label, _validate_class_labels
-from ._neighbors import _is_integer_index
+from ._neighbors import _is_integer_index, _native_query_bindings
 from ._search_diagnostics import mark_inactive_refinement, screening_grid_diagnostics
 from .screening import BinaryScreening, _clear_fitted_attributes
 from .validation import (
@@ -1232,9 +1232,54 @@ def _check_serial_workers(model):
 
 def _private_input(array):
     """Copy input for an independent call, preserving table metadata or array flags."""
+    if isinstance(array, memoryview):
+        # deepcopy cannot copy a memoryview. Keep its numeric buffer interface.
+        private = np.array(array, copy=True, order="K")
+        if array.readonly:
+            private.flags.writeable = False
+        return memoryview(private)
     if not isinstance(array, np.ndarray):
         return deepcopy(array)
     private = array.copy(order="K")
+    if not array.flags.writeable:
+        private.flags.writeable = False
+    return private
+
+
+def _private_query(array):
+    """Give a query independent storage while retaining numerical dispatch layout."""
+    if type(array) is not np.ndarray or array.ndim != 2 or array.dtype.kind not in "buifc":
+        return _private_input(array)
+    if not array.size or (array.flags.aligned and (array.flags.c_contiguous or array.flags.f_contiguous)):
+        private = _private_input(array)
+        if not array.flags.aligned:
+            private.flags.aligned = False
+        return private
+
+    itemsize = array.itemsize
+    strides = list(array.strides)
+    span = itemsize + sum((size - 1) * abs(step) for size, step in zip(array.shape, strides))
+    if span > 2 * array.nbytes:
+        # Widely spaced elements can cover a much larger buffer than the query.
+        # Keep the inner axis, stride signs, unit steps and gaps with bounded padding.
+        fast = min(range(2), key=lambda axis: abs(strides[axis]))
+        slow = 1 - fast
+        strides[fast] = max(-2 * itemsize, min(strides[fast], 2 * itemsize))
+        if strides[slow]:
+            padded = 2 * array.shape[fast] * itemsize
+            strides[slow] = padded if strides[slow] > 0 else -padded
+
+    travel = [(size - 1) * step for size, step in zip(array.shape, strides)]
+    span = itemsize + sum(abs(distance) for distance in travel)
+    offset = sum(-distance for distance in travel if distance < 0)
+    alignment = array.dtype.alignment
+    storage = np.empty(span + alignment - 1, dtype=np.uint8)
+    # Match the first element's alignment even when it lies above negative strides.
+    offset += (array.ctypes.data - storage.ctypes.data - offset) % alignment
+    private = np.ndarray(array.shape, array.dtype, buffer=storage, offset=offset, strides=strides)
+    private[...] = array
+    if not array.flags.aligned:
+        private.flags.aligned = False
     if not array.flags.writeable:
         private.flags.writeable = False
     return private
@@ -2041,6 +2086,205 @@ def _evaluation_knn_can_reuse(head, coordinates):
             and _evaluation_ordinary_numpy_error_policy())
 
 
+def _numeric_distance_options(options):
+    """Recognize ordinary distance parameters that do not write to the query."""
+    if options is None:
+        return True
+    if type(options) is not dict:
+        return False
+    for key, value in options.items():
+        if type(key) is not str:
+            return False
+        if key == "copy" and value is True:
+            continue
+        if key not in ("p", "w", "V", "VI", "base", "squared", "missing_values",
+                       "X_norm_squared", "Y_norm_squared"):
+            return False
+        if (value is not None and type(value) not in (int, float, bool)
+                and not (type(value) is np.ndarray and value.dtype.kind in "buif")
+                and not (isinstance(value, np.generic) and type(value) is value.dtype.type
+                         and value.dtype.kind in "buif")):
+            return False
+    return True
+
+
+_FIT_ONLY_KNN_FIELDS = frozenset((
+    "__module__", "__doc__", "__qualname__", "__firstlineno__", "__static_attributes__",
+    "__abstractmethods__", "_abc_impl", "__annotations__", "__annotate__", "__type_params__",
+    "__init__", "fit", "set_fit_request", "set_score_request",
+))
+
+
+def _evaluation_native_knn_class(cls):
+    """A fit-only subclass can inherit sklearn's identity-sensitive prediction intact."""
+    if cls is KNeighborsClassifier:
+        return True
+    if type(cls) is not type(KNeighborsClassifier):
+        return False
+    native = KNeighborsClassifier.__mro__
+    lineage = cls.__mro__
+    # Keep the full native lookup order, and decline any added prediction
+    # method, dynamic lookup, or descriptor that could receive a borrowed query.
+    return (lineage[-len(native):] == native
+            and all(vars(base).keys() <= _FIT_ONLY_KNN_FIELDS for base in lineage[:-len(native)]))
+
+
+def _evaluation_knn_needs_original(head, coordinates):
+    """Retain fitted-query identity for stock brute neighbor self-distances."""
+    if type(coordinates) is not np.ndarray or not _evaluation_native_knn_class(type(head)):
+        return False
+    state = vars(head)
+    train = state.get("_fit_X")
+    if coordinates is not train:
+        return False
+    # A callable weight receives computed distances. A callable metric would
+    # receive query rows, so isolate that case along with precomputed input.
+    weights = state.get("weights")
+    return (type(train) is np.ndarray and coordinates.dtype.kind in "buif"
+            and type(state.get("_fit_method")) is str and state["_fit_method"] == "brute"
+            and (weights is None or callable(weights)
+                 or (type(weights) in (str, np.str_) and weights in ("uniform", "distance")))
+            and all(type(state.get(key)) in (str, np.str_) and state[key] not in ("pyfunc", "precomputed")
+                    for key in ("metric", "effective_metric_"))
+            and _numeric_distance_options(state.get("metric_params"))
+            and _numeric_distance_options(state.get("effective_metric_params_"))
+            and "__sklearn_tags__" not in state and "__sklearn_is_fitted__" not in state
+            and _native_query_bindings(state, state))
+
+
+_PUBLIC_DELEGATES = {
+    cls: {name: getattr_static(cls, name, None) for name in (
+        "predict", "predict_proba", "__sklearn_is_fitted__", "__sklearn_tags__",
+        "__getattribute__", "__getattr__", *internal)}
+    for cls, internal in ((Pipeline, ("_iter", "_final_estimator")),
+                          (GridSearchCV, ("_wrap_namespace_error",)),
+                          (RandomizedSearchCV, ("_wrap_namespace_error",)))
+}
+_IDENTITY_TRANSFORM_METHODS = {name: getattr_static(FunctionTransformer, name, None) for name in (
+    "transform", "_transform", "get_feature_names_out", "__sklearn_tags__", "__getattribute__",
+    "__getattr__", "__ne__", "__eq__")}
+_TRANSFORM_IDENTITY = getattr(_function_transformer, "_identity", None)
+_KNN_TAGS = getattr_static(KNeighborsClassifier, "__sklearn_tags__")
+
+
+def _plain_identity_step(step):
+    if step is None or (type(step) is str and step == "passthrough"):
+        return True
+    if (type(step) is not FunctionTransformer or _TRANSFORM_IDENTITY is None
+            or getattr(_function_transformer, "_identity", None) is not _TRANSFORM_IDENTITY
+            or any(getattr_static(step, name, None) is not method
+                   for name, method in _IDENTITY_TRANSFORM_METHODS.items())):
+        return False
+    if (getattr_static(step, "func", False) is not None or getattr_static(step, "validate", None) is not False
+            or getattr_static(step, "kw_args", False) is not None
+            or getattr_static(step, "feature_names_out", False) is not None):
+        return False
+    output = getattr_static(step, "_sklearn_output_config", {})
+    if type(output) is not dict or any(type(key) is not str for key in output):
+        return False
+    mode = output.get("transform", "default")
+    return type(mode) is str and mode == "default"
+
+
+def _stored_query_path(estimator):
+    """Peek at the terminal object without invoking a public method or a transformer."""
+    wrappers = {}
+    while type(estimator) in (Pipeline, GridSearchCV, RandomizedSearchCV):
+        if id(estimator) in wrappers:
+            return (), None
+        wrappers[id(estimator)] = estimator
+        if type(estimator) is Pipeline:
+            steps = getattr_static(estimator, "steps", None)
+            if type(steps) not in (list, tuple) or not steps:
+                return (), None
+            last = steps[-1]
+            if type(last) not in (list, tuple) or len(last) != 2:
+                return (), None
+            estimator = last[1]
+        else:
+            estimator = getattr_static(estimator, "best_estimator_", None)
+    return wrappers.values(), estimator
+
+
+def _stock_public_delegate(wrapper):
+    return all(getattr_static(wrapper, name, None) is method
+               for name, method in _PUBLIC_DELEGATES[type(wrapper)].items())
+
+
+def _plain_pipeline(wrapper):
+    config = get_config()
+    steps = getattr_static(wrapper, "steps")
+    return (not config["enable_metadata_routing"] and config["transform_output"] == "default"
+            and _stock_public_delegate(wrapper)
+            and all(type(pair) in (tuple, list) and len(pair) == 2 and type(pair[0]) is str for pair in steps)
+            and all(_plain_identity_step(step) for _, step in steps[:-1]))
+
+
+def _public_query_needs_original(estimator, raw):
+    """Borrow the fitted array only through unchanged, transparent public delegation."""
+    if type(raw) is not np.ndarray:
+        return False
+    if type(estimator) not in (Pipeline, GridSearchCV, RandomizedSearchCV):
+        return _evaluation_knn_needs_original(estimator, raw)
+    # Ordinary held-out data stop at the identity check, before the full
+    # audit of all public methods, no-op steps and search template tags.
+    wrappers, leaf = _stored_query_path(estimator)
+    if not _evaluation_knn_needs_original(leaf, raw):
+        return False
+    via_search = False
+    for wrapper in wrappers:
+        if type(wrapper) is Pipeline:
+            if not _plain_pipeline(wrapper):
+                return False
+            continue
+        via_search = True
+        if not _stock_public_delegate(wrapper):
+            return False
+        refit = getattr_static(wrapper, "refit", False)
+        if refit is not True and not (type(refit) is str and refit):
+            return False
+        # The public method checks fittedness, which reads the original
+        # search template's tags before delegating to the refitted estimator.
+        prefixes, template = _stored_query_path(getattr_static(wrapper, "estimator", None))
+        if (type(template) is not KNeighborsClassifier
+                or getattr_static(template, "__sklearn_tags__") is not _KNN_TAGS
+                or type(getattr_static(template, "metric", None)) not in (str, np.str_)
+                or not all(type(prefix) is Pipeline and _plain_pipeline(prefix) for prefix in prefixes)):
+            return False
+    if via_search:
+        # The ordinary outer guard cannot inspect a search wrapper's leaf.
+        check_knn_query(leaf, raw)
+    return True
+
+
+def _evaluation_head_input(head, projected):
+    if _evaluation_knn_needs_original(head, projected):
+        return projected
+    try:
+        return _private_query(projected)
+    except (TypeError, NotImplementedError, CopyError):
+        # An unnamed numeric projection may contain an uncopyable resource,
+        # including a buffer nested in a sequence. Isolate its numeric values.
+        if _input_feature_names(projected) is not None:
+            raise
+        values = np.asarray(projected)
+        if values.ndim != 2 or values.dtype.kind not in "buif":
+            raise
+        return _private_query(values)
+
+
+def _unchanged_knn_training_query(head, raw, projected):
+    if (not _evaluation_knn_needs_original(head, raw)
+            or projected.shape != raw.shape or projected.dtype != raw.dtype
+            or projected.strides != raw.strides or projected.flags.writeable != raw.flags.writeable
+            or projected.flags.aligned != raw.flags.aligned):
+        return False
+    # A transform can overwrite its input and return it. Compare element
+    # bytes to distinguish a genuine identity, including signed zeros.
+    element_bytes = np.dtype((np.void, raw.itemsize))
+    return np.array_equal(projected.view(element_bytes), raw.view(element_bytes))
+
+
 def _evaluation_svc_can_reuse(head):
     """Keep native binary SVC thresholding only for inherited stock methods."""
     if LinearSVC not in type(head).__mro__:
@@ -2119,7 +2363,7 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
         train_groups=train_groups, train_y=train_y, min_class_support=min_class_support,
         min_groups=min_groups)
     positive = classes[1]
-    source_X = X
+    data_sha256 = _data_fingerprint(X, original_y, feature_names)
     if feature_names is not None and positional_names is None:
         if _numeric_schema_estimator(estimator, fitted=True):
             X = _named_matrix(X, feature_names)
@@ -2134,21 +2378,20 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
         else:
             raise ValueError("Cannot verify feature names for a positional estimator. "
                              "Pass its CalibrationResult or an array in training order.")
-    score_X = X
     if _serial_timing is not None:
         _check_serial_workers(estimator)
-    # A reconstructed frame may share validated numeric storage. Native table
-    # transforms can also edit the caller's columns, index, or values in place.
-    private_calls = _serial_timing is not None or feature_names is not None
-    if private_calls:
-        X = _private_input(X)
-        # Combined predictions and shared pipelines consume one raw query.
-        # Separate public calls may both contain in-place transformations.
+    # A transformer can modify even a plain NumPy query in place. Keep the
+    # validated source for the fingerprint and start each raw call from it.
+    raw_query = X
+    X = _private_query(raw_query)
+    score_X = None
+    if _serial_timing is not None or feature_names is not None:
+        # Keep existing copy preparation outside measured prediction intervals.
         if not (_evaluation_pipeline_can_share(estimator) or
                 (type(estimator) is NMFClassifier and
                  (hasattr(estimator, "predict_with_probabilities") or
                   hasattr(estimator, "predict_with_decision_function")))):
-            score_X = _private_input(score_X)
+            score_X = _private_query(raw_query)
     start = time.perf_counter()
     with (shared_state_guard(),
           (threadpool_limits(limits=threads) if _serial_timing is None
@@ -2171,62 +2414,77 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
             elif _evaluation_pipeline_can_share(estimator):
                 check_is_fitted(estimator)
                 projected = X
+                transformed = False
                 for _, _, transform in estimator._iter(with_final=False):
+                    transformed = True
                     projected = transform.transform(projected)
                 head = estimator.steps[-1][1]
+                if (KNeighborsClassifier in type(head).__mro__ and (not transformed or
+                        (projected is X and _unchanged_knn_training_query(head, raw_query, projected)))):
+                    projected = raw_query
                 if _evaluation_knn_can_reuse(head, projected):
-                    check_knn_query(head, projected)
-                    all_probabilities = head.predict_proba(projected)
-                    if _knn_probabilities_preserve_labels(head, projected, all_probabilities):
+                    score_input = _evaluation_head_input(head, projected)
+                    check_knn_query(head, score_input)
+                    all_probabilities = head.predict_proba(score_input)
+                    if _knn_probabilities_preserve_labels(head, score_input, all_probabilities):
                         predicted = head.classes_[all_probabilities.argmax(axis=1)]
                     else:
-                        check_knn_query(head, projected)
-                        predicted = head.predict(projected)
+                        labels_input = _evaluation_head_input(head, projected)
+                        check_knn_query(head, labels_input)
+                        predicted = head.predict(labels_input)
                     probability = all_probabilities[:, 1]
                     prediction_operation = "joint_label_and_probability_prediction_one_projection"
                 elif _evaluation_svc_can_reuse(head):
-                    margin = head.decision_function(projected)
+                    margin = head.decision_function(_evaluation_head_input(head, projected))
                     predicted = head.classes_[(margin > 0).astype(np.intp)]
                     prediction_operation = "joint_label_and_margin_prediction_one_projection"
                 else:
-                    # Projection may itself be stateful. Reuse its exact output
-                    # for both head calls while isolating custom in-place heads.
-                    labels_input = projected
-                    if (private_calls and
-                            (type(head) not in (LogisticRegression, _TrackedLogisticRegression) or
-                             any(name in vars(head) for name in ("predict", "predict_proba", "decision_function")))):
-                        labels_input = _private_input(projected)
+                    # A transformer may return its own buffer. Derive both
+                    # head inputs from the one projection before any edits.
+                    labels_input = _evaluation_head_input(head, projected)
                     check_knn_query(head, labels_input)
                     predicted = head.predict(labels_input)
                     if hasattr(estimator, "predict_proba"):
-                        check_knn_query(head, projected)
-                        probability = head.predict_proba(projected)[:, 1]
+                        score_input = _evaluation_head_input(head, projected)
+                        check_knn_query(head, score_input)
+                        probability = head.predict_proba(score_input)[:, 1]
                         prediction_operation = "joint_label_and_probability_prediction_one_projection"
                     elif hasattr(estimator, "decision_function"):
                         check_knn_query(head)
-                        margin = head.decision_function(projected)
+                        margin = head.decision_function(_evaluation_head_input(head, projected))
                         prediction_operation = "joint_label_and_margin_prediction_one_projection"
                     else:
                         prediction_operation = "predict_only"
             elif _evaluation_knn_can_reuse(estimator, X):
+                if _evaluation_knn_needs_original(estimator, raw_query):
+                    X = raw_query
                 check_knn_query(estimator, X)
                 all_probabilities = estimator.predict_proba(X)
                 if _knn_probabilities_preserve_labels(estimator, X, all_probabilities):
                     predicted = estimator.classes_[all_probabilities.argmax(axis=1)]
                 else:
-                    check_knn_query(estimator, X)
-                    predicted = estimator.predict(X)
+                    labels_input = _evaluation_head_input(estimator, raw_query)
+                    check_knn_query(estimator, labels_input)
+                    predicted = estimator.predict(labels_input)
                 probability = all_probabilities[:, 1]
                 prediction_operation = "joint_label_and_probability_prediction_no_projection"
             else:
+                if _public_query_needs_original(estimator, raw_query):
+                    X = raw_query
                 check_knn_query(estimator, X)
                 predicted = estimator.predict(X)
                 if hasattr(estimator, "predict_proba"):
+                    if _public_query_needs_original(estimator, raw_query):
+                        score_X = raw_query
+                    elif score_X is None:
+                        score_X = _private_query(raw_query)
                     check_knn_query(estimator, score_X)
                     probability = estimator.predict_proba(score_X)[:, 1]
                     prediction_operation = "predict_plus_predict_proba_calls"
                 elif hasattr(estimator, "decision_function"):
                     check_knn_query(estimator)
+                    if score_X is None:
+                        score_X = _private_query(raw_query)
                     margin = estimator.decision_function(score_X)
                     prediction_operation = "predict_plus_decision_function_calls"
                 else:
@@ -2250,7 +2508,7 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                                            else _serial_timing["seconds"]),
                     "warnings": _warning_records(caught), "diagnostics": _diagnostics(estimator, projection),
                     "support_diagnostics": support_diagnostics, "training_majority_reference": majority_reference,
-                    "data_sha256": _data_fingerprint(source_X, original_y, feature_names)}
+                    "data_sha256": data_sha256}
     elapsed = time.perf_counter() - start if _serial_timing is None else _serial_timing["seconds"]
     # Metric functions also enter sklearn's array-validation warning contexts.
     with warning_state_guard():
@@ -2281,7 +2539,7 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
             "ranking_score_type": score_type,
             "warnings": _warning_records(caught),
             "diagnostics": _diagnostics(estimator, projection),
-            "data_sha256": _data_fingerprint(source_X, original_y, feature_names),
+            "data_sha256": data_sha256,
             "support_diagnostics": support_diagnostics, "training_majority_reference": majority_reference,
             "evaluation_groups": _jsonable(groups),
             "predictions": {"sample_ids": _jsonable(np.arange(len(y)) if sample_ids is None else sample_ids),

@@ -33,6 +33,14 @@ Finish a checkpointed study with the original package and environment. For a
 new study after upgrading, use a fresh checkpoint path or comparison directory.
 See [resuming a calibration search](https://github.com/cheng338/supervised-nmf/blob/v0.6.2/docs/api.md#resuming-a-calibration-search).
 
+If you evaluated a pipeline with in-place preprocessing on a writable NumPy
+array in 0.6.1, recompute affected reports from the original validation data.
+For example, `StandardScaler(copy=False)` could transform the array once for
+labels and again for probabilities. Even with correct labels, AUROC and
+average precision could be wrong, and the report could fingerprint the
+modified data. A later model evaluated on the same array could also receive
+modified values.
+
 ## Working with coordinates, reports and folds
 
 - Call `model.get_feature_names_out()` on a fitted `NMFClassifier` to label

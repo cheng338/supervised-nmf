@@ -2354,6 +2354,25 @@ otherwise, available probabilities take precedence over decision margins for
 ranking metrics. Explicit combined methods keep their own label contract.
 The package does not replace a custom decision rule with probability argmax.
 
+Evaluation isolates inputs to in-place operations such as
+`StandardScaler(copy=False)`. When labels and scores require separate
+pipeline calls, each starts with the original feature values. The report
+fingerprints the validated evaluation data before prediction, including when
+prediction later fails. An estimator can still modify its own fitted state or
+arrays it retained separately during fitting.
+Private NumPy copies preserve values and read-only status. A custom method
+that inspects memory layout or writes through overlapping views can observe
+the layout of the copy. If an unnamed numeric projection contains a resource
+that cannot be copied, the head receives its values in an independent NumPy
+array. A head that needs a custom container can supply a copyable projection.
+
+When a stock brute-force KNN receives its own fitted array, scikit-learn
+can treat the diagonal as self-distances. Evaluation preserves this behavior
+for a verified native query, including through transparent pipeline steps.
+Other estimators receive private feature values. For a wrapper that relies
+on recognizing the exact fitted array, evaluate its fitted KNN directly
+on the corresponding coordinates to obtain native self-distances.
+
 Eligible pipelines with inherited prediction methods share preprocessing
 once, including subclasses that customize only fitting. Custom outer
 prediction or score methods use the supplied pipeline's public APIs.

@@ -627,7 +627,11 @@ def _native_query_methods(model, shared_model):
     """Recheck live public and dispatcher bindings before sharing any selected-k query."""
     if type(model) is not KNeighborsClassifier or type(shared_model) is not KNeighborsClassifier:
         return False
-    state, shared_state = vars(model), vars(shared_model)
+    return _native_query_bindings(vars(model), vars(shared_model))
+
+
+def _native_query_bindings(state, shared_state):
+    """Check fitted instance overrides and the installed sklearn query implementation."""
     backend, shared_backend = state.get("_fit_method"), shared_state.get("_fit_method")
     if (type(backend) is not str or type(shared_backend) is not str or backend != shared_backend
             or any(name in state or name in shared_state for name in _QUERY_METHODS)):

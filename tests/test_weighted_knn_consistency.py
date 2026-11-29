@@ -11,6 +11,7 @@ from sklearn.preprocessing import StandardScaler
 
 from supervised_nmf import NMFClassifier
 from supervised_nmf._neighbors import _KNNQueryReuse
+from supervised_nmf.evaluation import evaluate_classifier
 from tests.test_neighbor_full_membership import native_queries
 
 
@@ -125,6 +126,31 @@ def test_odd_k_does_not_remove_distance_weighted_vote_tie():
     np.testing.assert_array_equal(predicted, [0])
     np.testing.assert_array_equal(probability, [[.5, .5]])
     model.transform.assert_called_once_with(query)
+
+
+@pytest.mark.parametrize("count", [np.int8(127), np.uint8(255), 127], ids=["int8", "uint8", "python_int"])
+def test_neighbor_count_preserves_native_decision_at_a_weighted_tie(count):
+    # Each class has one unit vote. Class 1 also has many votes of 2**-54,
+    # which can accumulate differently in predict and predict_proba.
+    X = np.full((int(count), 1), 2.0**54)
+    X[:2] = 1.0
+    y = np.ones(len(X), dtype=int)
+    y[0] = 0
+    query = np.zeros((2, 1))
+    head = KNeighborsClassifier(n_neighbors=count, algorithm="kd_tree", weights="distance", n_jobs=1).fit(X, y)
+    expected_labels = head.predict(query)
+    expected_scores = head.predict_proba(query)
+
+    report = evaluate_classifier(head, query, [0, 1])
+    assert report["status"] == "valid", report
+    assert not any("overflow" in item["message"] for item in report["warnings"])
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], expected_labels)
+    np.testing.assert_array_equal(report["predictions"]["positive_class_probability"], expected_scores[:, 1])
+
+    with np.errstate(over="raise"):
+        labels, scores = wrapper(head).predict_with_probabilities(query)
+    np.testing.assert_array_equal(labels, expected_labels)
+    np.testing.assert_array_equal(scores, expected_scores)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])

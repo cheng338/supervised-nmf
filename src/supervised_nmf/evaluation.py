@@ -69,12 +69,12 @@ from ._calibration_report import (
 )
 from ._feature_names import _input_feature_names, _named_frame_backend, _named_matrix
 from ._knn_execution import check_knn_query
-from ._input_copy import _private_head_query, _private_input, _private_query
+from ._input_copy import _private_input, _private_query
 from ._identity import (
     _extended_float_json, _share_calibration_observation, _source_bytes, configuration_identity, implementation_sources,
 )
 from ._labels import _check_labeled_data, _label_values, _validate_class_label, _validate_class_labels
-from ._neighbors import _is_integer_index, _native_knn_prediction_methods, _native_query_bindings, _plain_knn_method_lookup
+from ._neighbors import _head_query_input, _is_integer_index, _knn_needs_original, _native_knn_prediction_methods
 from ._search_diagnostics import mark_inactive_refinement, screening_grid_diagnostics
 from .screening import BinaryScreening, _clear_fitted_attributes
 from .validation import (
@@ -2032,73 +2032,6 @@ def _evaluation_knn_can_reuse(head, coordinates):
             and type(head.metric) is str and head.metric != "pyfunc")
 
 
-def _numeric_distance_options(options):
-    """Recognize ordinary distance parameters that do not write to the query."""
-    if options is None:
-        return True
-    if type(options) is not dict:
-        return False
-    for key, value in options.items():
-        if type(key) is not str:
-            return False
-        if key == "copy" and value is True:
-            continue
-        if key not in ("p", "w", "V", "VI", "base", "squared", "missing_values",
-                       "X_norm_squared", "Y_norm_squared"):
-            return False
-        if (value is not None and type(value) not in (int, float, bool)
-                and not (type(value) is np.ndarray and value.dtype.kind in "buif")
-                and not (isinstance(value, np.generic) and type(value) is value.dtype.type
-                         and value.dtype.kind in "buif")):
-            return False
-    return True
-
-
-_FIT_ONLY_KNN_FIELDS = frozenset((
-    "__module__", "__doc__", "__qualname__", "__firstlineno__", "__static_attributes__",
-    "__abstractmethods__", "_abc_impl", "__annotations__", "__annotate__", "__type_params__",
-    "__init__", "fit", "set_fit_request", "set_score_request",
-))
-
-
-def _evaluation_native_knn_class(cls):
-    """A fit-only subclass can inherit sklearn's identity-sensitive prediction intact."""
-    if cls is KNeighborsClassifier:
-        return True
-    if type(cls) is not type(KNeighborsClassifier):
-        return False
-    native = KNeighborsClassifier.__mro__
-    lineage = cls.__mro__
-    # Keep the full native lookup order, and decline any added prediction
-    # method, dynamic lookup, or descriptor that could receive a borrowed query.
-    return (lineage[-len(native):] == native
-            and all(vars(base).keys() <= _FIT_ONLY_KNN_FIELDS for base in lineage[:-len(native)]))
-
-
-def _evaluation_knn_needs_original(head, coordinates):
-    """Retain fitted-query identity for stock brute neighbor self-distances."""
-    if (type(coordinates) is not np.ndarray or not _evaluation_native_knn_class(type(head))
-            or not _plain_knn_method_lookup()):
-        return False
-    state = vars(head)
-    train = state.get("_fit_X")
-    if coordinates is not train:
-        return False
-    # A callable weight receives computed distances. A callable metric would
-    # receive query rows, so isolate that case along with precomputed input.
-    weights = state.get("weights")
-    return (type(train) is np.ndarray and coordinates.dtype.kind in "buif"
-            and type(state.get("_fit_method")) is str and state["_fit_method"] == "brute"
-            and (weights is None or callable(weights)
-                 or (type(weights) in (str, np.str_) and weights in ("uniform", "distance")))
-            and all(type(state.get(key)) in (str, np.str_) and state[key] not in ("pyfunc", "precomputed")
-                    for key in ("metric", "effective_metric_"))
-            and _numeric_distance_options(state.get("metric_params"))
-            and _numeric_distance_options(state.get("effective_metric_params_"))
-            and "__sklearn_tags__" not in state and "__sklearn_is_fitted__" not in state
-            and _native_query_bindings(state, state))
-
-
 _PUBLIC_DELEGATES = {
     cls: {name: getattr_static(cls, name, None) for name in (
         "predict", "predict_proba", "__sklearn_is_fitted__", "__sklearn_tags__",
@@ -2167,16 +2100,16 @@ def _plain_pipeline(wrapper):
             and all(_plain_identity_step(step) for _, step in steps[:-1]))
 
 
-def _public_query_needs_original(estimator, raw):
+def _public_query_needs_original(estimator, raw, method=None):
     """Borrow the fitted array only through unchanged, transparent public delegation."""
     if type(raw) is not np.ndarray:
         return False
     if type(estimator) not in (Pipeline, GridSearchCV, RandomizedSearchCV):
-        return _evaluation_knn_needs_original(estimator, raw)
+        return _knn_needs_original(estimator, raw, method)
     # Ordinary held-out data stop at the identity check, before the full
     # audit of all public methods, no-op steps and search template tags.
     wrappers, leaf = _stored_query_path(estimator)
-    if not _evaluation_knn_needs_original(leaf, raw):
+    if not _knn_needs_original(leaf, raw, method):
         return False
     via_search = False
     for wrapper in wrappers:
@@ -2204,14 +2137,11 @@ def _public_query_needs_original(estimator, raw):
     return True
 
 
-def _evaluation_head_input(head, projected):
-    if _evaluation_knn_needs_original(head, projected):
-        return projected
-    return _private_head_query(projected)
-
-
 def _unchanged_knn_training_query(head, raw, projected):
-    if (not _evaluation_knn_needs_original(head, raw)
+    # Recover the source only as a candidate. Each head operation separately
+    # qualifies its current bindings before receiving a borrowed array.
+    if (type(raw) is not np.ndarray or raw.dtype.kind not in "buif"
+            or raw is not getattr_static(head, "_fit_X", None)
             or projected.shape != raw.shape or projected.dtype != raw.dtype
             or projected.strides != raw.strides or projected.flags.writeable != raw.flags.writeable
             or projected.flags.aligned != raw.flags.aligned):
@@ -2360,58 +2290,58 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                         (projected is X and _unchanged_knn_training_query(head, raw_query, projected)))):
                     projected = raw_query
                 if _evaluation_knn_can_reuse(head, projected):
-                    score_input = _evaluation_head_input(head, projected)
+                    score_input = _head_query_input(head, projected, "predict_proba")
                     check_knn_query(head, score_input)
                     all_probabilities = head.predict_proba(score_input)
                     if _knn_probabilities_preserve_labels(head, score_input, all_probabilities):
                         predicted = head.classes_[all_probabilities.argmax(axis=1)]
                     else:
-                        labels_input = _evaluation_head_input(head, projected)
+                        labels_input = _head_query_input(head, projected, "predict")
                         check_knn_query(head, labels_input)
                         predicted = head.predict(labels_input)
                     probability = all_probabilities[:, 1]
                     prediction_operation = "joint_label_and_probability_prediction_one_projection"
                 elif _evaluation_svc_can_reuse(head):
-                    margin = head.decision_function(_evaluation_head_input(head, projected))
+                    margin = head.decision_function(_head_query_input(head, projected, "decision_function"))
                     predicted = head.classes_[(margin > 0).astype(np.intp)]
                     prediction_operation = "joint_label_and_margin_prediction_one_projection"
                 else:
                     # A transformer may return its own buffer. Derive both
                     # head inputs from the one projection before any edits.
-                    labels_input = _evaluation_head_input(head, projected)
+                    labels_input = _head_query_input(head, projected, "predict")
                     check_knn_query(head, labels_input)
                     predicted = head.predict(labels_input)
                     if hasattr(estimator, "predict_proba"):
-                        score_input = _evaluation_head_input(head, projected)
+                        score_input = _head_query_input(head, projected, "predict_proba")
                         check_knn_query(head, score_input)
                         probability = head.predict_proba(score_input)[:, 1]
                         prediction_operation = "joint_label_and_probability_prediction_one_projection"
                     elif hasattr(estimator, "decision_function"):
                         check_knn_query(head)
-                        margin = head.decision_function(_evaluation_head_input(head, projected))
+                        margin = head.decision_function(_head_query_input(head, projected, "decision_function"))
                         prediction_operation = "joint_label_and_margin_prediction_one_projection"
                     else:
                         prediction_operation = "predict_only"
             elif _evaluation_knn_can_reuse(estimator, X):
-                if _evaluation_knn_needs_original(estimator, raw_query):
+                if _knn_needs_original(estimator, raw_query, "predict_proba"):
                     X = raw_query
                 check_knn_query(estimator, X)
                 all_probabilities = estimator.predict_proba(X)
                 if _knn_probabilities_preserve_labels(estimator, X, all_probabilities):
                     predicted = estimator.classes_[all_probabilities.argmax(axis=1)]
                 else:
-                    labels_input = _evaluation_head_input(estimator, raw_query)
+                    labels_input = _head_query_input(estimator, raw_query, "predict")
                     check_knn_query(estimator, labels_input)
                     predicted = estimator.predict(labels_input)
                 probability = all_probabilities[:, 1]
                 prediction_operation = "joint_label_and_probability_prediction_no_projection"
             else:
-                if _public_query_needs_original(estimator, raw_query):
+                if _public_query_needs_original(estimator, raw_query, "predict"):
                     X = raw_query
                 check_knn_query(estimator, X)
                 predicted = estimator.predict(X)
                 if hasattr(estimator, "predict_proba"):
-                    if _public_query_needs_original(estimator, raw_query):
+                    if _public_query_needs_original(estimator, raw_query, "predict_proba"):
                         score_X = raw_query
                     elif score_X is None:
                         score_X = _private_query(raw_query)

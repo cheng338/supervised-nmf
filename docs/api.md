@@ -2369,6 +2369,15 @@ array. A head that needs a custom container can supply a copyable projection.
 When a stock brute-force KNN receives its own fitted array, scikit-learn
 can treat the diagonal as self-distances. Evaluation preserves this behavior
 for a verified native query, including through transparent pipeline steps.
+For an exact scikit-learn 1.9.0 or 1.9.1 brute cosine KNN with
+`weights="distance"`, the native `predict` and `predict_proba` methods each
+call `kneighbors` independently. When one of those two methods is replaced,
+the verified stock method can still receive the fitted array. The replacement
+receives a private copy. This also applies when an NMF projection returns
+the fitted KNN coordinates themselves. A replacement `kneighbors` affects
+both calls, so each receives a private copy. Other scikit-learn versions and
+weighting policies require both prediction methods to pass the native checks
+before evaluation borrows the fitted array.
 Other estimators receive private feature values. For a wrapper that relies
 on recognizing the exact fitted array, evaluate its fitted KNN directly
 on the corresponding coordinates to obtain native self-distances.

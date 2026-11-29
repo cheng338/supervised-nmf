@@ -41,6 +41,12 @@ average precision could be wrong, and the report could fingerprint the
 modified data. A later model evaluated on the same array could also receive
 modified values.
 
+If you used a narrow NumPy integer such as `np.int8(127)` for `n_neighbors`
+with distance-weighted KNN, recheck 0.6.1 evaluation labels and label-based
+metrics for close votes. The calculation used to decide when a vote needed
+native prediction could overflow. In the reproduced tie this changed the
+reported labels even though the probabilities were correct.
+
 ## Working with coordinates, reports and folds
 
 - Call `model.get_feature_names_out()` on a fitted `NMFClassifier` to label

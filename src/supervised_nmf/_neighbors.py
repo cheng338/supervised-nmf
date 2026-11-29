@@ -19,6 +19,7 @@ from sklearn.neighbors import KNeighborsClassifier, KDTree, BallTree, _classific
 from sklearn import __version__ as _SKLEARN_VERSION, get_config
 
 from ._concurrency import ConcurrentOperationError, warning_state_guard
+from ._input_copy import _private_head_query
 from ._knn_execution import check_knn_query
 from ._labels import _label_values
 
@@ -577,14 +578,14 @@ def _native_knn_prediction_methods(head, *, probability_only=False):
     return KNeighborsClassifier.__mro__ is mro and _unchanged_query_bindings(slots, functions)
 
 
-def _capture_query_bindings(brute):
+def _capture_query_bindings(brute, unused_method):
     """Capture raw lookup slots only after comparing them with the installed definitions."""
     from sklearn.utils import _tags, arrayfuncs, extmath, fixes, validation
 
     if vars(_classification).get("KNeighborsClassifier") is not KNeighborsClassifier:
         return None
-    methods = [*_KNN_PREDICTION_METHODS,
-               (KNeighborsClassifier, _callback_neighbors_base, "KNeighborsMixin", "_kneighbors_reduce_func")]
+    methods = [entry for entry in _KNN_PREDICTION_METHODS if entry[-1] != unused_method]
+    methods.append((KNeighborsClassifier, _callback_neighbors_base, "KNeighborsMixin", "_kneighbors_reduce_func"))
     slots, functions = [], []
     if not _capture_callback_bindings(slots, functions):
         return None
@@ -672,23 +673,25 @@ def _native_query_methods(model, shared_model):
     return _native_query_bindings(vars(model), vars(shared_model))
 
 
-def _native_query_bindings(state, shared_state):
+def _native_query_bindings(state, shared_state, *, unused_method=None):
     """Check fitted instance overrides and the installed sklearn query implementation."""
     backend, shared_backend = state.get("_fit_method"), shared_state.get("_fit_method")
+    required = _QUERY_METHODS if unused_method is None else _QUERY_METHODS - {unused_method}
     if (type(backend) is not str or type(shared_backend) is not str or backend != shared_backend
-            or any(name in state or name in shared_state for name in _QUERY_METHODS)):
+            or any(name in state or name in shared_state for name in required)):
         return False
     brute = backend == "brute"
-    bindings = _QUERY_BINDINGS.get(brute)
+    key = brute if unused_method is None else (brute, unused_method)
+    bindings = _QUERY_BINDINGS.get(key)
     if bindings is None:
         try:
-            bindings = _capture_query_bindings(brute)
+            bindings = _capture_query_bindings(brute, unused_method)
         except (ImportError, AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError):
             return False
         if bindings is None:
             # A pre-import override may be restored between predictions.
             return False
-        _QUERY_BINDINGS[brute] = bindings
+        _QUERY_BINDINGS[key] = bindings
     slots, functions, hierarchies, cells, tree_state = bindings
     try:
         if (any(cell.cell_contents is not value for cell, value in cells)
@@ -698,6 +701,90 @@ def _native_query_bindings(state, shared_state):
         return False
     return (all(owner.__mro__ is mro for owner, mro in hierarchies)
             and _unchanged_query_bindings(slots, functions))
+
+
+def _numeric_distance_options(options):
+    """Recognize ordinary distance parameters that do not write to the query."""
+    if options is None:
+        return True
+    if type(options) is not dict:
+        return False
+    for key, value in options.items():
+        if type(key) is not str:
+            return False
+        if key == "copy" and value is True:
+            continue
+        if key not in ("p", "w", "V", "VI", "base", "squared", "missing_values",
+                       "X_norm_squared", "Y_norm_squared"):
+            return False
+        if (value is not None and type(value) not in (int, float, bool)
+                and not (type(value) is np.ndarray and value.dtype.kind in "buif")
+                and not (isinstance(value, np.generic) and type(value) is value.dtype.type
+                         and value.dtype.kind in "buif")):
+            return False
+    return True
+
+
+_FIT_ONLY_KNN_FIELDS = frozenset((
+    "__module__", "__doc__", "__qualname__", "__firstlineno__", "__static_attributes__",
+    "__abstractmethods__", "_abc_impl", "__annotations__", "__annotate__", "__type_params__",
+    "__init__", "fit", "set_fit_request", "set_score_request",
+))
+
+
+def _native_knn_class(cls):
+    """A fit-only subclass can inherit sklearn's identity-sensitive prediction intact."""
+    if cls is KNeighborsClassifier:
+        return True
+    if type(cls) is not type(KNeighborsClassifier):
+        return False
+    native = KNeighborsClassifier.__mro__
+    lineage = cls.__mro__
+    # Keep the full native lookup order, and decline any added prediction
+    # method, dynamic lookup, or descriptor that could receive a borrowed query.
+    return (lineage[-len(native):] == native
+            and all(vars(base).keys() <= _FIT_ONLY_KNN_FIELDS for base in lineage[:-len(native)]))
+
+
+def _knn_needs_original(head, coordinates, method=None):
+    """Retain fitted-query identity for stock brute neighbor self-distances."""
+    if (type(coordinates) is not np.ndarray or not _native_knn_class(type(head))
+            or not _plain_knn_method_lookup()):
+        return False
+    state = vars(head)
+    train = state.get("_fit_X")
+    if coordinates is not train:
+        return False
+    # A callable weight receives computed distances. A callable metric would
+    # receive query rows, so isolate that case along with precomputed input.
+    weights = state.get("weights")
+    unused = None
+    if (type(head) is KNeighborsClassifier and _SKLEARN_VERSION in ("1.9.0", "1.9.1")
+            and type(weights) is str and weights == "distance"
+            and all(type(state.get(key)) is str and state[key] == "cosine"
+                    for key in ("metric", "effective_metric_"))):
+        # In these versions each distance-weighted method calls kneighbors
+        # directly. Uniform predict can delegate to predict_proba.
+        if method == "predict":
+            unused = "predict_proba"
+        elif method == "predict_proba":
+            unused = "predict"
+    return (type(train) is np.ndarray and coordinates.dtype.kind in "buif"
+            and type(state.get("_fit_method")) is str and state["_fit_method"] == "brute"
+            and (weights is None or callable(weights)
+                 or (type(weights) in (str, np.str_) and weights in ("uniform", "distance")))
+            and all(type(state.get(key)) in (str, np.str_) and state[key] not in ("pyfunc", "precomputed")
+                    for key in ("metric", "effective_metric_"))
+            and _numeric_distance_options(state.get("metric_params"))
+            and _numeric_distance_options(state.get("effective_metric_params_"))
+            and "__sklearn_tags__" not in state and "__sklearn_is_fitted__" not in state
+            and _native_query_bindings(state, state, unused_method=unused))
+
+
+def _head_query_input(head, coordinates, method):
+    if _knn_needs_original(head, coordinates, method):
+        return coordinates
+    return _private_head_query(coordinates)
 
 
 def _native_callback_context(model, *, full_membership=True, verified_serial_tree=False):

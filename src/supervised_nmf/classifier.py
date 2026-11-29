@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from numbers import Integral, Real
+from operator import index
 from types import FunctionType
 import time
 import warnings
@@ -127,7 +128,8 @@ def _knn_probabilities_preserve_labels(head, coordinates, probabilities):
     train_dtype = getattr(getattr(head, "_fit_X", None), "dtype", None)
     single = coordinates.dtype == np.float32 or train_dtype == np.float32
     epsilon = np.finfo(np.float32 if single else np.float64).eps
-    product = (head.n_neighbors + len(head.classes_) + 4) * epsilon
+    # Count in Python integers so the bound also covers narrow NumPy counts.
+    product = (index(head.n_neighbors) + len(head.classes_) + 4) * epsilon
     guard = 32.0 * product / (1.0 - product) if product < .25 else np.inf
     largest = np.sort(probabilities, axis=1)[:, -2:]
     return (np.isfinite(probabilities).all()
@@ -959,7 +961,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         with _head_query_scope(self.classifier_):
             head, coordinates = self._head_input(coordinates)
             if type(head) is KNeighborsClassifier:
-                from ._neighbors import _native_knn_prediction_methods
+                from ._neighbors import _head_query_input, _knn_needs_original, _native_knn_prediction_methods
 
                 if not _native_knn_prediction_methods(head, probability_only=self.decision_threshold_ is not None):
                     from ._input_copy import _private_head_query
@@ -968,9 +970,12 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                     # Native labels and scores each start from the same projection.
                     score_input = _private_head_query(coordinates)
                     if self.decision_threshold_ is None:
-                        label_input = _private_head_query(coordinates)
+                        label_input = _head_query_input(head, coordinates, "predict")
                         check_knn_query(head, label_input)
                         labels = head.predict(label_input)
+                        # A custom label method may rebind the scoring method.
+                        if _knn_needs_original(head, coordinates, "predict_proba"):
+                            score_input = coordinates
                         check_knn_query(head, score_input)
                         return labels, head.predict_proba(score_input)
                     coordinates = score_input

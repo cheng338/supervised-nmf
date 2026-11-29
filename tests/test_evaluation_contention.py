@@ -2,21 +2,23 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
+import warnings
 
 import numpy as np
 import pytest
 from sklearn.dummy import DummyClassifier
+from sklearn.model_selection import GroupKFold, StratifiedKFold
 from sklearn.neighbors import KNeighborsClassifier
 
 from supervised_nmf import ConcurrentOperationError, evaluation, study
-from supervised_nmf._concurrency import shared_state_guard
+from supervised_nmf._concurrency import shared_state_guard, warning_state_guard
 from supervised_nmf.validation import build_cv_folds
 
 
-def _in_worker(operation, *args):
+def _in_worker(operation, *args, **kwargs):
     pool = ThreadPoolExecutor(max_workers=1)
     try:
-        return pool.submit(operation, *args).result(timeout=5)
+        return pool.submit(operation, *args, **kwargs).result(timeout=5)
     finally:
         # A broken blocking guard must allow the owning test thread to unwind.
         pool.shutdown(wait=False)
@@ -85,6 +87,67 @@ def test_evaluation_metric_and_cv_splitter_cannot_cross_warning_scopes(data, mon
     monkeypatch.setattr(evaluation, "precision_recall_fscore_support", observed_metric)
     assert evaluation.evaluate_classifier(model, X, y)["status"] == "valid"
     assert len(build_cv_folds(X, y)) == 5
+
+
+@pytest.mark.skipif(getattr(sys.flags, "context_aware_warnings", False),
+                    reason="Requires process-wide sklearn warning capture")
+@pytest.mark.parametrize("splitter_type", [GroupKFold, StratifiedKFold])
+def test_supplied_splitter_can_retry_same_iterator_after_contention(data, splitter_type):
+    X, y = data
+    groups = np.repeat(np.arange(6), 2) if splitter_type is GroupKFold else None
+    splitter = splitter_type(n_splits=3)
+    expected = list(splitter.split(X, y, groups))
+    pending = splitter.split(X, y, groups)
+
+    with warnings.catch_warnings(record=True) as delivered:
+        warnings.simplefilter("always", UserWarning)
+        filters = warnings.filters
+        entries = filters.copy()
+        with warning_state_guard(), warnings.catch_warnings(record=True):
+            warnings.simplefilter("ignore", UserWarning)
+            with pytest.raises(ConcurrentOperationError):
+                _in_worker(build_cv_folds, X, y, cv=3, groups=groups, folds=pending)
+        actual = build_cv_folds(X, y, cv=3, groups=groups, folds=pending)
+        assert warnings.filters is filters and warnings.filters == entries
+        sentinel = UserWarning("after fold retry")
+        warnings.warn(sentinel, stacklevel=1)
+        assert any(item.message is sentinel for item in delivered)
+
+    for (train, valid), (expected_train, expected_valid) in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(train, expected_train)
+        np.testing.assert_array_equal(valid, expected_valid)
+
+
+@pytest.mark.skipif(getattr(sys.flags, "context_aware_warnings", False),
+                    reason="Requires process-wide sklearn warning capture")
+@pytest.mark.parametrize("container", [list, tuple])
+def test_materialized_folds_can_overlap_but_subclass_hooks_are_guarded(data, container):
+    X, y = data
+    pairs = container(StratifiedKFold(n_splits=3).split(X, y))
+    calls = []
+
+    class CustomFolds(container):
+        def __iter__(self):
+            calls.append("iter")
+            return self._yield_pairs()
+
+        def _yield_pairs(self):
+            with pytest.raises(ConcurrentOperationError):
+                _in_worker(build_cv_folds, X, y)
+            yield from super().__iter__()
+
+        def __len__(self):
+            calls.append("len")
+            return super().__len__()
+
+    custom = CustomFolds(pairs)
+    with warning_state_guard():
+        assert len(_in_worker(build_cv_folds, X, y, cv=3, folds=pairs)) == 3
+        with pytest.raises(ConcurrentOperationError):
+            _in_worker(build_cv_folds, X, y, cv=3, folds=custom)
+        assert calls == []
+    assert len(build_cv_folds(X, y, cv=3, folds=custom)) == 3
+    assert "iter" in calls
 
 
 @pytest.mark.parametrize("stage", ["fold", "refit"])

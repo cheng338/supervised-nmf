@@ -43,7 +43,10 @@ See [resuming a calibration search](https://github.com/cheng338/supervised-nmf/b
   integer count of at least two. To reuse a custom splitter, materialize
   `folds = list(splitter.split(X, y, groups))` once. Pass `folds=folds`,
   `cv=len(folds)` and `groups=groups` to calibration so it can check that
-  each group stays on one side of every split. [Grouped-fold example](https://github.com/cheng338/supervised-nmf/blob/v0.6.2/docs/api.md#groups-folds-and-sample-identifiers)
+  each group stays on one side of every split. If you supply a split iterator
+  directly and another thread owns the warning guard, calibration raises
+  `ConcurrentOperationError` before consuming it. You can retry with the same
+  iterator after the other call finishes. [Grouped-fold example](https://github.com/cheng338/supervised-nmf/blob/v0.6.2/docs/api.md#groups-folds-and-sample-identifiers)
 
 The quick start now compares the default model with KNN on the same screened
 features and held-out observations. The bundled third-party notices identify

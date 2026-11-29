@@ -488,8 +488,13 @@ def build_cv_folds(X, y, *, cv=5, seed=0, groups=None, folds=None, _validation_c
         # The splitter validates its input lazily using sklearn's warning contexts.
         with warning_state_guard():
             folds = list(splitter.split(X, y) if groups is None else splitter.split(X, y, group_keys))
-    else:
+    elif type(folds) is list or type(folds) is tuple:
         folds = list(folds)
+    else:
+        # A supplied iterator can enter sklearn warning contexts as it yields
+        # splits. Acquire ownership before invoking any of its iteration hooks.
+        with warning_state_guard():
+            folds = list(folds)
     if len(folds) != cv:
         raise ValueError("Explicit folds must contain exactly cv splits.")
     normalized = []

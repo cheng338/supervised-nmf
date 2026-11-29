@@ -2115,7 +2115,11 @@ result = calibration_search(
 ```
 
 The list lets multiple searches and restarts reuse exactly the same ordered
-partition. A fresh split iterator also works for a single call. Passing
+partition. A fresh split iterator also works for a single call. On Python
+configurations with process-wide warning filters, calibration acquires the
+warning guard before consuming a supplied iterator. If another thread owns
+the guard at that point, the call raises `ConcurrentOperationError` and you
+can retry with the same untouched iterator after that thread finishes. Passing
 `groups_train` to calibration lets it check subject separation independently.
 Each of the `cv` splits may be a training/validation index pair or a dictionary
 with `training_indices` and `validation_indices`. Each row must appear in

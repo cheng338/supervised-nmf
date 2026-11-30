@@ -7,7 +7,7 @@ records retain their original scope.
 
 Release dates are GitHub publication dates in America/Indianapolis time.
 
-## 0.6.2 — 2026-11-29
+## 0.6.2 — 2026-11-30
 
 See the [release notes](docs/releases/release-0.6.2.md) for guidance on
 concurrent calls, fitted feature names and custom calibration folds.

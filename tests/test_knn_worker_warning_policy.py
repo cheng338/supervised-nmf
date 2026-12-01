@@ -887,14 +887,20 @@ def test_custom_knn_callbacks_receive_private_training_query(hook, monkeypatch):
 @pytest.mark.parametrize("route", ["direct", "identity", "nested", "nmf"])
 @pytest.mark.parametrize("method", ["predict", "predict_proba"])
 @pytest.mark.parametrize("binding", ["instance", "class"])
-def test_one_rebound_cosine_method_keeps_the_stock_fitted_query(route, method, binding, monkeypatch):
+@pytest.mark.parametrize(("weights", "metric"), [
+    ("distance", "cosine"),
+    (np.str_("distance"), "cosine"),
+    ("distance", np.str_("cosine")),
+    (np.str_("distance"), np.str_("cosine")),
+], ids=["python", "numpy-weights", "numpy-metric", "numpy-both"])
+def test_one_rebound_cosine_method_keeps_the_stock_fitted_query(route, method, binding, weights, metric, monkeypatch):
     from tests.test_weighted_knn_consistency import wrapper
 
     train = np.array([[1., 0.], [0., 0.]])
     original = train.copy()
     y = np.array([0, 1])
-    head = KNeighborsClassifier(n_neighbors=2, algorithm="brute", weights="distance",
-                                metric="cosine", n_jobs=1).fit(train, y)
+    head = KNeighborsClassifier(n_neighbors=2, algorithm="brute", weights=weights,
+                                metric=metric, n_jobs=1).fit(train, y)
     estimator = head
     if route in ("identity", "nested"):
         estimator = Pipeline([("identity", FunctionTransformer().fit(train)), ("knn", head)])
@@ -936,10 +942,13 @@ def test_one_rebound_cosine_method_keeps_the_stock_fitted_query(route, method, b
 
 @pytest.mark.parametrize(("version", "weights", "replacement", "method"), [
     ("1.9.1", "uniform", "predict_proba", "predict"),
+    ("1.9.1", np.str_("uniform"), "predict_proba", "predict"),
     ("1.9.1", "distance", "kneighbors", "predict"),
     ("1.9.1", "distance", "kneighbors", "predict_proba"),
     ("unreviewed", "distance", "predict_proba", "predict"),
     ("unreviewed", "distance", "predict", "predict_proba"),
+    ("1.9.1", np.str_("distance"), "kneighbors", "predict"),
+    ("unreviewed", np.str_("distance"), "predict", "predict_proba"),
 ])
 def test_cosine_borrowing_requires_a_verified_method_path(version, weights, replacement, method, monkeypatch):
     from supervised_nmf import _neighbors
@@ -950,6 +959,23 @@ def test_cosine_borrowing_requires_a_verified_method_path(version, weights, repl
     monkeypatch.setattr(_neighbors, "_SKLEARN_VERSION", version)
     monkeypatch.setattr(head, replacement, lambda rows: pytest.fail("query qualification called a replacement"))
     assert not _neighbors._knn_needs_original(head, train, method)
+
+
+@pytest.mark.parametrize("field", ["weights", "metric", "effective_metric_"])
+def test_cosine_borrowing_declines_custom_string_options(field, monkeypatch):
+    from supervised_nmf import _neighbors
+
+    class CustomString(str):
+        def __eq__(self, other):
+            pytest.fail("query qualification compared a custom string")
+
+    train = np.array([[1., 0.], [0., 0.]])
+    head = KNeighborsClassifier(n_neighbors=2, algorithm="brute", weights="distance",
+                                metric="cosine", n_jobs=1).fit(train, [0, 1])
+    monkeypatch.setattr(_neighbors, "_SKLEARN_VERSION", "1.9.1")
+    monkeypatch.setattr(head, field, CustomString(getattr(head, field)))
+    monkeypatch.setattr(head, "predict_proba", lambda rows: pytest.fail("qualification invoked a replacement"))
+    assert not _neighbors._knn_needs_original(head, train, "predict")
 
 
 def test_cosine_query_is_private_if_custom_predict_replaces_scoring_method(monkeypatch):

@@ -9,7 +9,7 @@ from .screening import BinaryScreening
 from . import _mu, _mu_rowwise
 
 __author__ = "Chang Cheng"
-__version__ = "0.6.2"
+__version__ = "0.6.3"
 __all__ = ["NMFClassifier", "FeatureSPA", "BinaryScreening", "ConcurrentOperationError"]
 
 

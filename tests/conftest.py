@@ -3,9 +3,21 @@
 Collection scopes historical CLI thread-environment assignments. Test bodies
 own their state; restoration cannot rewind initialized native libraries.
 """
+import os
+
 import pytest
 
 from tests._thread_import_state import preserve_thread_environment
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _default_timing_lock(tmp_path_factory):
+    """Give tests a shared temporary lock unless the caller supplies one."""
+    key = "SUPERVISED_NMF_TIMING_LOCK"
+    with pytest.MonkeyPatch.context() as patch:
+        if key not in os.environ:
+            patch.setenv(key, str(tmp_path_factory.getbasetemp() / "timing.lock"))
+        yield
 
 
 def pytest_addoption(parser):

@@ -1,9 +1,17 @@
 """Preflight scikit-learn KNN dispatch on runtimes with global warning filters."""
 
+import builtins
+import copyreg
+import re
 import sys
+import sysconfig
+import warnings
 from abc import ABCMeta
+from functools import lru_cache
+from importlib.machinery import EXTENSION_SUFFIXES, ExtensionFileLoader, ModuleSpec, SourceFileLoader
 from inspect import getattr_static
-from types import FunctionType, GetSetDescriptorType, MemberDescriptorType
+from pathlib import Path
+from types import FunctionType, GetSetDescriptorType, MemberDescriptorType, ModuleType
 
 import numpy as np
 from joblib import parallel
@@ -12,12 +20,14 @@ from sklearn import get_config
 from sklearn.base import BaseEstimator
 from sklearn.neighbors import KNeighborsClassifier, _base as neighbors_base
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 from ._concurrency import ConcurrentOperationError
 
 
 _UNKNOWN = object()
 _MISSING = object()
+_USE_LOKY = object()
 _INSTANCE_DICT = getattr_static(BaseEstimator, "__dict__", None)
 _TYPE_MRO = type.__dict__["__mro__"]
 _TYPE_NAMESPACE = type.__dict__["__dict__"]
@@ -154,7 +164,7 @@ def _compiled_brute(head, X):
             and neighbors_base.ArgKmin.is_usable_for(X, train, metric))
 
 
-def _query_allowed(head, X, method):
+def _query_allowed(head, X, method, *, select_process=False):
     jobs = _count(_stored(head, "n_jobs"))
     if jobs is _UNKNOWN:
         return False
@@ -215,6 +225,12 @@ def _query_allowed(head, X, method):
         return True  # Preserve ordinary width-one dispatch and the native zero-width error.
     if jobs < 0 and backends.cpu_count() + 1 + jobs <= 1:
         return True
+    if (select_process and inherited and method in ("kd_tree", "ball_tree")
+            and backend is None and prefer is None and require is None
+            and parallel.DEFAULT_BACKEND == "loky" and owner is backends.LokyBackend
+            and parallel.BACKENDS.get(parallel.DEFAULT_THREAD_BACKEND) is backends.ThreadingBackend
+            and _stock_scheduler(backends.ThreadingBackend)):
+        return _USE_LOKY
     # Chunked brute explicitly requests "threading", even when a process backend
     # resolved its count. Compiled brute uses OpenMP without Python worker tasks.
     return method == "brute" and _compiled_brute(head, X)
@@ -223,8 +239,9 @@ def _query_allowed(head, X, method):
 def _unverified():
     raise ConcurrentOperationError(
         "This KNN query may run multiple Python workers with process-global warning "
-        "filters. Set the fitted KNN head's n_jobs=1 or run independent one-worker "
-        "predictions in separate processes. A stock process backend also supports "
+        "filters. Set the fitted KNN head's n_jobs=1. If the head inherits its worker "
+        "count, use joblib.parallel_config(backend='threading', n_jobs=1) around the "
+        "call. A stock process backend also supports "
         "parallel KDTree and BallTree queries. The package must be able to inspect "
         "the fitted head and its scheduling parameters without running custom accessors."
     )
@@ -262,7 +279,7 @@ def knn_may_set_native_limits(estimator):
             and _text(_stored(head, "_fit_method")) not in ("kd_tree", "ball_tree"))
 
 
-def check_knn_query(estimator, X=_UNKNOWN):
+def check_knn_query(estimator, X=_UNKNOWN, *, _select_process=False):
     """Preserve the requested native calculation or raise before unsafe workers start.
 
     Pass X for stock prediction and neighbor methods called on this input.
@@ -283,5 +300,271 @@ def check_knn_query(estimator, X=_UNKNOWN):
     if stored is _MISSING:
         return  # Preserve native unfitted-estimator validation.
     method = _text(stored)
-    if method is _UNKNOWN or not _query_allowed(estimator, X, method):
+    decision = False if method is _UNKNOWN else _query_allowed(
+        estimator, X, method, select_process=_select_process)
+    if not decision:
         _unverified()
+    if decision is _USE_LOKY:
+        return decision
+
+
+def _installed(function, module, name):
+    from ._neighbors import _installed_query_code
+
+    return (type(function) is FunctionType and function.__globals__ is vars(module)
+            and function.__code__ == _installed_query_code(module, all_definitions=True).get(name))
+
+
+@lru_cache(maxsize=128)
+def _installed_warning_file(module_name, filename, native):
+    parts = module_name.split(".")
+    if not all(part.isidentifier() for part in parts):
+        return False
+    module_path = Path(*parts)
+    suffixes = EXTENSION_SUFFIXES if native else (".py",)
+    relative_files = [candidate for suffix in suffixes for candidate in
+                      (module_path.with_suffix(suffix), module_path / ("__init__" + suffix))]
+    paths = sysconfig.get_paths()
+    origin = Path(filename)
+    return (origin.is_absolute()
+            and any(origin == Path(paths[key]) / relative for key in ("stdlib", "platstdlib", "purelib", "platlib")
+                    for relative in relative_files)
+            and origin.is_file())
+
+
+def _installed_warning_module(module, name):
+    # A loaded plugin may have a genuine file and spec, yet be unreachable by
+    # name in a fresh worker. Inspect the installation without invoking import hooks.
+    namespace = vars(module)
+    spec, loader = namespace.get("__spec__"), namespace.get("__loader__")
+    if type(spec) is not ModuleSpec or type(loader) not in (SourceFileLoader, ExtensionFileLoader):
+        return False
+    filename = namespace.get("__file__")
+    names = (namespace.get("__name__"), vars(spec).get("name"), vars(loader).get("name"))
+    origins = (vars(spec).get("origin"), vars(loader).get("path"))
+    return (vars(spec).get("loader") is loader and type(filename) is str
+            and all(type(value) is str and value == name for value in names)
+            and all(type(value) is str and value == filename for value in origins)
+            and _installed_warning_file(name, filename, type(loader) is ExtensionFileLoader))
+
+
+def _portable_warning_class(category, by_value):
+    if type(category) is not type or not issubclass(category, Warning):
+        return False
+    for owner in category.__mro__:
+        if type(owner) is not type or type(owner.__name__) is not str:
+            return False
+        if vars(builtins).get(owner.__name__) is owner:
+            continue
+        fields = vars(owner)
+        module_name = fields.get("__module__")
+        module = sys.modules.get(module_name) if type(module_name) is str else None
+        if (type(module) is not ModuleType or vars(module).get(owner.__name__) is not owner
+                or type(owner.__qualname__) is not str or owner.__qualname__ != owner.__name__):
+            return False
+        if module_name != "__main__":
+            if (not _installed_warning_module(module, module_name)
+                    or any(module_name == name or module_name.startswith(name + ".") for name in by_value)):
+                return False
+            # Cloudpickle sends a module-level class by reference. Its methods
+            # and class attributes never enter the task payload.
+            if owner is category:
+                return True
+        # Cloudpickle sends __main__ classes by value. Require a plain marker
+        # and plain bases before allowing it to reconstruct the class.
+        if (any(type(key) is not str for key in fields)
+                or not fields.keys() <= {"__module__", "__doc__", "__qualname__", "__dict__", "__weakref__",
+                                         "__firstlineno__", "__static_attributes__", "__slotnames__"}
+                or type(fields.get("__doc__")) not in (str, type(None))
+                or ("__firstlineno__" in fields and type(fields["__firstlineno__"]) is not int)):
+            return False
+        for key, expected in (("__static_attributes__", tuple), ("__slotnames__", list)):
+            if key in fields and (type(fields[key]) is not expected or len(fields[key]) != 0):
+                return False
+        for key in ("__dict__", "__weakref__"):
+            if key in fields and (type(fields[key]) is not GetSetDescriptorType
+                                  or fields[key].__objclass__ is not owner):
+                return False
+    return True
+
+
+def _portable_filters():
+    from joblib.externals.loky.backend import reduction
+
+    filters = warnings.filters
+    # sklearn emits a worker warning for an empty filter list. Loky would
+    # deliver it in a child even when the caller is recording warnings.
+    if type(filters) is not list or not filters:
+        return False
+    # _stock_process_tree already qualified Loky's active cloudpickle implementation.
+    # Its registration applies to a module and all of that module's submodules.
+    pickler = vars(reduction)["_LokyPickler"]
+    provider = sys.modules[pickler.__base__.__module__]
+    by_value = vars(provider)["_PICKLE_BY_VALUE_MODULES"].copy()
+    if "builtins" in by_value:
+        return False
+    has_pattern = False
+    for rule in filters:
+        if type(rule) is not tuple or len(rule) != 5:
+            return False
+        action, message, category, module, line = rule
+        if (type(action) is not str or action not in {"default", "ignore", "always", "error", "module", "once"}
+                or type(line) is not int or line < 0 or not _portable_warning_class(category, by_value)):
+            return False
+        for pattern in (message, module):
+            if pattern is None:
+                continue
+            if type(pattern) is str:
+                # Raw strings can occur in a filter supplied directly by an
+                # application. sklearn interprets them as regexes in the worker.
+                if re.escape(pattern) != pattern:
+                    return False
+                continue
+            if (type(pattern) is not re.Pattern or type(pattern.pattern) is not str
+                    or pattern.flags & ~int(re.IGNORECASE | re.UNICODE)):
+                return False
+            # Pickle rebuilds the compiled pattern before sklearn installs
+            # the caller's filters. Avoid syntax that can warn during parsing,
+            # including ambiguous set operators and conditional group numbers.
+            source = pattern.pattern
+            if "\\" in source:
+                # An escaped bracket next to a range is two distinct tokens.
+                source = re.sub(r"\\.", "_", source, flags=re.DOTALL)
+            if ("(?(" in source or ("[" in source and any(
+                    token in source for token in ("[[", "--", "&&", "~~", "||")))):
+                return False
+            has_pattern = True
+    if not has_pattern:
+        return True
+    # Loky merges cloudpickle's dispatch table with its own registrations.
+    reducer = vars(re).get("_pickle")
+    dispatch = vars(pickler.__base__)["dispatch_table"]
+    return ("re" not in by_value and _installed(reducer, re, "_pickle")
+            and copyreg.dispatch_table.get(re.Pattern) is reducer
+            and getattr_static(pickler, "dispatch_table") is dispatch and dispatch.get(re.Pattern) is reducer
+            and vars(reduction)["_dispatch_table"].get(re.Pattern, reducer) is reducer)
+
+
+def _native_sd_pipeline(pipeline):
+    from sklearn import pipeline as pipeline_module
+    from sklearn.preprocessing import _data
+    from sklearn.utils import _array_api, _available_if, _metadata_requests, _set_output, _tags, validation
+
+    steps = _stored(pipeline, "steps")
+    if (type(steps) is not list or len(steps) != 2
+            or any(type(step) is not tuple or len(step) != 2 or type(step[0]) is not str for step in steps)
+            or steps[0][0] != "scale" or steps[1][0] != "knn" or type(steps[0][1]) is not StandardScaler):
+        return False
+    scaler = steps[0][1]
+    for obj in (pipeline, scaler):
+        if (getattr_static(type(obj), "__getattribute__") is not object.__getattribute__
+                or getattr_static(type(obj), "__getattr__", None) is not None):
+            return False
+    state = vars(scaler)
+    output = state.get("_sklearn_output_config")
+    if (state.get("copy") is not True or state.get("with_std") is not True or state.get("with_mean") is not False
+            or type(state.get("scale_")) is not np.ndarray or state["scale_"].dtype.kind != "f"
+            or type(state.get("n_features_in_")) is not int
+            or "feature_names_in_" in state or "__sklearn_is_fitted__" in state or "__sklearn_tags__" in state
+            or type(output) is not dict or any(type(key) is not str for key in output)
+            or type(output.get("transform")) is not str or output["transform"] != "default"):
+        return False
+    descriptor = getattr_static(pipeline, "predict_proba")
+    if type(descriptor) is not _available_if._AvailableIfDescriptor:
+        return False
+    final = getattr_static(pipeline, "_final_estimator")
+    if type(final) is not property:
+        return False
+    descriptor_fields = vars(descriptor)
+    predicate = descriptor_fields.get("check")
+    transform = getattr_static(scaler, "transform")
+    lookups = (
+        (descriptor_fields.get("fn"), pipeline_module, "Pipeline.predict_proba"),
+        (predicate, pipeline_module, "_final_estimator_has.<locals>.check"),
+        (type(descriptor).__get__, _available_if, "_AvailableIfDescriptor.__get__"),
+        (type(descriptor)._check, _available_if, "_AvailableIfDescriptor._check"),
+        (final.fget, pipeline_module, "Pipeline._final_estimator"),
+        (getattr_static(pipeline, "_iter"), pipeline_module, "Pipeline._iter"),
+        (getattr_static(pipeline, "__sklearn_is_fitted__"), pipeline_module, "Pipeline.__sklearn_is_fitted__"),
+        (getattr_static(pipeline, "__sklearn_tags__"), pipeline_module, "Pipeline.__sklearn_tags__"),
+        (pipeline_module.check_is_fitted, validation, "check_is_fitted"),
+        (pipeline_module.get_tags, _tags, "get_tags"),
+        (pipeline_module.process_routing, _metadata_requests, "process_routing"),
+        (pipeline_module._routing_enabled, _metadata_requests, "_routing_enabled"),
+        (getattr_static(scaler, "__sklearn_tags__"), _data, "StandardScaler.__sklearn_tags__"),
+        (transform, _set_output, "_wrap_method_output.<locals>.wrapped"),
+        (_data.check_is_fitted, validation, "check_is_fitted"),
+        (_data.validate_data, validation, "validate_data"),
+        (_data.get_namespace_and_device, _array_api, "get_namespace_and_device"),
+        (_data.supported_float_dtypes, _array_api, "supported_float_dtypes"),
+        (_set_output._wrap_data_with_container, _set_output, "_wrap_data_with_container"),
+        (_set_output._get_output_config, _set_output, "_get_output_config"),
+    )
+    if not all(_installed(fn, module, name) for fn, module, name in lookups):
+        return False
+    # The output wrapper calls the closure target; __wrapped__ is only metadata.
+    try:
+        target, method = (cell.cell_contents for cell in transform.__closure__)
+        attr, = (cell.cell_contents for cell in predicate.__closure__)
+    except (TypeError, ValueError):
+        return False
+    return (type(attr) is str and attr == "predict_proba" and type(method) is str and method == "transform"
+            and _installed(target, _data, "StandardScaler.transform") and target is vars(transform).get("__wrapped__"))
+
+
+def _process_config():
+    # Inspect the configuration constructor before calling it. A substituted
+    # factory could otherwise silently ignore the requested process backend.
+    import joblib
+
+    factory = parallel.parallel_config
+    if (factory is not joblib.parallel_config or type(factory) is not type or factory.__bases__ != (object,)
+            or any(name in vars(factory) for name in ("__new__", "__getattribute__", "__getattr__", "__setattr__"))
+            or not all(_installed(vars(factory).get(name), parallel, "parallel_config." + name)
+                       for name in ("__init__", "_check_backend", "__enter__", "__exit__", "unregister"))):
+        _unverified()
+    config = parallel._backend.config
+    defaults = parallel.default_parallel_config
+    ctor = vars(factory)["__init__"]
+    options = ctor.__kwdefaults__
+    if (type(config) is not dict or type(defaults) is not dict
+            or any(type(key) is not str for values in (config, defaults) for key in values)
+            or config.keys() != defaults.keys() or type(ctor.__defaults__) is not tuple
+            or len(ctor.__defaults__) != 1 or ctor.__defaults__[0] is not defaults.get("backend")
+            or type(options) is not dict or options.get("inner_max_num_threads", _MISSING) is not None
+            or any(options.get(key, _MISSING) is not defaults[key] for key in defaults if key != "backend")
+            or parallel.BACKENDS.get("loky") is not backends.LokyBackend):
+        _unverified()
+    for key in ("temp_folder", "max_nbytes", "mmap_mode", "verbose"):
+        value = config[key]
+        if value is not defaults[key] and type(value) not in (str, int, type(None)):
+            _unverified()
+    return factory, config
+
+
+def call_nmf_knn_head(estimator, X, operation):
+    """Run a package-owned head at its requested width on global-warning runtimes."""
+    if check_knn_query(estimator, X, _select_process=True) is not _USE_LOKY:
+        return getattr(estimator, operation)(X)
+
+    from ._neighbors import _stock_process_tree
+
+    head = estimator
+    if type(estimator) is Pipeline:
+        if operation != "predict_proba" or not _native_sd_pipeline(estimator):
+            _unverified()
+        head = _stored(estimator, "steps")[-1][1]
+    if not _stock_process_tree(head, X) or not _portable_filters():
+        _unverified()
+    # An explicit backend wins over sklearn's local prefer="threads". Omitting
+    # n_jobs preserves the caller's signed width and joblib's native resolution.
+    factory, previous = _process_config()
+    backend = backends.LokyBackend()
+    with factory(backend=backend) as active:
+        if (type(active) is not dict or parallel._backend.config is not active
+                or active.get("backend") is not backend or type(backend) is not backends.LokyBackend
+                or active.keys() != previous.keys()
+                or any(active[key] is not value for key, value in previous.items() if key != "backend")):
+            _unverified()
+        check_knn_query(estimator, X)
+        return getattr(estimator, operation)(X)

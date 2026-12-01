@@ -24,7 +24,7 @@ from sklearn.utils.validation import _generate_get_feature_names_out, check_cons
 from .decomposition import FeatureSPA
 from ._concurrency import shared_state_guard, warning_state_guard
 from ._feature_names import _check_input_features
-from ._knn_execution import check_knn_query, knn_may_set_native_limits
+from ._knn_execution import call_nmf_knn_head, check_knn_query, knn_may_set_native_limits
 from ._labels import _label_values, _validate_class_label, _validate_class_labels
 from ._mu import transform_mu
 from ._mu_rowwise import transform_mu_rowwise
@@ -898,10 +898,9 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         coordinates = self._prediction_coordinates(X)
         with _head_query_scope(self.classifier_):
             head, coordinates = self._head_input(coordinates)
-            check_knn_query(head, coordinates)
             if self.decision_threshold_ is None:
-                return head.predict(coordinates)
-            return self._labels_from_probabilities(head.predict_proba(coordinates))
+                return call_nmf_knn_head(head, coordinates, "predict")
+            return self._labels_from_probabilities(call_nmf_knn_head(head, coordinates, "predict_proba"))
 
     def score(self, X, y, sample_weight=None):
         """Return sklearn accuracy while rejecting unsupported target labels."""
@@ -940,8 +939,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         head = self.classifier_
         coordinates = self._prediction_coordinates(X)
         with _head_query_scope(head):
-            check_knn_query(head, coordinates)
-            return head.predict_proba(coordinates)
+            return call_nmf_knn_head(head, coordinates, "predict_proba")
 
     @available_if(_head_supports("predict_proba"))
     def predict_with_probabilities(self, X):
@@ -979,16 +977,14 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                         check_knn_query(head, score_input)
                         return labels, head.predict_proba(score_input)
                     coordinates = score_input
-            check_knn_query(head, coordinates)
-            probabilities = head.predict_proba(coordinates)
+            probabilities = call_nmf_knn_head(head, coordinates, "predict_proba")
             if self.decision_threshold_ is not None:
                 labels = self._labels_from_probabilities(probabilities)
             elif (type(head) is KNeighborsClassifier
                   and _knn_probabilities_preserve_labels(head, coordinates, probabilities)):
                 labels = self.classes_[probabilities.argmax(axis=1)]
             else:
-                check_knn_query(head, coordinates)
-                labels = head.predict(coordinates)
+                labels = call_nmf_knn_head(head, coordinates, "predict")
         return labels, probabilities
 
     @available_if(_head_supports("decision_function"))

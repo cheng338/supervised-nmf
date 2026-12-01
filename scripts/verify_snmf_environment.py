@@ -1,8 +1,9 @@
-"""Verify an installed package on small synthetic data without opening study data."""
+"""Check the installed estimators on synthetic data and run pip check on the environment."""
 import argparse
 import hashlib
 import importlib.metadata
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -69,19 +70,26 @@ def main():
                     row.update(error=f'{type(exc).__name__}: {exc}')
                 checks.append(row)
         pools = threadpool_info()
-    pip = subprocess.run([sys.executable, '-m', 'pip', 'check'], capture_output=True, text=True)
-    result = {'passed': all(r['passed'] for r in checks) and pip.returncode == 0,
-              'scope': 'Six installed-estimator fit/predict/serialization checks on synthetic data; not the full source or portable-study test suite',
+    pip = subprocess.run([sys.executable, '-m', 'pip', 'check'], capture_output=True,
+                         env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}, encoding='utf-8', errors='replace')
+    estimator_checks_passed = all(row['passed'] for row in checks)
+    pip_check_passed = pip.returncode == 0
+    outcomes = {'passed': estimator_checks_passed and pip_check_passed,
+                'estimator_checks_passed': estimator_checks_passed, 'pip_check_passed': pip_check_passed,
+                'pip_check_exit': pip.returncode, 'pip_check': pip.stdout.strip(),
+                'pip_check_stderr': pip.stderr.strip()}
+    result = {**outcomes,
+              'scope': ('Six installed-estimator fit/predict/serialization checks on synthetic data and an '
+                        'environment-wide pip check (excludes the full source and portable-study test suites)'),
               'scientific_data_used': False, 'python': platform.python_version(),
               'executable': sys.executable, 'versions': {n: importlib.metadata.version(n)
                 for n in ('numpy', 'scipy', 'scikit-learn', 'joblib', 'threadpoolctl', 'supervised-nmf')},
               'script_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-              'checks': checks, 'numerical_threads': 1, 'threadpools': pools,
-              'pip_check': pip.stdout.strip(), 'pip_check_exit': pip.returncode}
+              'checks': checks, 'numerical_threads': 1, 'threadpools': pools}
     with args.output.open('x', encoding='utf-8') as stream:
         json.dump(result, stream, indent=2)
         stream.write('\n')
-    print(json.dumps({'passed': result['passed'], 'checks': len(checks),
+    print(json.dumps({**outcomes, 'checks': len(checks),
                       'failed_checks': [r for r in checks if not r['passed']],
                       'output': str(args.output)}, indent=2))
     if not result['passed']:

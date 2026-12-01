@@ -1,6 +1,6 @@
 # API reference
 
-This page describes version 0.6.2, including its solver-aware MU projection default. Per-observation MU
+This page describes version 0.6.3, including its solver-aware MU projection default. Per-observation MU
 projection was added as an option in 0.4.0; newly fitted MU models now select it
 through `mu_projection="auto"`. Version 0.3.3 introduced optional QR
 projection and MU numerical recovery. Optional KNN SD
@@ -779,6 +779,19 @@ If a pipeline exposes its fitted steps only through a custom accessor, this
 check can also reject a serial call before identifying the final estimator.
 Use an ordinary pipeline with inspectable fitted steps in that case.
 
+The default `NMFClassifier` fits a KNN on its projected coordinates. When
+it uses a stock Euclidean tree and you set only the Joblib worker count,
+for example `with joblib.parallel_config(n_jobs=2):`, the package can run
+the tree query in Loky worker processes. This keeps the requested width
+and isolates each worker's warning filters. The native KNN vote remains
+in the calling process. The first parallel tree query can incur process
+startup and serialization costs. Automatic process selection uses Loky's
+default serializer. A custom reducer for the tree or its numerical data,
+an empty warning-filter list, a warning category from a locally loaded plugin,
+a warning-filter regex with ambiguous set syntax, or memory-mapped fitted
+arrays can require the one-worker configuration below.
+Explicit backend and shared-memory choices govern which queries can run safely.
+
 To retry a stock KNN, set `n_jobs=1` on its fitted head. For calibration,
 set it on the supplied KNN estimator or pipeline step and check any `n_jobs`
 values in the parameter grid. The KNN created by `NMFClassifier` inherits
@@ -804,6 +817,47 @@ ensembles or other estimators that launch their own
 internal queries, configure the inner KNN explicitly. Custom code that
 changes the backend, estimator or scikit-learn configuration during
 prediction also controls the resulting worker schedule.
+
+### Cross-validation with scikit-learn
+
+When `GridSearchCV` or `cross_val_score` runs folds in threads in the same
+process, fitting or scoring can raise `ConcurrentOperationError` even if each
+fold uses a separate estimator. Their default `error_score=np.nan` can replace
+a failed fold's score with `NaN`. A grid search can still refit a model, and
+even a finite `best_score_` can hide failed folds for competing candidates.
+
+Use `error_score="raise"` to surface fit and scoring errors. Run the folds
+serially or use separate Loky worker processes. The following examples use
+the same folds from the training data `X_train` and `y_train`.
+
+```python
+from joblib import parallel_config
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_val_score
+from supervised_nmf import NMFClassifier
+
+model = NMFClassifier(screening="none", projection_workers=1, random_state=42)
+splitter = StratifiedKFold(n_splits=3, shuffle=True, random_state=42)
+folds = list(splitter.split(X_train, y_train))
+
+with parallel_config(backend="threading", n_jobs=1):
+    scores = cross_val_score(model, X_train, y_train, cv=folds, n_jobs=1,
+                             error_score="raise")
+
+with parallel_config(backend="loky", n_jobs=1, inner_max_num_threads=1):
+    search = GridSearchCV(model, {"n_neighbors": [3, 5]}, cv=folds,
+                          n_jobs=2, error_score="raise").fit(X_train, y_train)
+```
+
+Either setting works with both CV functions. In the process example, the
+search explicitly requests two workers, each with one native numerical
+thread. Calls that inherit the Joblib context's worker count, including
+queries by the default KNN head, use one worker. If a custom KNN sets its
+own `n_jobs`, choose its worker count separately.
+
+For a completed search, inspect each candidate's per-split test scores in
+`cv_results_`, across all scoring metrics. If any fits or scores failed,
+rerun the entire grid with the original folds, seed and strict error handling
+before using the ranking or refitted estimator.
 
 ### Training coordinates
 
@@ -2078,9 +2132,13 @@ Retry after the active call finishes. Each checkpoint file has its own writer
 lock, including files in the same directory. Even with separate checkpoints,
 threads in one process can receive `ConcurrentOperationError` when their
 warning captures or native thread limits conflict. `checkpoint_path=None`
-creates no checkpoint, temporary file or lock marker. `save_data_manifest`
-likewise protects its complete create-or-verify operation, so a competing
-creator cannot silently replace a different manifest.
+creates no checkpoint, temporary file or lock marker. For a custom Python
+estimator, the search fingerprint in the returned report still uses a hash of
+its source file. To use the estimator interactively, define it in a `.py`
+module and import it into your session.
+
+`save_data_manifest` likewise protects its complete create-or-verify operation,
+so a competing creator cannot silently replace a different manifest.
 
 The adjacent `.<filename>.lock` marker is reserved and intentionally remains
 after completion or interruption. Its existence does not indicate a busy
@@ -2263,6 +2321,12 @@ altering predictions or excluding rows. The summary includes accuracy and balanc
 accuracy, per-class precision and recall, evaluation and supplied training class
 counts, available subject counts, timing, and numerical-stage diagnostics.
 Missing training counts and unavailable metrics are reported explicitly.
+
+In `report["metrics"]`, the scalar fields `precision`, `recall` and `f1`
+describe the class named by `positive_class` (`classes_[1]`). To read these
+values for a specific class, such as the target of a fitted decision threshold,
+select the row in `report["metrics"]["per_class"]` whose `label` matches that
+class.
 
 `format_evaluation_summary` identifies the positive class for the reported
 metrics from `metrics["positive_class"]` when the report supplies it. For

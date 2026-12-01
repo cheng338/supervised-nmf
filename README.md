@@ -34,18 +34,18 @@ the original work has yet to be selected. See [LICENSE](LICENSE) and the
 # Installation
 
 Use Python 3.11 or later. Download the wheel from the
-[GitHub release](https://github.com/cheng338/supervised-nmf/releases/tag/v0.6.2),
+[GitHub release](https://github.com/cheng338/supervised-nmf/releases/tag/v0.6.3),
 then run this command in the download directory.
 
 ```sh
-python -m pip install ./supervised_nmf-0.6.2-py3-none-any.whl
+python -m pip install ./supervised_nmf-0.6.3-py3-none-any.whl
 ```
 
 For the examples, tests and study scripts, use the matching source archive or
 clone the release.
 
 ```sh
-git clone --branch v0.6.2 https://github.com/cheng338/supervised-nmf.git
+git clone --branch v0.6.3 https://github.com/cheng338/supervised-nmf.git
 cd supervised-nmf
 python -m pip install .
 ```
@@ -94,6 +94,8 @@ cross-validation fold must learn its own feature mask, basis and classifier.
 If several rows belong to one subject, keep that subject together when
 reserving the test set and pass the training subject IDs through `groups` for
 cross-validation.
+For `GridSearchCV` or `cross_val_score`, see the
+[serial and process-based CV examples](docs/api.md#cross-validation-with-scikit-learn).
 
 Using the training split above, this example searches a small grid. By default,
 `calibration_search` ranks candidates by mean fold accuracy. Set
@@ -202,7 +204,12 @@ On Linux, the launcher sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and
 before starting Python when running checkpoint-reuse tests directly or in an
 IDE. To check the installed package on synthetic data, run
 `python -I scripts/verify_snmf_environment.py --output environment-check.json`
-from the source directory, using a new output filename.
+from the source directory, using a new output filename. The console summary
+and saved receipt report `estimator_checks_passed` for the six solver and
+classifier combinations and `pip_check_passed` for the whole environment.
+The command exits successfully only when both pass. If all six pass and
+`pip_check_passed` is false, read `pip_check` (stdout) and `pip_check_stderr`
+for the cause. A conflict between unrelated installed packages can fail this check.
 
 To build and inspect both distributions, start with a clean checkout of the
 public release and install its build tools in the active environment.
@@ -215,5 +222,5 @@ python -I scripts/check_wheel.py
 
 # Changelog
 
-See the [0.6.2 release notes](docs/releases/release-0.6.2.md) for upgrade guidance
+See the [0.6.3 release notes](docs/releases/release-0.6.3.md) for upgrade guidance
 and the [changelog](CHANGELOG.md) for release history.

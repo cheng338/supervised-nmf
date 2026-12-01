@@ -7,6 +7,29 @@ records retain their original scope.
 
 Release dates are GitHub publication dates in America/Indianapolis time.
 
+## 0.6.3 — 2026-12-01
+
+See the [release notes](docs/releases/release-0.6.3.md) for guidance on KNN
+prediction and cross-validation with scikit-learn.
+
+- Allow a stock Euclidean tree in the default NMF classifier to use an
+  inherited Joblib worker count for prediction and calibration on Python
+  runtimes with process-wide warning filters. When the caller leaves the
+  backend open, eligible tree queries use Loky processes at that width.
+- On scikit-learn 1.9.0 and 1.9.1, when one prediction method of a
+  distance-weighted brute-force cosine KNN is replaced, the other stock
+  method keeps its fitted-array results with NumPy string weights or metrics.
+- Document how to surface failed folds in `GridSearchCV` and `cross_val_score`
+  and how to run folds serially or in separate Loky processes.
+- Explain why calibration needs the source file for a custom Python estimator
+  even when the search runs without a checkpoint.
+- Clarify which class the reported precision, recall and F1 describe and
+  where to find those metrics for another class.
+- Report the six estimator checks and the environment-wide `pip check` outcome
+  separately in the environment verifier's console output and saved receipt.
+- Place the timing lock in pytest's temporary directory for the session unless
+  the caller sets `SUPERVISED_NMF_TIMING_LOCK`.
+
 ## 0.6.2 — 2026-11-30
 
 See the [release notes](docs/releases/release-0.6.2.md) for guidance on

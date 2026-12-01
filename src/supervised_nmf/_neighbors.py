@@ -4,15 +4,19 @@ Author: Chang Cheng. This private adapter preserves the public estimator's
 decision on uncertain batches; it never moves a voting threshold to break a tie.
 """
 
+import copyreg
+import pickle
 import sys
 import time
 import warnings
 from abc import ABCMeta
+from collections import ChainMap
 from functools import lru_cache
 from importlib.machinery import ModuleSpec, SourceFileLoader
+from inspect import getattr_static
 from numbers import Integral, Real
 from pathlib import Path
-from types import CodeType, FunctionType, GetSetDescriptorType
+from types import BuiltinFunctionType, CodeType, FunctionType, GetSetDescriptorType
 
 import numpy as np
 from sklearn.neighbors import KNeighborsClassifier, KDTree, BallTree, _classification
@@ -20,7 +24,7 @@ from sklearn import __version__ as _SKLEARN_VERSION, get_config
 
 from ._concurrency import ConcurrentOperationError, warning_state_guard
 from ._input_copy import _private_head_query
-from ._knn_execution import check_knn_query
+from ._knn_execution import _NUMPY_COUNTS, call_nmf_knn_head, check_knn_query
 from ._labels import _label_values
 
 try:
@@ -54,9 +58,10 @@ _TREE_JOBLIB_METHODS = ("__init__", "__call__", "_initialize_backend", "_reset_r
                         "_get_sequential_output", "_get_batch_size", "print_progress")
 _TREE_CLASS_METADATA = {"__module__", "__doc__", "__firstlineno__", "__static_attributes__"}
 _SKLEARN_PARALLEL_FIELDS = _TREE_CLASS_METADATA | {"__call__"}
+_PROCESS_TREE_FIELDS = _TREE_CLASS_METADATA | {"__qualname__", "__dict__", "__weakref__"}
 _FULL_MEMBERSHIP_TREES = {
-    "kd_tree": (KDTree, KDTree.query, KDTree.__getstate__),
-    "ball_tree": (BallTree, BallTree.query, BallTree.__getstate__),
+    "kd_tree": (KDTree, getattr_static(KDTree, "query"), getattr_static(KDTree, "__getstate__")),
+    "ball_tree": (BallTree, getattr_static(BallTree, "query"), getattr_static(BallTree, "__getstate__")),
 }
 
 
@@ -122,8 +127,8 @@ def _plain_tree_dispatch():
                  (loky_backend is not None and loky_backend is providers.get("LokyBackend"))))
 
 
-@lru_cache(maxsize=12)
-def _installed_query_code(module):
+@lru_cache(maxsize=32)
+def _installed_query_code(module, *, all_definitions=False):
     """Read installed query definitions without executing a module or a custom loader."""
     namespace = vars(module)
     spec = namespace.get("__spec__")
@@ -148,6 +153,13 @@ def _installed_query_code(module):
             # Read its declared file directly without calling the wrapper.
             code = compile(path.read_bytes(), filename, "exec", dont_inherit=True)
         definitions = [item for item in code.co_consts if type(item) is CodeType]
+        if all_definitions:
+            found = {}
+            while definitions:
+                item = definitions.pop()
+                found[item.co_qualname] = item
+                definitions.extend(child for child in item.co_consts if type(child) is CodeType)
+            return found
         names = _QUERY_METHODS | {"compute", "valid_metrics", "is_usable_for", "__sklearn_tags__",
                                   "_get_tags", "_more_tags", *_TREE_JOBLIB_METHODS,
                                   "with_config", "with_config_and_warning_filters",
@@ -209,9 +221,16 @@ def _capture_query_function(function, module, name, slots, functions):
 def _stock_tree_state(state):
     classes, constraint_cell, wrapper, raw, interval_type = state
     wrapper_fields, raw_fields = vars(wrapper), vars(raw)
-    for namespace, allowed in classes:
-        if any(type(key) is not str for key in namespace) or not namespace.keys() <= allowed:
+    for namespace, allowed, delayed_wrapper in classes:
+        if any(type(key) is not str for key in namespace):
             return False
+        if not namespace.keys() <= allowed:
+            # Pickling the delayed task can populate copyreg's empty slot-name
+            # cache. It remains inert in subsequent serial and parallel calls.
+            cached = namespace.get("__slotnames__")
+            if (not delayed_wrapper or type(cached) is not list or cached
+                    or namespace.keys() - allowed != {"__slotnames__"}):
+                return False
     if (type(wrapper_fields) is not dict or type(raw_fields) is not dict
             or any(type(key) is not str for ns in (wrapper_fields, raw_fields) for key in ns)
             or wrapper_fields.get("__wrapped__") is not raw
@@ -460,7 +479,7 @@ def _capture_tree_bindings(slots, functions, hierarchies, cells):
     generator, constraints, prefer_skip = slices.__closure__
     cells.extend(((generator, raw), (prefer_skip, True)))
     task_fields = _TREE_CLASS_METADATA | {"__dict__", "__weakref__", *task_methods}
-    classes = ((namespace, _SKLEARN_PARALLEL_FIELDS), (task_namespace, task_fields))
+    classes = ((namespace, _SKLEARN_PARALLEL_FIELDS, False), (task_namespace, task_fields, True))
     state = classes, constraints, slices, raw, vars(_param_validation)["Interval"]
     if all(cell.cell_contents is value for cell, value in cells) and _stock_tree_state(state):
         return state
@@ -703,6 +722,127 @@ def _native_query_bindings(state, shared_state, *, unused_method=None):
             and _unchanged_query_bindings(slots, functions))
 
 
+def _stock_task_reducers(classes, dtypes):
+    """Check both Loky's task serializer and the stdlib serializer used on small arrays."""
+    from joblib.externals.loky.backend import reduction
+
+    module = vars(reduction)
+    tables = [copyreg.dispatch_table, module.get("_dispatch_table")]
+    pickler = module.get("_LokyPickler")
+    if type(pickler) is not type or module.get("_loky_pickler_name") != "cloudpickle":
+        return False
+    parent = pickler.__base__
+    source = sys.modules.get(parent.__module__)
+    if (source is None or parent.__module__ not in ("cloudpickle.cloudpickle", "joblib.externals.cloudpickle.cloudpickle")
+            or parent is not vars(source).get("Pickler") or parent.__base__ is not pickle.Pickler):
+        return False
+    table = vars(parent).get("dispatch_table")
+    if type(table) is not ChainMap or type(table.maps) is not list:
+        return False
+    tables.extend(table.maps)
+    classes = {*classes, np.ndarray, *(type(dt) for dt in dtypes)}
+    by_value = vars(source).get("_PICKLE_BY_VALUE_MODULES")
+    if (type(by_value) is not set or any(type(name) is not str for name in by_value)
+            or any(cls.__module__ == name or cls.__module__.startswith(name + ".")
+                   for cls in classes for name in by_value)):
+        return False
+    return all(type(table) is dict and all(cls not in table for cls in classes) for table in tables)
+
+
+def _process_tree_storage(tree, method, count_type, query_dtype):
+    """Qualify the mutable public wrapper before reading its compiled pickle state."""
+    from sklearn.metrics import _dist_metrics
+
+    name = "KDTree" if method == "kd_tree" else "BallTree"
+    module_name = "sklearn.neighbors._" + method
+    module = sys.modules.get(module_name)
+    cls = type(tree)
+    if type(cls) is not type or module is None:
+        return False
+    exports = vars(module)
+    concrete, binary = exports.get(name + "64"), exports.get("BinaryTree64")
+    if (cls is not exports.get(name) or cls.__module__ != module_name or cls.__qualname__ != name
+            or type(concrete) is not type or type(binary) is not type
+            or cls.__mro__ != (cls, concrete, binary, object)
+            or not all(base.__flags__ & (1 << 8) for base in (concrete, binary))):
+        return False
+    # sklearn's Python class only supplies documentation. Any other method
+    # can change attribute binding, serialization, or reconstruction. Inspect
+    # raw fields so even a descriptor installed before import never runs here.
+    namespace = vars(cls)
+    if any(type(key) is not str or key not in _PROCESS_TREE_FIELDS for key in namespace):
+        return False
+    for field in ("__dict__", "__weakref__"):
+        if field in namespace:
+            descriptor = namespace[field]
+            if (type(descriptor) is not GetSetDescriptorType
+                    or descriptor.__objclass__ is not cls or descriptor.__name__ != field):
+                return False
+    if vars(tree):
+        return False
+    for field in ("query", "__getstate__", "__setstate__", "__reduce__"):
+        if field not in vars(binary) or _callback_static(cls, field) is not vars(binary)[field]:
+            return False
+    if _callback_static(cls, "__reduce_ex__") is not object.__reduce_ex__:
+        return False
+    metric_class = _FULL_MEMBERSHIP_EUCLIDEAN
+    if (metric_class is None or metric_class is not vars(_dist_metrics).get("EuclideanDistance64")
+            or type(metric_class) is not type or not metric_class.__flags__ & (1 << 8)):
+        return False
+    # The installed Cython reducers return their module's newObj callable.
+    # A replaced global can otherwise construct a different tree or metric.
+    native_function_type = type(vars(_dist_metrics).get("get_valid_metric_ids"))
+    for owner in (module, _dist_metrics):
+        new_obj = vars(owner).get("newObj")
+        if (type(new_obj) is not BuiltinFunctionType
+                and (type(new_obj) is not native_function_type
+                     or native_function_type.__name__ != "cython_function_or_method")):
+            return False
+        if new_obj.__module__ != owner.__name__ or new_obj.__qualname__ != "newObj":
+            return False
+    tree_state = vars(binary)["__getstate__"](tree)
+    if (type(tree_state) is not tuple or len(tree_state) != 13
+            or type(tree_state[11]) is not metric_class or tree_state[12] is not None
+            or any(type(value) is not int for value in tree_state[4:11])
+            or any(type(array) is not np.ndarray or array.dtype.hasobject
+                   or array.dtype.metadata is not None for array in tree_state[:4])):
+        return False
+    dtypes = [query_dtype, np.dtype(count_type), *(array.dtype for array in tree_state[:4])]
+    node_fields = tree_state[2].dtype.fields
+    if node_fields is not None:
+        dtypes.extend(field[0] for field in node_fields.values())
+    return _stock_task_reducers((cls, metric_class, count_type, _tree_parallel._FuncWrapper), dtypes)
+
+
+def _stock_process_tree(head, query):
+    """Identify NMF's native Euclidean head before changing its private query backend."""
+    if (type(head) is not KNeighborsClassifier or not _plain_knn_method_lookup()
+            or type(query) is not np.ndarray or query.dtype.kind != "f" or query.dtype.metadata is not None):
+        return False
+    state = vars(head)
+    method = state.get("_fit_method")
+    tree = state.get("_tree")
+    spec = _FULL_MEMBERSHIP_TREES.get(method) if type(method) is str else None
+    count_type = type(state.get("n_neighbors"))
+    if (spec is None or type(tree) is not spec[0]
+            or (count_type is not int and not any(count_type is cls for cls in _NUMPY_COUNTS))
+            or type(state.get("weights")) is not str or state["weights"] not in ("uniform", "distance")
+            or type(state.get("metric")) is not str or type(state.get("effective_metric_")) is not str
+            or state["effective_metric_"] != "euclidean" or type(state.get("effective_metric_params_")) is not dict
+            or state["effective_metric_params_"]
+            or type(state.get("p")) not in (int, float) or state.get("metric_params") is not None
+            or type(state.get("_fit_X")) is not np.ndarray
+            or type(state.get("_y")) is not np.ndarray or type(state.get("classes_")) is not np.ndarray
+            or "feature_names_in_" in state or "__sklearn_tags__" in state or "__sklearn_is_fitted__" in state
+            or np.geterrcall() is not None or not _native_query_bindings(state, state)):
+        return False
+    config = _tree_parallel.get_config()
+    if (type(config) is not dict or any(type(key) is not str or type(value) not in
+            (str, bool, int, float, type(None)) for key, value in config.items())):
+        return False
+    return _process_tree_storage(tree, method, count_type, query.dtype)
+
+
 def _numeric_distance_options(options):
     """Recognize ordinary distance parameters that do not write to the query."""
     if options is None:
@@ -746,6 +886,10 @@ def _native_knn_class(cls):
             and all(vars(base).keys() <= _FIT_ONLY_KNN_FIELDS for base in lineage[:-len(native)]))
 
 
+def _plain_knn_string(value):
+    return type(value) is str or type(value) is np.str_
+
+
 def _knn_needs_original(head, coordinates, method=None):
     """Retain fitted-query identity for stock brute neighbor self-distances."""
     if (type(coordinates) is not np.ndarray or not _native_knn_class(type(head))
@@ -760,8 +904,8 @@ def _knn_needs_original(head, coordinates, method=None):
     weights = state.get("weights")
     unused = None
     if (type(head) is KNeighborsClassifier and _SKLEARN_VERSION in ("1.9.0", "1.9.1")
-            and type(weights) is str and weights == "distance"
-            and all(type(state.get(key)) is str and state[key] == "cosine"
+            and _plain_knn_string(weights) and weights == "distance"
+            and all(_plain_knn_string(state.get(key)) and state[key] == "cosine"
                     for key in ("metric", "effective_metric_"))):
         # In these versions each distance-weighted method calls kneighbors
         # directly. Uniform predict can delegate to predict_proba.
@@ -772,8 +916,8 @@ def _knn_needs_original(head, coordinates, method=None):
     return (type(train) is np.ndarray and coordinates.dtype.kind in "buif"
             and type(state.get("_fit_method")) is str and state["_fit_method"] == "brute"
             and (weights is None or callable(weights)
-                 or (type(weights) in (str, np.str_) and weights in ("uniform", "distance")))
-            and all(type(state.get(key)) in (str, np.str_) and state[key] not in ("pyfunc", "precomputed")
+                 or (_plain_knn_string(weights) and weights in ("uniform", "distance")))
+            and all(_plain_knn_string(state.get(key)) and state[key] not in ("pyfunc", "precomputed")
                     for key in ("metric", "effective_metric_"))
             and _numeric_distance_options(state.get("metric_params"))
             and _numeric_distance_options(state.get("effective_metric_params_"))
@@ -895,8 +1039,9 @@ class _KNNQueryReuse:
     """
 
     def __init__(self, models, query, *, _study_call_contract=None, _head_fit_input=None,
-                 _query_values=None, _native_input_validation=False):
+                 _query_values=None, _native_input_validation=False, _nmf_head=False):
         self.models = models
+        self._nmf_head = _nmf_head
         self.query = query
         # Only the study can identify the array it just passed to every head's fit.
         self._fresh_kd_coordinates = _head_fit_input if type(_head_fit_input) is np.ndarray else None
@@ -1596,6 +1741,8 @@ class _KNNQueryReuse:
             return None
 
     def _public(self, model, probabilities):
+        if self._nmf_head:
+            return call_nmf_knn_head(model, self.query, "predict_proba" if probabilities else "predict")
         check_knn_query(model, self.query)
         return (model.predict_proba(self.query) if probabilities
                 else model.predict(self.query))

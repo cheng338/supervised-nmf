@@ -1162,7 +1162,7 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
     del snapshot
     reuse = _KNNQueryReuse(models, validation_coordinates, _study_call_contract=study_calls,
                            _head_fit_input=verified_input, _query_values=validation_values,
-                           _native_input_validation=native_input_validation)
+                           _native_input_validation=native_input_validation, _nmf_head=kind == "nmf")
     record["neighbor_reuse_setup_seconds"] += time.perf_counter() - start
     for neighbors_count, classifier in models.items():
         result = record["neighbors"][str(neighbors_count)]

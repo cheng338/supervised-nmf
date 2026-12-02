@@ -3,6 +3,7 @@ message: "Please cite this software and Chang Cheng's dissertation when using th
 type: software
 title: "Supervised NMF for Classification"
 version: 0.6.4
+date-released: 2026-12-02
 repository-code: "https://github.com/cheng338/supervised-nmf"
 authors:
   - family-names: Cheng

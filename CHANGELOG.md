@@ -7,7 +7,7 @@ records retain their original scope.
 
 Release dates are GitHub publication dates in America/Indianapolis time.
 
-## 0.6.4 — Unreleased
+## 0.6.4 — 2026-12-02
 
 - Allow eligible parallel KNN tree queries during prediction and calibration
   in virtual environments created with `--system-site-packages`. Version 0.6.3

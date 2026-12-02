@@ -2,14 +2,15 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import copy
+from copy import copy, deepcopy
 from numbers import Integral, Real
 from operator import index
-from types import FunctionType
+from types import FunctionType, MethodType
 import time
 import warnings
 
 import numpy as np
+from sklearn import get_config
 from sklearn.base import BaseEstimator, ClassifierMixin, TransformerMixin
 from sklearn.decomposition import NMF
 from sklearn.exceptions import ConvergenceWarning
@@ -18,22 +19,42 @@ from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import LinearSVC
+from sklearn.utils import _metadata_requests
 from sklearn.utils.metaestimators import available_if
 from sklearn.utils.validation import _generate_get_feature_names_out, check_consistent_length, check_is_fitted
 
-from .decomposition import FeatureSPA
+from .decomposition import FeatureSPA, _SPA_FIT
 from ._concurrency import shared_state_guard, warning_state_guard
 from ._feature_names import _check_input_features
 from ._knn_execution import call_nmf_knn_head, check_knn_query, knn_may_set_native_limits
 from ._labels import _label_values, _validate_class_label, _validate_class_labels
 from ._mu import transform_mu
 from ._mu_rowwise import transform_mu_rowwise
-from ._projection import validate_projection_parameters
+from ._projection import (
+    _ProjectionScope, _current_projection_counts, _projection_operation,
+    _qr_raw_class_attribute, _stock_projection_method, _with_projection_counts,
+    validate_projection_parameters,
+)
 from ._residual import reconstruction_error
 from .screening import BinaryScreening, _binary_data, _clear_fitted_attributes, _nonnegative_array
 
 
 _projection_record = ContextVar("supervised_nmf_projection_record", default=None)
+
+
+class _ProjectionSettings(dict):
+    """Raw SPA constructor parameters with their operation-local conversions."""
+
+    __slots__ = ("counts",)
+
+
+_STOCK_TRANSFORM_MU = transform_mu
+
+
+def _project_coordinates(project, decomposition, X, counts):
+    if counts is not None and project is _STOCK_TRANSFORM_MU:
+        return project(decomposition, X, _spa_counts=counts)
+    return project(decomposition, X)
 
 
 def _uses_projection_diagnostics(estimator):
@@ -568,9 +589,11 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         tags.classifier_tags.multi_class = False
         return tags
 
+    @_projection_operation
     def fit(self, X, y):
         return self._fit(X, y)
 
+    @_projection_operation
     def fit_transform(self, X, y=None, **fit_params):
         """Fit the classifier and return its fixed-basis training representation.
 
@@ -580,19 +603,22 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         """
         if (type(self) is not NMFClassifier or self.solver != "spa"
                 or getattr(self.transform, "__func__", None) is not NMFClassifier.transform):
-            return super().fit_transform(X, y, **fit_params)
+            delegate = super().fit_transform
+            if not fit_params and _stock_classifier_delegation(self, delegate):
+                scope = _ProjectionScope(self, {}, _CLASSIFIER_FIT, _CLASSIFIER_TRANSFORM)
+                return scope.run(delegate, X, y)
+            return delegate(X, y, **fit_params)
         # Match TransformerMixin's label and fit-parameter delegation, including
         # the existing TypeError for missing labels or unsupported parameters.
-        if y is None:
-            self.fit(X, **fit_params)
-        else:
-            self.fit(X, y, **fit_params)
+        counts = {}
+        inputs = (X,) if y is None else (X, y)
+        _with_projection_counts(counts, self, _CLASSIFIER_FIT, self.fit, *inputs, **fit_params)
         if (type(self) is NMFClassifier
                 and getattr(self.transform, "__func__", None) is NMFClassifier.transform
                 and type(self.decomposition_) is FeatureSPA
                 and self.training_coordinates_mode_ == "transform"):
             return self.training_coordinates_.copy()
-        return self.transform(X)
+        return _with_projection_counts(counts, self, _CLASSIFIER_TRANSFORM, self.transform, X)
 
     def _fit_with_screening(self, X, y, selector):
         """Reuse a selector fitted on this training fold by the study runner.
@@ -600,7 +626,9 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         This private entry point does not fit or select features globally. The
         caller owns the fold/data binding and counts screening computation once.
         """
-        return self._fit(X, y, prepared_selector=selector)
+        # A study fit starts a fresh projection operation for this fold.
+        return _ProjectionScope(self, None).run(
+            lambda: self._fit(X, y, prepared_selector=selector))
 
     def _fit(self, X, y, prepared_selector=None):
         with warning_state_guard():
@@ -621,6 +649,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                 or threshold > 1.0):
             raise ValueError("decision_threshold must be None, finite in [0, 1], or np.nextafter(0.0, -np.inf).")
         projection_settings = self._projection_settings()
+        projection_counts = getattr(projection_settings, "counts", None)
         if self.solver not in {"cd", "spa", "mu"}:
             raise ValueError("solver must be 'cd', 'spa', or 'mu'.")
         if not isinstance(self.mu_projection, str) or self.mu_projection not in {"auto", "batch", "rowwise"}:
@@ -736,7 +765,8 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         if self.solver == "spa":
             # Calling fit_transform here would already project training data.
             # Fit only the anchors/basis, then project once in the stage below.
-            _, fitting_warnings = _record_warnings(lambda: decomposition.fit(X_selected))
+            _, fitting_warnings = _record_warnings(lambda: _with_projection_counts(
+                projection_counts or None, decomposition, _SPA_FIT, decomposition.fit, X_selected))
         else:
             W, fitting_warnings = _record_warnings(lambda: decomposition.fit_transform(X_selected))
         factorization_seconds = time.perf_counter() - stage
@@ -744,7 +774,8 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         projection_warnings = ()
         if training_coordinates_mode == "transform":
             projection_transform = transform_mu_rowwise if mu_projection_mode == "rowwise" else transform_mu
-            W, projection_warnings = _record_warnings(lambda: projection_transform(decomposition, X_selected))
+            W, projection_warnings = _record_warnings(lambda: _project_coordinates(
+                projection_transform, decomposition, X_selected, projection_counts or None))
         training_projection_seconds = time.perf_counter() - stage
         stage = time.perf_counter()
         y = _label_values(y)
@@ -830,7 +861,11 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
             projection_workers=self.projection_workers,
             projection_batch_size=self.projection_batch_size,
             projection_native_threads=self.projection_native_threads)
-        validate_projection_parameters(**settings)
+        counts = _current_projection_counts(self)
+        validate_projection_parameters(**settings, _counts=counts)
+        if counts:
+            settings = _ProjectionSettings(settings)
+            settings.counts = counts
         return settings
 
     def _validate_fitted_labels(self):
@@ -841,6 +876,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                 _validate_class_labels(classes)
         _validate_class_label(getattr(self, "positive_label_", None))
 
+    @_projection_operation
     def transform(self, X):
         check_is_fitted(self, "classifier_")
         active = _projection_record.get()
@@ -851,6 +887,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                                last_transform_warnings=(), last_transform_error=None)
         try:
             projection_settings = self._projection_settings()
+            projection_counts = getattr(projection_settings, "counts", None)
             decomposition = self.decomposition_
             # SPA execution controls and sklearn NMF bookkeeping are call-local.
             # Fitted arrays stay shared unless the existing dtype path widens them.
@@ -881,7 +918,9 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                                     if self.mu_projection_ == "rowwise"
                                     else transform_mu)
             W, messages = _record_warnings(
-                lambda: projection_transform(decomposition, X_selected), diagnostics=diagnostics)
+                lambda: _project_coordinates(projection_transform, decomposition, X_selected,
+                                             projection_counts or None),
+                diagnostics=diagnostics)
             if diagnostics is not None:
                 diagnostics["last_transform_converged"] = not messages
             return W
@@ -1029,3 +1068,100 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         support = np.zeros(self.n_features_in_, dtype=bool)
         support[self.selected_features_] = True
         return support
+
+
+_CLASSIFIER_FIT = NMFClassifier.fit
+_CLASSIFIER_TRANSFORM = NMFClassifier.transform
+_MIXIN_FIT_TRANSFORM = TransformerMixin.fit_transform
+_ROUTED_METHOD_NAMES = (
+    "fit", "partial_fit", "predict", "predict_proba", "predict_log_proba", "decision_function",
+    "score", "split", "transform", "inverse_transform",
+)
+_ROUTING_METHODS = tuple(
+    (name, _qr_raw_class_attribute(NMFClassifier, name)) for name in
+    ("get_metadata_routing", "_get_metadata_request", "_get_class_level_metadata_request_values")
+    + _ROUTED_METHOD_NAMES
+)
+_REQUEST_CLASS = vars(_metadata_requests).get("MetadataRequest")
+_METHOD_REQUEST_CLASS = vars(_metadata_requests).get("MethodMetadataRequest")
+# Pickling can add __slotnames__ to a class on another thread. Snapshot each
+# class dictionary before iterating its fields, including the initial bindings.
+_ROUTING_CLASS_FIELDS = tuple(
+    (cls, vars(cls).copy()) for cls in (_REQUEST_CLASS, _METHOD_REQUEST_CLASS) if type(cls) is type
+)
+_ROUTING_CLONE_GLOBALS = tuple((name, vars(_metadata_requests).get(name)) for name in
+                               ("MetadataRequest", "MethodMetadataRequest", "get_routing_for_object"))
+
+
+def _plain_request_fields(state, expected):
+    return (type(state) is dict and all(type(key) is str for key in state)
+            and state.keys() == expected)
+
+
+def _stock_stored_request(request):
+    """Recognize the passive state produced by sklearn's public request setters."""
+    if (type(request) is not _REQUEST_CLASS or len(_ROUTING_CLASS_FIELDS) != 2
+            or vars(_metadata_requests).get("deepcopy") is not deepcopy
+            or any(vars(_metadata_requests).get(name) is not value for name, value in _ROUTING_CLONE_GLOBALS)):
+        return False
+    for cls, original in _ROUTING_CLASS_FIELDS:
+        current = vars(cls).copy()
+        clone = original.get("__sklearn_clone__")
+        if (type(clone) is not FunctionType or clone.__globals__ is not vars(_metadata_requests)
+                or len(cls.__bases__) != 1 or cls.__base__ is not object
+                or any(type(k) is not str for k in current)
+                or any(k not in current or current[k] is not v
+                       for k, v in original.items() if k != "__slotnames__")
+                or any(k not in original and k != "__slotnames__" for k in current)):
+            return False
+    methods = vars(_metadata_requests).get("SIMPLE_METHODS")
+    composites = vars(_metadata_requests).get("COMPOSITE_METHODS")
+    if (type(methods) is not list or any(type(name) is not str for name in methods)
+            or tuple(methods) != _ROUTED_METHOD_NAMES or type(composites) is not dict
+            or any(type(name) is not str for name in composites) or "get_metadata_routing" in composites):
+        return False
+    root = object.__getattribute__(request, "__dict__")
+    if not _plain_request_fields(root, {"owner", *_ROUTED_METHOD_NAMES}):
+        return False
+    # sklearn's two __sklearn_clone__ methods pass owner by reference and
+    # deepcopy only the per-method request dictionary. Never call either hook
+    # during this check. Decline a custom node, field, key, or request value.
+    for name in _ROUTED_METHOD_NAMES:
+        node = root[name]
+        if type(node) is not _METHOD_REQUEST_CLASS:
+            return False
+        fields = object.__getattribute__(node, "__dict__")
+        if (not _plain_request_fields(fields, {"owner", "method", "_requests"})
+                or fields["owner"] is not root["owner"]
+                or type(fields["method"]) is not str or fields["method"] != name):
+            return False
+        requests = fields["_requests"]
+        if type(requests) is not dict or any(
+            type(key) is not str or (alias is not None and type(alias) is not bool
+                                     and type(alias) is not str and type(alias) is not np.str_)
+            for key, alias in requests.items()
+        ):
+            return False
+    return True
+
+
+def _stock_classifier_delegation(owner, delegate):
+    # Cooperative mixins retain their own control flow. Standard sklearn
+    # fit_transform calls the two stock methods in order, on the same receiver.
+    if (type(delegate) is not MethodType or delegate.__self__ is not owner
+            or delegate.__func__ is not _MIXIN_FIT_TRANSFORM
+            or not _stock_projection_method(owner, "fit", _CLASSIFIER_FIT)
+            or not _stock_projection_method(owner, "transform", _CLASSIFIER_TRANSFORM)):
+        return False
+    if not get_config()["enable_metadata_routing"]:
+        return True
+    # Custom routing callbacks may themselves fit or query the same estimator
+    # before sklearn enters fit. Leave the entire delegation to sklearn then.
+    cls = type(owner)
+    state = object.__getattribute__(owner, "__dict__")
+    return (type(cls) is type(NMFClassifier)
+            and _qr_raw_class_attribute(cls, "_metadata_request") is None
+            and all(name not in state and _qr_raw_class_attribute(cls, name) is expected
+                    for name, expected in _ROUTING_METHODS)
+            and not any("__metadata_request__" in key for base in cls.__mro__ for key in vars(base).copy())
+            and ("_metadata_request" not in state or _stock_stored_request(state["_metadata_request"])))

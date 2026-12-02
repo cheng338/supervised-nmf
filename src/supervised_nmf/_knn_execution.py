@@ -2,16 +2,22 @@
 
 import builtins
 import copyreg
+import os
 import re
+import site
 import sys
 import sysconfig
 import warnings
 from abc import ABCMeta
 from functools import lru_cache
-from importlib.machinery import EXTENSION_SUFFIXES, ExtensionFileLoader, ModuleSpec, SourceFileLoader
+from importlib.machinery import (
+    BYTECODE_SUFFIXES, EXTENSION_SUFFIXES, SOURCE_SUFFIXES, ExtensionFileLoader,
+    FileFinder, FrozenImporter, ModuleSpec, SourceFileLoader, SourcelessFileLoader,
+)
 from inspect import getattr_static
 from pathlib import Path
 from types import FunctionType, GetSetDescriptorType, MemberDescriptorType, ModuleType
+from zipimport import ZipImportError, zipimporter
 
 import numpy as np
 from joblib import parallel
@@ -332,6 +338,85 @@ def _installed_warning_file(module_name, filename, native):
             and origin.is_file())
 
 
+@lru_cache(maxsize=2)
+def _base_package_dirs(prefix, exec_prefix):
+    prefixes = (prefix, exec_prefix)
+    # On Windows getsitepackages also includes the interpreter directories themselves.
+    return {Path(path) for path in site.getsitepackages(prefixes) if path not in prefixes}
+
+
+def _warning_path_spec(directory, name):
+    # Use only standard file and zip lookup, without invoking application import hooks.
+    if name in sys.builtin_module_names or FrozenImporter.find_spec(name) is not None:
+        return None
+    if os.path.isdir(directory):
+        finder = FileFinder(directory, (ExtensionFileLoader, EXTENSION_SUFFIXES),
+                            (SourceFileLoader, SOURCE_SUFFIXES), (SourcelessFileLoader, BYTECODE_SUFFIXES))
+        return finder.find_spec(name)
+    try:
+        finder = zipimporter(directory)
+        # ZIP find_spec can compile source to get its filename. Only a concrete
+        # module or package can shadow the shared installation at this entry.
+        is_package = finder.is_package(name)
+    except ZipImportError:
+        return None
+    return ModuleSpec(name, finder, is_package=is_package)
+
+
+def _shared_warning_file(name, filename, loader_type):
+    if (sys.prefix == sys.base_prefix or type(site.PREFIXES) is not list
+            or any(type(prefix) is not str for prefix in site.PREFIXES) or sys.base_prefix not in site.PREFIXES
+            or sys.base_exec_prefix not in site.PREFIXES or type(sys.path) is not list):
+        return False
+    parts = name.split(".")
+    if not all(part.isidentifier() for part in parts):
+        return False
+    base_dirs = _base_package_dirs(sys.base_prefix, sys.base_exec_prefix)
+    origin = Path(filename)
+    if not any(origin.is_relative_to(root) for root in base_dirs):
+        return False
+    # Loky workers import by name. A live module can still have a valid base
+    # file after an earlier directory in the search path starts shadowing it.
+    fullname = parts[0]
+    try:
+        for entry in sys.path:
+            if type(entry) is not str:
+                return False
+            if not entry:
+                from multiprocessing.process import ORIGINAL_DIR
+                # Loky replaces the interactive empty entry with its startup directory.
+                if type(ORIGINAL_DIR) is not str:
+                    return False
+                entry = ORIGINAL_DIR
+            # Preserve the entry as the importer sees it. Collapsing '..' can
+            # hide a missing directory or change traversal through a symlink.
+            spec = _warning_path_spec(entry, fullname)
+            if spec is not None and spec.loader is not None:
+                if Path(entry).absolute() not in base_dirs:
+                    return False
+                break
+        else:
+            return False
+        for part in parts[1:]:
+            parent = sys.modules.get(fullname)
+            locations = spec.submodule_search_locations
+            if type(parent) is not ModuleType or type(locations) is not list or len(locations) != 1:
+                return False
+            namespace = vars(parent)
+            path = namespace.get("__path__")
+            if (type(path) is not list or len(path) != 1 or type(path[0]) is not str
+                    or path[0] != locations[0] or type(namespace.get("__file__")) is not str
+                    or namespace["__file__"] != spec.origin):
+                return False
+            fullname += "." + part
+            spec = _warning_path_spec(locations[0], fullname)
+            if spec is None:
+                return False
+        return type(spec.loader) is loader_type and spec.origin == filename
+    except (OSError, ValueError):
+        return False
+
+
 def _installed_warning_module(module, name):
     # A loaded plugin may have a genuine file and spec, yet be unreachable by
     # name in a fresh worker. Inspect the installation without invoking import hooks.
@@ -345,7 +430,8 @@ def _installed_warning_module(module, name):
     return (vars(spec).get("loader") is loader and type(filename) is str
             and all(type(value) is str and value == name for value in names)
             and all(type(value) is str and value == filename for value in origins)
-            and _installed_warning_file(name, filename, type(loader) is ExtensionFileLoader))
+            and (_installed_warning_file(name, filename, type(loader) is ExtensionFileLoader)
+                 or _shared_warning_file(name, filename, type(loader))))
 
 
 def _portable_warning_class(category, by_value):
@@ -567,4 +653,7 @@ def call_nmf_knn_head(estimator, X, operation):
                 or any(active[key] is not value for key, value in previous.items() if key != "backend")):
             _unverified()
         check_knn_query(estimator, X)
-        return getattr(estimator, operation)(X)
+        from ._tree_transport import transport_estimator
+
+        query_estimator = transport_estimator(estimator, head, previous)
+        return getattr(query_estimator, operation)(X)

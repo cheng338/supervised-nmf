@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import pickle
 import re
+import site
 import subprocess
 import sys
 from threading import Lock
@@ -264,6 +265,8 @@ def process_inputs():
 
 def library_filters():
     from joblib.externals.loky.backend import reduction
+    from numpy.exceptions import ComplexWarning
+    from scipy.special import SpecialFunctionWarning
     from sklearn import exceptions
     from scipy.stats import ConstantInputWarning
     from sklearn.exceptions import InconsistentVersionWarning
@@ -281,6 +284,11 @@ def library_filters():
     with caller_state(n_jobs=2), warnings.catch_warnings(), patch.dict(copyreg.dispatch_table, {Other: reduce_other}):
         warnings.simplefilter("error", InconsistentVersionWarning)
         warnings.simplefilter("ignore", ConstantInputWarning)
+        warnings.simplefilter("error", ComplexWarning)
+        warnings.simplefilter("error", SpecialFunctionWarning)
+        with caller_state(n_jobs=1), observe_scheduling() as serial:
+            np.testing.assert_array_equal(model.predict(X[:8]), expected)
+        assert all(width == 1 for _, width in serial[0]) and not serial[1]
         with observe_scheduling() as observed:
             np.testing.assert_array_equal(model.predict(X[:8]), expected)
         assert_process_width(observed, 2)
@@ -291,6 +299,127 @@ def library_filters():
                 model.predict(X[:8])
         finally:
             serializer.unregister_pickle_by_value(exceptions)
+
+
+def shared_site_filters(directory):
+    from multiprocessing import process
+    import py_compile
+    from zipfile import ZipFile
+
+    from supervised_nmf import NMFClassifier
+    from supervised_nmf._knn_execution import _installed_warning_module
+
+    X, y = samples()
+    model = NMFClassifier().fit(X, y)
+    query = X[:8]
+    expected = model.classifier_.predict(model.transform(query))
+    active, base = directory / "venv", directory / "base"
+
+    def site_root(prefix):
+        return next(Path(p) for p in site.getsitepackages([str(prefix)]) if Path(p) != prefix)
+
+    local_root, shared_root = site_root(active), site_root(base)
+    local_root.mkdir(parents=True)
+    package = shared_root / "sample_warning_package"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "categories.py").write_text("class SampleWarning(UserWarning): pass\n", encoding="utf-8")
+
+    # Model PEP 405 startup using real directories and the standard importers.
+    # Both prefixes are disposable, even when pytest itself runs in a local-only venv.
+    with pytest.MonkeyPatch.context() as layout:
+        for name in ("prefix", "exec_prefix"):
+            layout.setattr(sys, name, str(active))
+        for name in ("base_prefix", "base_exec_prefix"):
+            layout.setattr(sys, name, str(base))
+        layout.setattr(site, "PREFIXES", [str(active), str(base)])
+        layout.setattr(sys, "path", [str(local_root), str(shared_root), *sys.path])
+        module = importlib.import_module("sample_warning_package.categories")
+        assert Path(module.__file__) == package / "categories.py"
+        assert _installed_warning_module(module, module.__name__)
+        with pytest.MonkeyPatch.context() as relative:
+            relative.chdir(base)
+            relative.setattr(sys, "path", [str(shared_root.relative_to(base))])
+            assert _installed_warning_module(module, module.__name__)
+        with caller_state(n_jobs=2), warnings.catch_warnings(), observe_scheduling() as observed:
+            warnings.resetwarnings()
+            warnings.simplefilter("error", module.SampleWarning)
+            np.testing.assert_array_equal(model.predict(X[:8]), expected)
+        assert_process_width(observed, 2)
+
+        with patch.object(sys, "path", [item for item in sys.path if item != str(shared_root)]):
+            assert not _installed_warning_module(module, module.__name__)
+        with patch.object(site, "PREFIXES", [str(active)]):
+            assert not _installed_warning_module(module, module.__name__)
+
+        builtin_shadow = shared_root / "gc.py"
+        builtin_shadow.touch()
+        spec = importlib.util.spec_from_file_location("gc", builtin_shadow)
+        assert not _installed_warning_module(importlib.util.module_from_spec(spec), "gc")
+
+        # A worker would select a same-name source even if importing it fails.
+        # A namespace portion yields to the regular package in the base installation.
+        package_member = f"{package.name}/__init__.py"
+        module_member = f"{package.name}.py"
+        archive_cases = [
+            ("invalid-package", package_member, "if :\n", True),
+            ("invalid-module", module_member, "if :\n", True),
+            ("invalid-escape", package_member, r"value = '\q'", True),
+            ("valid-package", package_member, "raise AssertionError('ZIP shadow executed')\n", True),
+            ("unrelated", "unrelated.py", "if :\n", False),
+            ("namespace", f"{package.name}/", "", False),
+        ]
+        for label, member, content, shadows in archive_cases:
+            archive = directory / f"{label}.zip"
+            with ZipFile(archive, "w") as z:
+                z.writestr(member, content)
+            with patch.object(sys, "path", [str(archive), *sys.path]), caller_state(n_jobs=2):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.resetwarnings()
+                    # An invalid escape can warn as DeprecationWarning or SyntaxWarning.
+                    warnings.simplefilter("always")
+                    warnings.simplefilter("error", module.SampleWarning)
+                    if shadows:
+                        with rejected_before_dispatch():
+                            model.predict(query)
+                    else:
+                        with observe_scheduling() as observed:
+                            np.testing.assert_array_equal(model.predict(query), expected)
+                        assert_process_width(observed, 2)
+                assert not caught, (label, [str(item.message) for item in caught])
+
+        archive = directory / "prefixed.zip"
+        bytecode = directory / "shadow.pyc"
+        py_compile.compile(str(package / "__init__.py"), cfile=str(bytecode), doraise=True)
+        with ZipFile(archive, "w") as z:
+            z.write(bytecode, f"nested/{package.name}.pyc")
+        with patch.object(sys, "path", [str(archive / "nested"), *sys.path]):
+            assert not _installed_warning_module(module, module.__name__)
+
+        with patch.object(sys, "path", ["", str(shared_root)]), patch.object(process, "ORIGINAL_DIR", str(local_root)):
+            assert _installed_warning_module(module, module.__name__)
+
+        # No second categories.py is needed. A fresh worker would select this
+        # top-level package and could no longer import the loaded warning class.
+        shadow = local_root / package.name
+        shadow.mkdir()
+        (shadow / "__init__.py").write_text("raise AssertionError('shadow imported')\n", encoding="utf-8")
+        importlib.invalidate_caches()
+        assert not _installed_warning_module(module, module.__name__)
+        if os.name == "posix":
+            # The kernel cannot traverse a missing component, even before '..'.
+            missing = str(shared_root / "missing" / "..")
+            with patch.object(sys, "path", [missing, str(local_root), str(shared_root)]):
+                spec = importlib.machinery.PathFinder.find_spec(package.name, sys.path)
+                assert Path(spec.origin) == shadow / "__init__.py"
+                assert not _installed_warning_module(module, module.__name__)
+        with patch.object(sys, "path", ["", str(shared_root)]), patch.object(process, "ORIGINAL_DIR", str(local_root)):
+            assert not _installed_warning_module(module, module.__name__)
+        with warnings.catch_warnings():
+            warnings.resetwarnings()
+            warnings.simplefilter("error", module.SampleWarning)
+            with caller_state(n_jobs=2), rejected_before_dispatch():
+                model.predict(X[:8])
 
 
 def plugin_filters(directory):
@@ -437,8 +566,57 @@ def serial_reuse(directory):
     assert routes(directory / "after") == baseline
 
 
-@pytest.mark.parametrize("case", ["public_predictions", "calibration", "explicit_controls",
-                                  "process_inputs", "library_filters", "plugin_filters", "regex_filters",
+def large_tree_transport():
+    from joblib.externals.loky.backend import reduction
+    from supervised_nmf import NMFClassifier, _tree_transport
+
+    rng = np.random.default_rng(729)
+    X = rng.random((65_537, 2)) + .125
+    y = (X[:, 0] > X[:, 1]).astype(np.int64)
+    model = NMFClassifier(screening="none").fit(X, y)
+    rows = X[:24].copy()
+    coordinates = model.transform(rows)
+    head = model.classifier_
+    tree = head._tree
+    with caller_state(backend="loky", n_jobs=2):
+        reference = head.predict(coordinates)
+    with caller_state(n_jobs=2), observe_scheduling() as observed:
+        np.testing.assert_array_equal(model.predict(rows), reference)
+        first = _tree_transport._SNAPSHOTS[tree]
+        np.testing.assert_array_equal(model.predict(rows), reference)
+        assert _tree_transport._SNAPSHOTS[tree] is first
+    assert_process_width(observed, 2)
+    assert np.unique(reference).size == 2
+    # A fitted tree exposes its index buffer. Even when its identity is
+    # unchanged the next prediction must use its current contents.
+    indices = tree.get_arrays()[1]
+    indices.fill(int(np.flatnonzero(y == 1)[0]))
+    with caller_state(backend="loky", n_jobs=2):
+        expected = head.predict_proba(coordinates)
+    with caller_state(n_jobs=2):
+        np.testing.assert_array_equal(model.predict_proba(rows), expected)
+        assert _tree_transport._SNAPSHOTS[tree] is not first
+    assert np.all(expected[:, 1] == 1)
+    _tree_transport._SNAPSHOTS.pop(tree)
+    with caller_state(n_jobs=2, max_nbytes=None):
+        np.testing.assert_array_equal(model.predict_proba(rows), expected)
+        assert tree not in _tree_transport._SNAPSHOTS
+    method_type = type(tree.query)
+    native_reducer = reduction._dispatch_table[method_type]
+    reduced = []
+
+    def record(method):
+        if method.__self__ is tree and method.__name__ == "query":
+            reduced.append(method.__self__)
+        return native_reducer(method)
+
+    with patch.dict(reduction._dispatch_table, {method_type: record}), caller_state(n_jobs=2):
+        np.testing.assert_array_equal(model.predict_proba(rows), expected)
+        assert len(reduced) >= 2 and tree not in _tree_transport._SNAPSHOTS
+
+
+@pytest.mark.parametrize("case", ["public_predictions", "calibration", "explicit_controls", "large_tree_transport",
+                                  "process_inputs", "library_filters", "shared_site_filters", "plugin_filters", "regex_filters",
                                   "regex_reconstruction", "pickle_filters", "redirected_backend",
                                   "changed_pipeline", "serial_reuse"])
 def test_inherited_tree_workers(case, tmp_path):
@@ -450,9 +628,11 @@ def test_inherited_tree_workers(case, tmp_path):
     script = (
         "import runpy, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
         "case = sys.argv[3]; fn = runpy.run_path(sys.argv[2])[case]; "
-        "fn(Path(sys.argv[4])) if case in ('calibration', 'serial_reuse', 'plugin_filters') else fn()"
+        "fn(Path(sys.argv[4])) if case in ('calibration', 'serial_reuse', 'plugin_filters', 'shared_site_filters') else fn()"
     )
     env = dict(os.environ, LOKY_MAX_CPU_COUNT="2")
+    if case == "large_tree_transport":
+        env.pop("JOBLIB_TEMP_FOLDER", None)
     if case == "pickle_filters":
         env["LOKY_PICKLER"] = "pickle"
     src = Path(supervised_nmf.__file__).resolve().parents[1]

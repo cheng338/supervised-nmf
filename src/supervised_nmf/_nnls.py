@@ -231,8 +231,11 @@ def _passive_solve(gram, cross, passive, factors):
     """Solve shared passive sets together; factor storage is block-local."""
     result = np.zeros_like(cross)
     packed = np.packbits(passive.T, axis=1)
+    # At ranks up to eight, each row is one unsigned byte. Its numeric order
+    # is already the row order, and flat indices are the RHS column indices.
+    axis = None if type(packed) is np.ndarray and packed.shape[1] == 1 else 0
     patterns, first, membership = np.unique(
-        packed, axis=0, return_index=True, return_inverse=True
+        packed, axis=axis, return_index=True, return_inverse=True
     )
     for group, example in enumerate(first):
         indices = np.flatnonzero(passive[:, example])

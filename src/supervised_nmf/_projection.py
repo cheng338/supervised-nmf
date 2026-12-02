@@ -5,12 +5,15 @@ estimator. Models therefore remain cloneable/pickleable and refits do not
 retain a pool or stale numerical state. No threading backend is used.
 """
 
+from contextvars import ContextVar
+from functools import wraps
 from numbers import Integral
+import operator
 import os
 import threading
 import weakref
 import sys as _sys
-from types import ModuleType as _ModuleType
+from types import GetSetDescriptorType, MethodType, ModuleType as _ModuleType
 
 from joblib import Parallel, delayed, parallel_config
 import numpy as np
@@ -419,16 +422,144 @@ def _project_weak_block(design, rows, solver, maxiter, batch_size,
         return answer
 
 
+_MAX_NATIVE_THREADS = int(np.iinfo(np.intc).max)
+
+
+_count_scope = ContextVar("supervised_nmf_projection_counts", default=None)
+
+
+class _ProjectionScope:
+    """An active method or a one-use handoff to a delegated method."""
+
+    def __init__(self, owner, counts, pending=None, following=None):
+        self.owner = owner
+        self.counts = counts
+        self.pending = pending
+        self.following = following
+        self.check_binding = following is not None
+
+    def run(self, operation, /, *args, **kwargs):
+        token = _count_scope.set(self)
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            # User code can retain a copy of its execution context.
+            self.owner = self.pending = self.following = self.counts = None
+            _count_scope.reset(token)
+
+
+def _projection_operation(method):
+    """Consume an invited handoff and isolate reentrant public calls."""
+    name = method.__name__
+
+    @wraps(method)
+    def operation(self, *args, **kwargs):
+        parent = _count_scope.get()
+        if parent is None:
+            return method(self, *args, **kwargs)
+        pending = parent.pending
+        if (parent.owner is self and pending is not None and pending.__name__ == name
+                and (not parent.check_binding or _stock_projection_method(self, name, pending))):
+            counts = parent.counts
+            following = parent.following
+            parent.pending = parent.following = parent.counts = None
+        else:
+            counts = following = None
+        result = _ProjectionScope(self, counts).run(method, self, *args, **kwargs)
+        if (following is not None and result is self
+                and _stock_projection_method(self, following.__name__, following)):
+            parent.pending, parent.counts = following, counts
+        return result
+
+    return operation
+
+
+def _stock_projection_method(owner, name, expected):
+    """Check ordinary method lookup without running a replacement descriptor."""
+    cls = type(owner)
+    if (_qr_raw_class_attribute(cls, "__getattribute__") is not object.__getattribute__
+            or _qr_raw_class_attribute(cls, "__getattr__") is not None
+            or type(_qr_raw_class_attribute(cls, "__dict__")) is not GetSetDescriptorType):
+        return False
+    return (name not in object.__getattribute__(owner, "__dict__")
+            and _qr_raw_class_attribute(cls, name) is expected)
+
+
+def _with_projection_counts(counts, owner, expected, operation, /, *args, **kwargs):
+    """Forward conversions only to the stock bound method actually called."""
+    if (counts is None or type(operation) is not MethodType
+            or operation.__self__ is not owner or operation.__func__ is not expected):
+        return operation(*args, **kwargs)
+    return _ProjectionScope(owner, counts, expected).run(operation, *args, **kwargs)
+
+
+def _current_projection_counts(owner):
+    current = _count_scope.get()
+    if (current is not None and current.owner is owner
+            and current.pending is None and current.counts is not None):
+        return current.counts
+    return {}
+
+
+def _projection_count(value, name, counts=None):
+    if type(value) is not int:
+        message = f"{name} must be a positive integer."
+        if counts:
+            previous = counts.get(name)
+            if previous is not None:
+                original, kind, number = previous
+                if original is value and kind is type(value):
+                    # Native scalar storage is immutable. An opaque registered
+                    # Integral can change its declared value in a user callback.
+                    if issubclass(kind, (int, np.integer)) or not (number != value):
+                        return number
+        if isinstance(value, (bool, np.bool_, np.timedelta64)) or not isinstance(value, Integral):
+            raise ValueError(message)
+        try:
+            count = operator.index(value)
+        except TypeError:
+            # Some registered Integral implementations provide only __int__.
+            # With only __index__, int(value) would retry that failed callback.
+            kind = type(value)
+            if (_qr_raw_class_attribute(kind, "__index__") is not None
+                    and _qr_raw_class_attribute(kind, "__int__") is None):
+                raise
+            count = int(value)
+        # NumPy's reflected comparison can call the same __index__ again.
+        # Compare with the scalar's stored magnitude independently of overrides.
+        if issubclass(type(value), np.integer):
+            declared = np.generic.item(value)
+        elif issubclass(type(value), int):
+            declared = int.__index__(value)
+        else:
+            declared = value
+        if count != declared or count < 1:
+            raise ValueError(message)
+        if counts is not None:
+            counts[name] = value, type(value), count
+        return count
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+    if counts:
+        counts.pop(name, None)
+    return value
+
+
 def validate_projection_parameters(projection_solver, projection_workers,
-                                   projection_batch_size, projection_native_threads):
+                                   projection_batch_size, projection_native_threads, *, _counts=None):
     if (not isinstance(projection_solver, str)
             or projection_solver not in {"auto", "scipy", "batched", "qr"}):
         raise ValueError("projection_solver must be 'auto', 'scipy', 'batched', or 'qr'.")
-    for name, value in (("projection_workers", projection_workers),
-                        ("projection_batch_size", projection_batch_size),
-                        ("projection_native_threads", projection_native_threads)):
-        if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or value < 1:
-            raise ValueError(f"{name} must be a positive integer.")
+    if (not _counts and type(projection_workers) is int and type(projection_batch_size) is int
+            and type(projection_native_threads) is int and projection_workers >= 1
+            and projection_batch_size >= 1 and 1 <= projection_native_threads <= _MAX_NATIVE_THREADS):
+        return projection_workers, projection_batch_size, projection_native_threads
+    workers = _projection_count(projection_workers, "projection_workers", _counts)
+    batch = _projection_count(projection_batch_size, "projection_batch_size", _counts)
+    native = _projection_count(projection_native_threads, "projection_native_threads", _counts)
+    if native > _MAX_NATIVE_THREADS:
+        raise ValueError(f"projection_native_threads must be no greater than {_MAX_NATIVE_THREADS}.")
+    return workers, batch, native
 
 
 def _project_block(design, rows, solver, maxiter, batch_size, native_threads):
@@ -441,15 +572,45 @@ def _project_block(design, rows, solver, maxiter, batch_size, native_threads):
 _QR_STANDARD_BLOCK = _project_block
 
 
+def _dispatch_batch_size(design, rows, solver, maxiter, block_size, n_blocks, workers):
+    """Let Joblib group cheap tasks without changing their numerical blocks."""
+    if (block_size > 16 or n_blocks < 8 * workers or _project_block is not _QR_STANDARD_BLOCK
+            or type(solver) is not str or solver == "qr"
+            or (maxiter is not None and type(maxiter) is not int)):
+        return 1
+    # Grouped tasks share one pickle. Custom controls, object buffers and external
+    # storage retain the original per-block serialization and failure behavior.
+    for array in (design, rows):
+        if (type(array) is not np.ndarray or array.ndim != 2
+                or array.dtype != np.float64 or array.dtype.metadata is not None):
+            return 1
+        owner = array
+        while type(owner) is np.ndarray:
+            owner = owner.base
+        if owner is not None:
+            return 1
+    # Keep large designs on their existing Joblib mapping route. Bound the
+    # logical query and result size admitted to automatic dispatch grouping.
+    if rows.shape[1] != design.shape[0] or min(design.shape) == 0:
+        return 1
+    result_bytes = len(rows) * design.shape[1] * rows.itemsize
+    if design.nbytes > 1024**2 or rows.nbytes + result_bytes > 8 * 1024**2:
+        return 1
+    return "auto"
+
+
 def project_rows(design, rows, *, solver, workers, batch_size, native_threads, maxiter,
-                 _qr_owner=None, _qr_owned=False):
+                 _qr_owner=None, _qr_owned=False, _counts=None):
     """Return ordered coordinates, using processes only for large batches.
 
 Repeated calls with compatible controls reuse loky workers automatically.
 Keeping pool objects outside model state also permits ordinary joblib/pickle
 serialization. A first call still pays process startup cost.
 """
-    validate_projection_parameters(solver, workers, batch_size, native_threads)
+    # The original types distinguish the conservative QR preparation routes.
+    worker_type, batch_type, native_type = type(workers), type(batch_size), type(native_threads)
+    workers, batch_size, native_threads = validate_projection_parameters(
+        solver, workers, batch_size, native_threads, _counts=_counts)
     if workers == 1 or len(rows) < max(512, 2 * batch_size):
         if (_project_block is _QR_STANDARD_BLOCK and type(solver) is str and solver == "qr"
                 and type(_qr_owner) is np.ndarray
@@ -463,12 +624,12 @@ serialization. A first call still pays process startup cost.
                                        native_threads, _qr_owner, _qr_owned)
         return _project_block(design, rows, solver, maxiter, batch_size, native_threads)
     spans = range(0, len(rows), batch_size)
-    count = min(workers, (len(rows) + batch_size - 1) // batch_size)
+    count = min(workers, len(spans))
     payload = None
     parent_entry = previous_entry = parent_owner = None
     if (_project_block is _QR_STANDARD_BLOCK and type(solver) is str and solver == "qr"
-            and type(batch_size) is int and batch_size >= 32
-            and type(native_threads) is int
+            and batch_type is int and batch_size >= 32
+            and native_type is int
             and type(design) is np.ndarray and design.dtype == np.float64 and design.ndim == 2
             and type(rows) is np.ndarray and rows.dtype == np.float64 and rows.ndim == 2
             and design.shape[0] >= 2 * design.shape[1]
@@ -478,7 +639,7 @@ serialization. A first call still pays process startup cost.
             and design.shape[1] >= 32
             and design.shape[0] * design.shape[1] ** 2 >= 1048576
             and _qr_mkl_controller() is not None):
-        one_wave = type(workers) is int and len(spans) <= workers
+        one_wave = worker_type is int and len(spans) <= workers
         parent_owner = _qr_owner
         try:
             previous_entry = _qr_registry_get(parent_owner)
@@ -489,7 +650,8 @@ serialization. A first call still pays process startup cost.
             parent_entry, payload = _qr_parent_payload(
                 design, native_threads, previous_entry, not one_wave)
     with parallel_config(backend="loky", inner_max_num_threads=native_threads):
-        chunks = Parallel(n_jobs=count, batch_size=1, max_nbytes="1M",
+        dispatch_batch = _dispatch_batch_size(design, rows, solver, maxiter, batch_size, len(spans), count)
+        chunks = Parallel(n_jobs=count, batch_size=dispatch_batch, max_nbytes="1M",
                           mmap_mode="r", pre_dispatch="2*n_jobs")(
             (delayed(_project_shared_block)(design, rows[start:start + batch_size],
                  solver, maxiter, batch_size, native_threads, payload)

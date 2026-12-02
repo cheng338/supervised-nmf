@@ -7,6 +7,25 @@ records retain their original scope.
 
 Release dates are GitHub publication dates in America/Indianapolis time.
 
+## 0.6.4 — Unreleased
+
+- Allow eligible parallel KNN tree queries during prediction and calibration
+  in virtual environments created with `--system-site-packages`. Version 0.6.3
+  could raise `ConcurrentOperationError` when warning classes came from the
+  shared base installation.
+- Speed up repeated parallel queries on large fitted KNN trees. With an
+  inherited Joblib worker count and default transport settings, workers can
+  reuse a snapshot of the tree. Each call checks the fitted buffers for edits
+  before reuse. See the [release notes](docs/releases/release-0.6.4.md) for
+  the measured timings and the cost of the first call.
+- Fix SPA projection with NumPy integer execution settings. Large queries
+  could lose rows when block indices overflowed, and a NumPy integer thread
+  count could fail at the native thread limiter. A projection call now
+  reuses its validated counts across internal steps.
+- Reduce parallel scheduling overhead for eligible small SPA blocks and
+  speed up repeated low-rank SPA prediction by grouping matching NNLS
+  subproblems more efficiently.
+
 ## 0.6.3 — 2026-12-01
 
 See the [release notes](docs/releases/release-0.6.3.md) for guidance on KNN

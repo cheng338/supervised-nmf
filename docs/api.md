@@ -1,6 +1,6 @@
 # API reference
 
-This page describes version 0.6.3, including its solver-aware MU projection default. Per-observation MU
+This page describes version 0.6.4, including its solver-aware MU projection default. Per-observation MU
 projection was added as an option in 0.4.0; newly fitted MU models now select it
 through `mu_projection="auto"`. Version 0.3.3 introduced optional QR
 projection and MU numerical recovery. Optional KNN SD
@@ -785,8 +785,23 @@ for example `with joblib.parallel_config(n_jobs=2):`, the package can run
 the tree query in Loky worker processes. This keeps the requested width
 and isolates each worker's warning filters. The native KNN vote remains
 in the calling process. The first parallel tree query can incur process
-startup and serialization costs. Automatic process selection uses Loky's
-default serializer. A custom reducer for the tree or its numerical data,
+startup and serialization costs. For a large fitted tree held in ordinary
+arrays, repeated queries with default transport settings can share a
+temporary file between workers. The package retains the most recently used
+eligible tree's snapshot while that tree is alive and checks its four
+buffers byte for byte on each call before reuse. Refitting or editing a
+buffer can require a fresh snapshot. Explicit Joblib transport settings
+remain available for callers who manage their own mapping or temporary
+storage. Small query batches can be faster with one worker even when the
+tree is large.
+
+A virtual environment created with
+`--system-site-packages` can use warning classes from its base installation
+when standard imports resolve to the same installed files. A package earlier
+on the search path can prevent that match. This check assumes a stable import
+environment. Existing workers can retain earlier imports after a change to
+the search path or installed packages. Automatic process selection uses
+Loky's default serializer. A custom reducer for the tree or its numerical data,
 an empty warning-filter list, a warning category from a locally loaded plugin,
 a warning-filter regex with ambiguous set syntax, or memory-mapped fitted
 arrays can require the one-worker configuration below.
@@ -1133,6 +1148,9 @@ prediction, including first-use startup, before opting into more workers.
 Blocks contain at most `projection_batch_size=256` rows. With
 `projection_workers>1`, queries of at least 512 rows and two full blocks use
 joblib's reusable loky process pool. Smaller queries execute in the caller.
+For many small in-memory blocks, Joblib can send several blocks to a worker
+in one submission. The solver still processes each block separately and returns
+the coordinates in input row order.
 Compatible calls reuse workers automatically, including across models; no
 pool or cached fitted basis is serialized with an estimator. First use pays
 startup cost, and joblib retires idle workers. `projection_native_threads=1`
@@ -1166,7 +1184,9 @@ Execution controls may change after fitting, for example
 remains the caller's responsibility: budget approximately
 `CV workers * projection workers * native threads` simultaneous numerical
 threads. For many concurrent CV fits, keep projection workers at one.
-All counts must be positive integers; `-1` is not supported.
+All counts must be positive integers. NumPy integer scalars work with the same
+counts as Python integers. The native libraries accept thread limits up to
+`np.iinfo(np.intc).max`.
 Current constructors set all four execution controls, and current-format
 persistence retains them. Fit and transform use those attributes directly;
 accessing a missing control raises `AttributeError` instead of silently

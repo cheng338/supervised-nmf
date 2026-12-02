@@ -12,7 +12,10 @@ from ._concurrency import warning_state_guard
 from ._feature_names import _check_input_features, _input_feature_names
 from .screening import _clear_fitted_attributes, _nonnegative_array
 from ._nnls import project_nnls
-from ._projection import project_rows, validate_projection_parameters
+from ._projection import (
+    _current_projection_counts, _projection_operation, _with_projection_counts,
+    project_rows, validate_projection_parameters,
+)
 from ._residual import reconstruction_error
 
 
@@ -139,9 +142,13 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimato
                        workers=self.projection_workers,
                        batch_size=self.projection_batch_size,
                        native_threads=self.projection_native_threads)
-        validate_projection_parameters(*options.values())
+        counts = _current_projection_counts(self)
+        validate_projection_parameters(*options.values(), _counts=counts)
+        if counts:
+            options["_counts"] = counts
         return options
 
+    @_projection_operation
     def fit(self, X, y=None):
         # Norms of finite unnormalized columns can overflow and warn during selection.
         with warning_state_guard():
@@ -262,6 +269,7 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimato
     def _n_features_out(self):
         return self.n_components_
 
+    @_projection_operation
     def fit_transform(self, X, y=None, **fit_params):
         """Fit the basis, then project training observations by fixed-basis NNLS.
 
@@ -270,8 +278,11 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimato
         """
         if fit_params:
             raise TypeError(f"Unsupported fit parameters: {', '.join(fit_params)}")
-        return self.fit(X, y).transform(X)
+        counts = {}
+        fitted = _with_projection_counts(counts, self, _SPA_FIT, self.fit, X, y)
+        return _with_projection_counts(counts, self, _SPA_TRANSFORM, fitted.transform, X)
 
+    @_projection_operation
     def transform(self, X):
         """Project observations by NNLS against the fitted basis.
 
@@ -308,3 +319,7 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimato
             raise ValueError(f"W must have {self.n_components_} columns.")
         with warning_state_guard():
             return W @ self.components_
+
+
+_SPA_FIT = FeatureSPA.fit
+_SPA_TRANSFORM = FeatureSPA.transform

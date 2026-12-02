@@ -1007,12 +1007,17 @@ _SUFFIX_CACHE_FUNCTIONS = (
 )
 
 
-def transform_mu(decomposition, selected, *, _basis_cache=None):
+def transform_mu(decomposition, selected, *, _basis_cache=None, _spa_counts=None):
     """Preserve ordinary projection and correct qualified MU range failures."""
     basis = _standard_mu_basis(decomposition, selected)
     if basis is None:
         if _basis_cache is not None:
             _basis_cache.clear()
+        if _spa_counts is not None:
+            from .decomposition import _SPA_TRANSFORM
+            from ._projection import _with_projection_counts
+            return _with_projection_counts(_spa_counts, decomposition, _SPA_TRANSFORM,
+                                           decomposition.transform, selected)
         return decomposition.transform(selected)
     if _basis_cache is not None and (
             type(selected) is not np.ndarray or type(basis) is not np.ndarray

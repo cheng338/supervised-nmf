@@ -10,7 +10,7 @@ from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.decomposition import NMF
 
 
-_QUALIFIED = {"1.6.1", "1.7.0", "1.7.1", "1.7.2", "1.8.0", "1.9.0", "1.9.1"}
+_QUALIFIED = {"1.9.0", "1.9.1"}
 QUALIFIED_VERSION = sklearn.__version__ in _QUALIFIED
 _LEGACY_TAGS = sklearn.__version__ == "1.6.1"
 if QUALIFIED_VERSION:

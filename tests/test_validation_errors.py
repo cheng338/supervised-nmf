@@ -107,18 +107,73 @@ def test_two_classes_with_a_singleton_keep_the_sample_count_error(data, kind):
 
 
 @pytest.mark.parametrize("kind", ["classifier", "screen"])
-@pytest.mark.parametrize("labels", ["binary", "multiclass", "continuous"])
+@pytest.mark.parametrize("labels", ["binary", "one_class", "singleton", "continuous", "out_of_range_float"])
 def test_negative_features_remain_the_first_domain_error(data, kind, labels):
     X, y = data
     negative = X.copy()
     negative[0, 0] = -1.
-    if labels == "multiclass":
-        y = np.arange(len(y)) % 3
+    if labels == "one_class":
+        y = np.zeros_like(y)
+    elif labels == "singleton":
+        y = np.r_[1, np.zeros(len(y) - 1, dtype=int)]
     elif labels == "continuous":
         y = np.linspace(.1, 2.1, len(y))
-    with pytest.raises(ValueError) as error:
+    elif labels == "out_of_range_float":
+        y = np.resize([0., 1., 1.e25], len(y))
+    with np.errstate(all="raise"), pytest.raises(ValueError) as error:
         estimator(kind).fit(negative, y)
     assert str(error.value) == "Negative values in data. X must contain nonnegative values."
+
+
+@pytest.mark.parametrize("kind", ["classifier", "screen"])
+@pytest.mark.parametrize("dtype", [np.int64, np.float64, str, object])
+def test_negative_features_and_recognizable_multiclass_report_both_errors(data, kind, dtype):
+    X, y = data
+    codes = np.arange(len(y)) % 3
+    if dtype in (str, object):
+        y = np.asarray(["red", "blue", "green"], dtype=dtype)[codes]
+    else:
+        y = codes.astype(dtype)
+    with pytest.raises(ValueError) as error:
+        estimator(kind).fit(-X, y)
+    assert str(error.value) == (
+        "Negative values in data. X must contain nonnegative values. "
+        "Only binary classification is supported. The target contains more than two classes."
+    )
+
+
+@pytest.mark.parametrize("kind", ["classifier", "screen"])
+@pytest.mark.parametrize("hazard", ["nul_list", "nul_object", "custom_comparison", "bytes",
+                                   "invalid_unicode", "cached_unique"])
+def test_negative_features_do_not_require_further_label_validation(data, kind, hazard):
+    class CustomLabel(str):
+        def __lt__(self, other):
+            raise AssertionError("negative X triggered a custom label comparison")
+
+    X, y = data
+    if hazard.startswith("nul"):
+        y = ["red\x00", "blue", "green"] * (len(y) // 3)
+        if hazard == "nul_object":
+            y = np.asarray(y, dtype=object)
+    elif hazard == "custom_comparison":
+        labels = [CustomLabel(label) for label in ("red", "blue", "green")]
+        y = np.asarray(labels * (len(y) // 3), dtype=object)
+    elif hazard == "bytes":
+        y = np.resize([b"red", b"blue", b"green"], len(y))
+    elif hazard == "invalid_unicode":
+        # A fixed-width array can contain code points outside Unicode's range.
+        y = np.resize(np.array([0x110000, 65, 66], dtype=np.uint32), len(y)).view("U1")
+    else:
+        y = y.view(np.dtype(y.dtype, metadata={"unique": np.array([0, 1, 2])}))
+    with pytest.raises(ValueError) as error:
+        estimator(kind).fit(-X, y)
+    assert str(error.value) == "Negative values in data. X must contain nonnegative values."
+
+
+@pytest.mark.parametrize("solver", ["spa", "cd", "mu"])
+def test_public_classifier_satisfies_upstream_multiclass_check(solver):
+    model = NMFClassifier(solver=solver)
+    estimator_checks.check_classifier_not_supporting_multiclass(type(model).__name__, model)
 
 
 @pytest.mark.parametrize("kind", ["classifier", "spa", "screen"])
@@ -177,8 +232,9 @@ def test_spa_inverse_transform_retains_nonnegative_input_explanation(data):
     estimator_checks.check_fit2d_1sample,
 ])
 def test_affected_generic_checks_with_applicable_target_fixtures(kind, check):
-    # Binary screening requires binary fixtures. Multiclass rejection itself is
-    # tested above using nonnegative X, independently of generic checker data.
-    model = (_BinaryScreeningForChecks(screening="percentile", percentile=100.)
-             if kind == "screen" else estimator(kind))
+    # The positive-only check exercises the real transformer's mixed-invalid
+    # inputs. The other two checks need a binary fixture for the screening fit.
+    model = estimator(kind)
+    if kind == "screen" and check is not estimator_checks.check_positive_only_tag_during_fit:
+        model = _BinaryScreeningForChecks(screening="percentile", percentile=100.)
     check(type(model).__name__, model)

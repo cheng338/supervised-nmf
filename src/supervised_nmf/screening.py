@@ -10,7 +10,7 @@ from copy import deepcopy
 import numpy as np
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn import get_config
-from sklearn.utils.multiclass import check_classification_targets
+from sklearn.utils.multiclass import check_classification_targets, type_of_target
 from sklearn.utils.validation import check_array, check_is_fitted
 
 from ._concurrency import warning_state_guard
@@ -34,11 +34,34 @@ def _nonnegative_array(X):
     return X
 
 
+def _can_report_multiclass(raw_y, y):
+    """Recognize a second input error without dispatching custom label methods."""
+    if (type(y) is not np.ndarray or y.dtype.metadata is not None
+            or y.dtype.isbuiltin == 2 or y.dtype.kind not in "iufUO"):
+        return False
+    if y.dtype.kind == "O" and not all(
+        type(label) is str or type(label) is np.str_ for label in y
+    ):
+        return False
+    try:
+        _validate_class_labels(raw_y, y)
+        # sklearn checks float labels for integrality by casting to int64.
+        with warning_state_guard(), np.errstate(invalid="ignore", over="ignore"):
+            return type_of_target(y) == "multiclass"
+    except (ValueError, SystemError):
+        # Unsupported labels, including a malformed NumPy Unicode scalar, can
+        # fail inspection. Report the negative features already established.
+        return False
+
+
 def _binary_data(X, y):
     raw_y = y
     X, y, original_y = _check_labeled_data(X, y, accept_sparse=False, dtype=[np.float64, np.float32])
     if np.any(X < 0):
-        raise ValueError("Negative values in data. X must contain nonnegative values.")
+        message = "Negative values in data. X must contain nonnegative values."
+        if _can_report_multiclass(raw_y, y):
+            message += " Only binary classification is supported. The target contains more than two classes."
+        raise ValueError(message)
     with warning_state_guard():
         check_classification_targets(y)
     classes, counts = np.unique(y, return_counts=True)

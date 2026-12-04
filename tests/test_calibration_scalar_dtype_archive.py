@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import json
+import re
 import warnings
 
 import numpy as np
@@ -47,7 +48,13 @@ def test_custom_void_predictions_use_the_scorers_observed_matrix(tmp_path):
     TextBuffer.probes = 0
     predictions = model.predict(x)
     assert predictions.dtype.kind == "V" and predictions.dtype.type is TextBuffer
-    expected = balanced_accuracy_score(y, predictions)
+    # The reference call deliberately changes the dtype. Calibration records its own warnings.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", category=DeprecationWarning, module=rf"{re.escape(__name__)}\Z",
+            message=r"^Setting the dtype on a NumPy array has been deprecated in NumPy 2\.5\.(?:\n|$)",
+        )
+        expected = balanced_accuracy_score(y, predictions)
     direct_probes = TextBuffer.probes
     assert expected == .75 and predictions.dtype.kind == "U" and direct_probes > 0
 

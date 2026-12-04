@@ -7,6 +7,24 @@ records retain their original scope.
 
 Release dates are GitHub publication dates in America/Indianapolis time.
 
+## 0.6.5 — Unreleased
+
+- Report the fitted NMF classifier's convergence and iteration count through
+  supported scikit-learn pipelines and refitted searches. After preprocessing,
+  the report identifies which feature indices refer to the final estimator's
+  input. See the [release notes](docs/releases/release-0.6.5.md) for the
+  diagnostic fields and evaluation statuses.
+- Preserve the completed prediction's projection diagnostics when a callback
+  performs another transform or a custom predictor catches an error from a
+  later attempt and returns the earlier prediction.
+- Make SPA `NMFClassifier.fit_transform` honor a replacement transform,
+  including a bound method borrowed from another fitted classifier.
+- Allow eligible parallel KNN tree queries when workers can import NumPy or
+  SciPy warning classes from an absolute directory on `PYTHONPATH` or from a
+  base interpreter's enabled user site.
+- Report both input problems when negative features accompany more than two
+  recognizable classes in `NMFClassifier` or `BinaryScreening`.
+
 ## 0.6.4 — 2026-12-02
 
 - Allow eligible parallel KNN tree queries during prediction and calibration

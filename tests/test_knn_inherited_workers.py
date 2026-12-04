@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import pickle
 import re
+import shutil
 import site
 import subprocess
 import sys
+import sysconfig
 from threading import Lock
 from unittest.mock import patch
 import warnings
@@ -131,6 +133,22 @@ def public_predictions():
         np.testing.assert_array_equal(Q, original_query)
 
 
+def reference_fold_scores(model, X, y, folds, counts, *, n_jobs):
+    reference = []
+    for k in counts:
+        scores = []
+        for train, validation in folds:
+            fitted = clone(model).set_params(n_neighbors=k).fit(X[train], y[train])
+            head = fitted.classifier_
+            knn = head.named_steps["knn"] if model.knn_normalization == "sd" else head
+            assert knn._fit_method == "kd_tree" and knn.n_jobs is None
+            with joblib.parallel_config(backend="loky", n_jobs=n_jobs):
+                predictions = head.predict(fitted.transform(X[validation]))
+            scores.append(np.mean(y[validation] == predictions))
+        reference.append(scores)
+    return reference
+
+
 def calibration(directory):
     from supervised_nmf import NMFClassifier
     from supervised_nmf.evaluation import calibration_search
@@ -141,16 +159,7 @@ def calibration(directory):
     folds = [(first, second), (second, first)]
     model = NMFClassifier(screening="none", weights="distance", knn_normalization="sd", random_state=9)
     counts = [1, 5]
-    reference = []
-    for k in counts:
-        scores = []
-        for train, validation in folds:
-            fitted = clone(model).set_params(n_neighbors=k).fit(X[train], y[train])
-            assert fitted.classifier_.named_steps["knn"]._fit_method == "kd_tree"
-            with joblib.parallel_config(backend="loky", n_jobs=2):
-                predictions = fitted.classifier_.predict(fitted.transform(X[validation]))
-            scores.append(np.mean(y[validation] == predictions))
-        reference.append(scores)
+    reference = reference_fold_scores(model, X, y, folds, counts, n_jobs=2)
     winner = int(np.argmax(np.mean(reference, axis=1)))
     grid = {"n_neighbors": counts}
     with caller_state(n_jobs=2):
@@ -299,6 +308,282 @@ def library_filters():
                 model.predict(X[:8])
         finally:
             serializer.unregister_pickle_by_value(exceptions)
+
+
+def warning_origins(categories):
+    origins = []
+    for category in categories:
+        module = importlib.import_module(category.__module__)
+        assert getattr(module, category.__name__) is category
+        assert module.__file__ == module.__spec__.origin
+        assert Path(module.__file__).is_file()
+        origins.append(module.__file__)  # Windows Path equality would fold case.
+    return os.getpid(), origins
+
+
+def ambiguous_worker_startup(model, rows, root, layout, reference_site):
+    from numpy.exceptions import ComplexWarning
+    from scipy.special import SpecialFunctionWarning
+    from supervised_nmf import ConcurrentOperationError
+
+    expected_startup = None
+    with pytest.MonkeyPatch.context() as startup:
+        if layout == "pythonpath-bootstrap":
+            # The raw directory cannot be traversed, but normal Python startup
+            # collapses '..' before Joblib imports NumPy in a fresh interpreter.
+            raw = reference_site / "_snmf_missing_component" / ".."
+            assert not raw.is_dir()
+            startup.setenv("PYTHONPATH", os.pathsep.join((str(raw), str(root))))
+            expected_startup = reference_site / "numpy" / "__init__.py"
+        elif layout == "pythonpath-mixed":
+            # Loky starts in the current directory, then transfers its original
+            # startup directory for the caller's empty sys.path entry.
+            directory = Path.cwd() / "worker-cwd"
+            directory.mkdir()
+            expected_startup = directory / "numpy.py"
+            expected_startup.touch()
+            startup.chdir(directory)
+        elif layout == "pythonpath-case":
+            alternate = root.with_name(root.name.swapcase())
+            expected_startup = alternate / "numpy" / "__init__.py"
+            if not alternate.is_dir():  # Windows also supports case-sensitive directories.
+                alternate.mkdir()
+                expected_startup = alternate / "numpy.py"
+                expected_startup.touch()
+                (alternate / "scipy.py").touch()
+            startup.setenv("PYTHONPATH", str(alternate))
+        else:
+            # The caller already loaded user-site NumPy. A fresh shared venv
+            # processes its local .pth before the user site, even with stable files.
+            prefix = Path.cwd() / "venv"
+            paths = sysconfig.get_paths(vars={"base": str(prefix), "platbase": str(prefix)})
+            local = Path(paths["purelib"])
+            assert local.resolve().is_relative_to(prefix)
+            earlier = local / "earlier"
+            earlier.mkdir(parents=True)
+            (earlier / "numpy.py").touch()
+            (local / "numerics.pth").write_text("earlier\n", encoding="ascii")
+            with patch.object(sys, "path", []):
+                site.addsitedir(str(local))
+                site.addsitedir(str(root))
+                spec = importlib.machinery.PathFinder.find_spec("numpy", sys.path)
+                assert Path(spec.origin) == earlier / "numpy.py"
+            # Vary just the two scheme variables that locate a venv's site packages.
+            config = sysconfig.get_config_vars()
+            for key in ("base", "platbase"):
+                startup.setitem(config, key, str(prefix))
+            startup.setattr(sys, "prefix", str(prefix))
+            startup.setattr(sys, "exec_prefix", str(prefix))
+            startup.setattr(site, "PREFIXES", [str(prefix), sys.base_prefix, sys.base_exec_prefix])
+            assert sysconfig.get_path("purelib") == str(local)
+            startup.setattr(sys, "path", [str(local), *sys.path])
+
+        numpy_root = reference_site if layout == "pythonpath-mixed" else root
+        assert Path(np.__file__).resolve() == numpy_root / "numpy" / "__init__.py"
+        if expected_startup is not None:
+            probe = "from importlib.util import find_spec; print(find_spec('numpy').origin)"
+            origin = subprocess.check_output([sys.executable, "-B", "-c", probe], text=True, timeout=60)
+            assert origin.strip() == str(expected_startup) != np.__file__, (origin, np.__file__)
+        with caller_state(n_jobs=2), warnings.catch_warnings(), observe_scheduling() as observed:
+            if layout == "pythonpath-mixed":
+                # SciPy's filter alone must account for NumPy loaded at worker startup.
+                warnings.resetwarnings()
+                warnings.simplefilter("error", SpecialFunctionWarning)
+            else:
+                warnings.simplefilter("error", ComplexWarning)
+            try:
+                model.predict(rows)
+            except ConcurrentOperationError:
+                assert observed == ([], []), observed
+            else:
+                raise AssertionError(f"Admitted ambiguous worker startup in {layout}")
+
+
+def external_calibration(X, y):
+    from supervised_nmf import NMFClassifier
+    from supervised_nmf.evaluation import calibration_search
+
+    # Exclude the opposing-label duplicate when comparing worker widths.
+    X, y = X[2:], y[2:]
+    first, second = np.split(np.arange(len(y)), 2)
+    folds = [(first, second), (second, first)]
+    counts = [9, 1]
+    model = NMFClassifier(screening="none", random_state=9)
+    reference = reference_fold_scores(model, X, y, folds, counts, n_jobs=1)
+    means = np.mean(reference, axis=1)
+    assert means[0] != means[1], reference
+
+    with caller_state(n_jobs=-1) as width, observe_scheduling() as observed:
+        report = calibration_search(model, {"n_neighbors": counts}, X, y, cv=2, folds=folds, refit=False).report
+    if width == 1:
+        assert not observed[1] and all(n == 1 for _, n in observed[0]), observed
+    else:
+        assert_process_width(observed, 2)
+
+    for candidate, k, expected in zip(report["candidates"], counts, reference, strict=True):
+        assert candidate["parameters"] == {"n_neighbors": k} and candidate["valid"]
+        assert [(fold["status"], fold["score"]) for fold in candidate["folds"]] == [
+            ("valid", score) for score in expected]
+    winner = int(np.argmax(means))
+    assert report["selected_candidate_index"] == winner
+    assert report["selected_parameters"] == {"n_neighbors": counts[winner]}
+    assert report["selected_mean_score"] == means[winner]
+
+
+def external_site_filters(root, layout, reference_site):
+    from joblib.externals.loky import ProcessPoolExecutor
+    from numpy.exceptions import ComplexWarning
+    from scipy.special import SpecialFunctionWarning
+    import supervised_nmf
+    from supervised_nmf import NMFClassifier
+
+    assert not sys.flags.isolated and not sys.flags.ignore_environment and not sys.flags.safe_path
+    if "PYTHONPATH" in os.environ:
+        entries = [Path(p) for p in os.environ["PYTHONPATH"].split(os.pathsep)]
+        assert entries == ([root, reference_site] if layout == "pythonpath-mixed" else [root])
+        assert root != Path(site.getusersitepackages())
+    else:
+        assert site.ENABLE_USER_SITE and Path(site.getusersitepackages()) == root
+    categories = (ComplexWarning, SpecialFunctionWarning)
+    parent_pid, origins = warning_origins(categories)
+    numpy_root = reference_site if layout == "pythonpath-mixed" else root
+    assert Path(supervised_nmf.__file__).resolve().parent == numpy_root / "supervised_nmf"
+    assert all(Path(path).resolve().is_relative_to(expected)
+               for path, expected in zip(origins, (numpy_root, root))), origins
+
+    X, y = samples()
+    if layout in ("pythonpath", "user-site"):
+        external_calibration(X, y)
+    model = NMFClassifier().fit(X, y)
+    assert model.classifier_._fit_method == "kd_tree" and model.classifier_.n_jobs is None
+    rows = X[:8]
+    coordinates = model.transform(rows)
+    labels = model.classifier_.predict(coordinates)
+    probabilities = model.classifier_.predict_proba(coordinates)
+    with caller_state(n_jobs=2), observe_scheduling() as observed:
+        np.testing.assert_array_equal(model.predict(rows), labels)
+    assert_process_width(observed, 2)
+    # An independent fresh Loky interpreter must resolve both canonical bindings
+    # with exactly the same origin spelling, including case-sensitive Windows paths.
+    with ProcessPoolExecutor(max_workers=1) as executor:
+        worker_pid, worker_origins = executor.submit(warning_origins, categories).result(timeout=120)
+    assert worker_pid != parent_pid and worker_origins == origins
+    with caller_state(n_jobs=2), warnings.catch_warnings():
+        for category in categories:
+            warnings.simplefilter("error", category)
+        with observe_scheduling() as observed:
+            np.testing.assert_array_equal(model.predict_proba(rows), probabilities)
+        assert_process_width(observed, 2)
+        if layout not in ("pythonpath", "user-site"):
+            ambiguous_worker_startup(model, rows, root, layout, reference_site)
+            return
+        # Recheck live resolution after success, even though a pool is now warm.
+        with patch.object(sys, "path", [p for p in sys.path if p != str(root)]), rejected_before_dispatch():
+            model.predict(rows)
+        shadow = Path.cwd() / "shadow"
+        shadow.mkdir()
+        (shadow / "numpy.py").write_text("raise AssertionError('shadow imported')\n", encoding="utf-8")
+        if layout == "user-site":
+            from supervised_nmf import _knn_execution
+
+            core_paths = _knn_execution._interpreter_core_paths
+
+            def with_extra_core(*args, **kwargs):
+                return (*core_paths(*args, **kwargs), str(shadow))
+
+            # Interpreter-specific paths precede the user site. Neither a
+            # shadow there nor an unavailable path inventory permits dispatch.
+            for outcome in (with_extra_core, ValueError("core paths unavailable")):
+                with patch.object(_knn_execution, "_interpreter_core_paths", side_effect=outcome) as provider:
+                    with rejected_before_dispatch():
+                        model.predict(rows)
+                    assert provider.called
+        with patch.object(sys, "path", [str(shadow), *sys.path]), rejected_before_dispatch():
+            model.predict(rows)
+        # A fresh worker sees the environment before receiving the parent's path.
+        startup_path = os.pathsep.join(filter(None, (str(shadow), os.environ.get("PYTHONPATH"))))
+        with patch.dict(os.environ, PYTHONPATH=startup_path), rejected_before_dispatch():
+            model.predict(rows)
+        with patch.object(np, "__path__", [*np.__path__, str(shadow)]), rejected_before_dispatch():
+            model.predict(rows)
+        import external_application_warning
+        warnings.simplefilter("ignore", external_application_warning.ApplicationWarning)
+        with rejected_before_dispatch():
+            model.predict(rows)
+
+
+@pytest.fixture(scope="module")
+def external_numerical_site(tmp_path_factory):
+    import scipy
+    import supervised_nmf
+
+    base = tmp_path_factory.mktemp("userbase")
+    scheme = sysconfig.get_preferred_scheme("user")
+    root = Path(sysconfig.get_path("purelib", scheme=scheme, vars={"userbase": str(base)}))
+    assert root.resolve().is_relative_to(base.resolve())
+    root.mkdir(parents=True)
+    mixed = tmp_path_factory.mktemp("scipy-only")
+
+    def link_or_copy(source, destination):
+        try:
+            os.link(source, destination)
+        except OSError:
+            shutil.copyfile(source, destination)
+
+    # Stage genuine installed packages and wheel-bundled native libraries.
+    # Hard links need no Windows symlink privileges. Separate volumes use copies.
+    for module in (np, scipy):
+        package = Path(module.__file__).resolve().parent
+        for directory in (package, package.with_suffix(".libs")):
+            if directory.is_dir():
+                for target in ((root, mixed) if module is scipy else (root,)):
+                    shutil.copytree(directory, target / directory.name, copy_function=link_or_copy,
+                                    ignore=shutil.ignore_patterns("__pycache__"))
+    # Stage only the package under test. Adding its whole installation directory
+    # can shadow the numerical packages or the active venv's native runtime.
+    shutil.copytree(Path(supervised_nmf.__file__).resolve().parent, root / "supervised_nmf",
+                    copy_function=link_or_copy, ignore=shutil.ignore_patterns("__pycache__"))
+    (root / "external_application_warning.py").write_text("class ApplicationWarning(UserWarning): pass\n",
+                                                         encoding="utf-8")
+    if sys.prefix != sys.base_prefix:
+        # A local-only venv disables user sites. Use the matching base interpreter
+        # for that case and expose the venv's remaining dependencies after our site.
+        paths = dict.fromkeys(sysconfig.get_path(key) for key in ("purelib", "platlib"))
+        (root / "test-venv.pth").write_text("\n".join(paths) + "\n", encoding="utf-8")
+    return base, root, mixed
+
+
+@pytest.mark.parametrize("layout", [
+    "user-site", "pythonpath", "pythonpath-mixed", "shared-venv-user-site",
+    pytest.param("pythonpath-case", marks=pytest.mark.skipif(os.name != "nt", reason="Windows path casing")),
+    pytest.param("pythonpath-bootstrap", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX '..' traversal")),
+])
+def test_external_numerical_warning_filters(layout, external_numerical_site, tmp_path):
+    base, root, mixed = external_numerical_site
+    reference_site = Path(np.__file__).resolve().parents[1]
+    if layout == "pythonpath-mixed":
+        # SciPy resolves in the first directory and NumPy in the second. Both
+        # are staged, so the venv keeps its own native runtime dependencies.
+        root, reference_site = mixed, root
+    env = dict(os.environ, PYTHONUSERBASE=str(base), PYTHONDONTWRITEBYTECODE="1", LOKY_MAX_CPU_COUNT="2")
+    for name in ("PYTHONPATH", "PYTHONNOUSERSITE", "PYTHONHOME", "PYTHONWARNINGS", "PYTHONOPTIMIZE",
+                 "PYTHONSAFEPATH", "PYTHONPLATLIBDIR", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__", "LOKY_PICKLER"):
+        env.pop(name, None)
+    executable = sys.executable
+    if layout.startswith("pythonpath"):
+        entries = (root, reference_site) if layout == "pythonpath-mixed" else (root,)
+        env.update(PYTHONPATH=os.pathsep.join(map(str, entries)), PYTHONUSERBASE=str(tmp_path / "unused-userbase"))
+    elif sys.prefix != sys.base_prefix:
+        executable = sys._base_executable
+    # Start from a clean directory; pytest collection and -I both mask this case.
+    script = (
+        "import runpy, sys; from pathlib import Path; "
+        "root, test, layout, reference = sys.argv[1:]; "
+        "runpy.run_path(test)['external_site_filters'](Path(root), layout, Path(reference))"
+    )
+    subprocess.run([executable, "-B", "-c", script, str(root), str(Path(__file__).resolve()),
+                    layout, str(reference_site)],
+                   env=env, cwd=tmp_path, check=True, timeout=180)
 
 
 def shared_site_filters(directory):

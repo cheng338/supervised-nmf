@@ -49,7 +49,7 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import GridSearchCV, ParameterGrid, RandomizedSearchCV
 from sklearn.neighbors import KNeighborsClassifier
-from sklearn.pipeline import Pipeline
+from sklearn.pipeline import FeatureUnion, Pipeline
 from sklearn.preprocessing import FunctionTransformer, MinMaxScaler, StandardScaler, _function_transformer
 from sklearn.svm import LinearSVC
 from sklearn.utils.validation import check_is_fitted, check_random_state
@@ -57,8 +57,8 @@ from threadpoolctl import threadpool_info, threadpool_limits
 
 from ._concurrency import ConcurrentOperationError, shared_state_guard, warning_state_guard
 
-from .classifier import (NMFClassifier, _capture_projection, _record_warnings, _uses_projection_diagnostics,
-                         _knn_probabilities_preserve_labels)
+from .classifier import (NMFClassifier, _ProjectionCapture, _PublicProjectionRecord,
+                         _knn_probabilities_preserve_labels, _record_warnings)
 from .decomposition import FeatureSPA
 from ._calibration import _score_fields, _score_label_values, _score_predictions, _validate_scoring
 from ._calibration_report import (
@@ -672,9 +672,33 @@ def _score_calibration_fold(scoring, truth, predictions, classes, caught, record
     return score
 
 
-def _diagnostics(estimator, projection=None):
+def _report_projection(estimator, projection):
+    # Read after prediction, when the bound transform and its result are known.
+    if isinstance(projection, _ProjectionCapture):
+        return projection.reported_record()
+    if projection is None:
+        # Fit-only records have no prediction to qualify.
+        return _ProjectionCapture(estimator).reported_record()
+    return projection
+
+
+def _selection_diagnostics(selector):
+    indices = np.flatnonzero(selector.get_support())
+    result = {"n_selected_features": len(indices), "selected_feature_indices": indices.tolist()}
+    for name in ("n_constant_features_", "n_infinite_scores_"):
+        if hasattr(selector, name):
+            result[name.rstrip("_")] = int(getattr(selector, name))
+    return result
+
+
+_READ_INPUT_WIDTH = object()
+_INFER_SELECTOR = object()
+
+
+def _diagnostics(estimator, projection=None, *, input_width=_READ_INPUT_WIDTH, classes_checked=False,
+                 selector=_INFER_SELECTOR):
     result = {}
-    call_local = _uses_projection_diagnostics(estimator)
+    projection = _report_projection(estimator, projection)
     for attribute in ("n_iter_", "converged_", "convergence_warnings_",
                       "last_transform_converged_", "last_transform_warnings_", "last_transform_seconds_", "last_transform_error_",
                       "factorization_converged_", "factorization_convergence_warnings_",
@@ -682,32 +706,33 @@ def _diagnostics(estimator, projection=None):
                       "classifier_n_iter_", "classifier_converged_", "classifier_convergence_warnings_",
                       "knn_normalization_", "training_coordinates_mode_",
                       "decision_threshold_", "positive_label_", "positive_class_index_", "mu_projection_",
-                      "fit_times_", "n_features_in_"):
-        if attribute.startswith("last_transform_") and call_local:
+                      "fit_times_"):
+        if attribute.startswith("last_transform_") and projection is not None:
             continue
         if hasattr(estimator, attribute):
             result[attribute.rstrip("_")] = _jsonable(getattr(estimator, attribute))
-    if call_local:
-        # Fit-only records have no prediction to qualify. Old serialized models
-        # may retain obsolete last-call fields; never reuse those as evidence.
-        result.update(_jsonable(projection) if projection is not None else {
-            "last_transform_performed": False, "last_transform_converged": None,
-            "last_transform_warnings": [], "last_transform_error": None,
-            "last_transform_seconds": 0.0})
+    if input_width is _READ_INPUT_WIDTH:
+        input_width = getattr(estimator, "n_features_in_", None)
+    if input_width is not None:
+        result["n_features_in"] = _jsonable(input_width)
+    if projection is not None:
+        result.update(_jsonable(projection))
     # Constructor settings may have changed since fit. Identify the actual
     # fitted head, including an NMF head's optional scaler pipeline.
     head = estimator.steps[-1][1] if isinstance(estimator, Pipeline) and estimator.steps else estimator
     head = getattr(head, "classifier_", head)
     if isinstance(head, Pipeline) and head.steps:
         head = head.steps[-1][1]
-    if hasattr(head, "classes_"):
+    if (classes_checked and type(head) in (GridSearchCV, RandomizedSearchCV)) or hasattr(head, "classes_"):
         result["fitted_classifier_type"] = f"{type(head).__module__}.{type(head).__qualname__}"
     # Estimators and comparison Pipelines expose their selectors differently.
-    selector = getattr(estimator, "selector_", None)
-    if selector is None:
-        selector = getattr(estimator, "screening_", None)
-    if hasattr(estimator, "named_steps"):
-        selector = estimator.named_steps.get("screen", selector)
+    infer_selector = selector is _INFER_SELECTOR
+    if infer_selector:
+        selector = getattr(estimator, "selector_", None)
+        if selector is None:
+            selector = getattr(estimator, "screening_", None)
+        if hasattr(estimator, "named_steps"):
+            selector = estimator.named_steps.get("screen", selector)
     if isinstance(estimator, Pipeline) and estimator.steps:
         final_classifier = estimator.steps[-1][1]
         if hasattr(final_classifier, "n_iter_"):
@@ -717,14 +742,9 @@ def _diagnostics(estimator, projection=None):
         if hasattr(final_classifier, "convergence_warnings_"):
             result["classifier_convergence_warnings"] = _jsonable(final_classifier.convergence_warnings_)
     if selector is not None and hasattr(selector, "support_"):
-        indices = np.flatnonzero(selector.get_support())
-        result["n_selected_features"] = len(indices)
-        result["selected_feature_indices"] = indices.tolist()
-        for name in ("n_constant_features_", "n_infinite_scores_"):
-            if hasattr(selector, name):
-                result[name.rstrip("_")] = int(getattr(selector, name))
-    elif hasattr(estimator, "n_features_in_"):
-        result["n_selected_features"] = int(estimator.n_features_in_)
+        result.update(_selection_diagnostics(selector))
+    elif infer_selector and input_width is not None:
+        result["n_selected_features"] = int(input_width)
     decomposition = getattr(estimator, "decomposition_", None)
     if decomposition is not None:
         result["decomposition"] = {
@@ -748,9 +768,12 @@ def _nonconverged(estimator, caught, projection=None, *, fold_record=None):
         return result
 
     final_classifier = estimator.steps[-1][1] if isinstance(estimator, Pipeline) and estimator.steps else None
-    if _uses_projection_diagnostics(estimator):
+    projection = _report_projection(estimator, projection)
+    if isinstance(projection, _PublicProjectionRecord):
+        projection_failed = not passed("last_transform_converged", projection.get("last_transform_converged", True))
+    elif projection is not None:
         projection_failed = not passed("last_transform_converged",
-                                       None if projection is None else projection.get("last_transform_converged"),
+                                       projection.get("last_transform_converged"),
                                        literal_false=True)
     else:
         projection_failed = not passed("last_transform_converged", getattr(estimator, "last_transform_converged_", True))
@@ -1563,10 +1586,10 @@ def calibration_search(estimator, param_grid, X, y, *, cv=5, seed=0,
                                     record["fit_seconds"] = time.perf_counter() - fit_start
                                 inference_start = time.perf_counter()
                                 try:
-                                    with _capture_projection(fitted) as projection:
-                                        fold_X = _named_matrix(X[validation], names)
-                                        check_knn_query(fitted, fold_X)
-                                        predictions = fitted.predict(fold_X)
+                                    fold_X = _named_matrix(X[validation], names)
+                                    check_knn_query(fitted, fold_X)
+                                    projection = _ProjectionCapture(fitted)
+                                    predictions = projection.call(fitted.predict, fold_X)
                                 finally:
                                     record["prediction_seconds"] = time.perf_counter() - inference_start
                                 # Scoring can be interrupted after it observes class counts.
@@ -2047,7 +2070,16 @@ _TRANSFORM_IDENTITY = getattr(_function_transformer, "_identity", None)
 _KNN_TAGS = getattr_static(KNeighborsClassifier, "__sklearn_tags__")
 
 
-def _plain_identity_step(step):
+def _identity_output_mode(step):
+    output = getattr_static(step, "_sklearn_output_config", {})
+    if type(output) is not dict or any(type(key) is not str for key in output):
+        return None
+    mode = output["transform"] if "transform" in output else get_config()["transform_output"]
+    return mode if type(mode) is str else None
+
+
+def _plain_identity_step(step, *, purpose="knn"):
+    """Qualify a stock identity for KNN input reuse, reporting, or template tags."""
     if step is None or (type(step) is str and step == "passthrough"):
         return True
     if (type(step) is not FunctionTransformer or _TRANSFORM_IDENTITY is None
@@ -2055,30 +2087,37 @@ def _plain_identity_step(step):
             or any(getattr_static(step, name, None) is not method
                    for name, method in _IDENTITY_TRANSFORM_METHODS.items())):
         return False
+    names = getattr_static(step, "feature_names_out", False)
     if (getattr_static(step, "func", False) is not None or getattr_static(step, "validate", None) is not False
             or getattr_static(step, "kw_args", False) is not None
-            or getattr_static(step, "feature_names_out", False) is not None):
+            or (names is not None and not (purpose in ("report", "template")
+                                           and type(names) is str and names == "one-to-one"))):
         return False
-    output = getattr_static(step, "_sklearn_output_config", {})
-    if type(output) is not dict or any(type(key) is not str for key in output):
-        return False
-    mode = output.get("transform", "default")
-    return type(mode) is str and mode == "default"
+    mode = _identity_output_mode(step)
+    if mode not in ("pandas", "polars"):
+        return mode == "default"
+    # The search template supplies only tags. A fitted plain transformer
+    # can warn in these modes, but still returns the input columns.
+    return purpose == "template" or (purpose == "report" and names is None)
+
+
+def _plain_sequence(value):
+    return type(value) is tuple or type(value) is list
 
 
 def _stored_query_path(estimator):
     """Peek at the terminal object without invoking a public method or a transformer."""
     wrappers = {}
-    while type(estimator) in (Pipeline, GridSearchCV, RandomizedSearchCV):
+    while type(estimator) is Pipeline or type(estimator) is GridSearchCV or type(estimator) is RandomizedSearchCV:
         if id(estimator) in wrappers:
             return (), None
         wrappers[id(estimator)] = estimator
         if type(estimator) is Pipeline:
             steps = getattr_static(estimator, "steps", None)
-            if type(steps) not in (list, tuple) or not steps:
+            if not _plain_sequence(steps) or not steps:
                 return (), None
             last = steps[-1]
-            if type(last) not in (list, tuple) or len(last) != 2:
+            if not _plain_sequence(last) or len(last) != 2:
                 return (), None
             estimator = last[1]
         else:
@@ -2091,12 +2130,383 @@ def _stock_public_delegate(wrapper):
                for name, method in _PUBLIC_DELEGATES[type(wrapper)].items())
 
 
+_REPORT_DECISION_METHODS = {cls: getattr_static(cls, "decision_function") for cls in _PUBLIC_DELEGATES}
+_REPORT_NMF_TAGS = NMFClassifier.__sklearn_tags__
+
+
+_REPORT_STEP_HOOKS = {cls: {name: getattr_static(cls, name, None) for name in (
+    "__sklearn_tags__", "__sklearn_is_fitted__", "__eq__", "__ne__", "__hash__")} for cls in (
+    BinaryScreening, StandardScaler, MinMaxScaler, SimpleImputer, PCA, ColumnTransformer, FunctionTransformer)}
+
+
+def _stock_report_hooks(step):
+    return all(getattr_static(step, name, None) is method for name, method in _REPORT_STEP_HOOKS[type(step)].items())
+
+
+def _report_numeric_step(step):
+    return (type(step) in (BinaryScreening, StandardScaler, MinMaxScaler, SimpleImputer, PCA)
+            and _stock_report_hooks(step) and _numeric_schema_estimator(step, fitted=True))
+
+
+def _report_column_member(step, parents, *, fitted=False):
+    if type(step) is str:
+        return step in ("drop", "passthrough")
+    if fitted and type(step) is FunctionTransformer:
+        # ColumnTransformer replaces a fitted passthrough with this transformer.
+        return (not _has_input_override(step) and step.func is None
+                and type(step.feature_names_out) is str and step.feature_names_out == "one-to-one"
+                and _stock_report_hooks(step))
+    if not fitted and type(step) is Pipeline:
+        return _report_preprocessing_steps((("member", step),), parents, purpose="template") is not None
+    return _report_numeric_step(step)
+
+
+def _report_column_step(step, parents):
+    if (type(step) is not ColumnTransformer or _has_input_override(step)
+            or not _stock_report_hooks(step) or id(step) in parents):
+        return False
+    parents = (*parents, id(step))
+    for attr in ("transformers", "transformers_"):
+        members = getattr_static(step, attr, ())
+        if type(members) not in (list, tuple):
+            return False
+        for item in members:
+            if type(item) not in (list, tuple) or len(item) != 3 or type(item[0]) is not str:
+                return False
+            if not _report_column_member(item[1], parents, fitted=attr == "transformers_"):
+                return False
+            # The fitted list includes a remainder only if columns were left
+            # over. Template tags inspect the explicitly listed transformers.
+            if (attr == "transformers_" and item[0] == "remainder"
+                    and not _report_column_member(getattr_static(step, "remainder", None), parents)):
+                return False
+    return True
+
+
+_REPORT_PREPROCESSOR_METHODS = {name: getattr_static(Pipeline, name, None) for name in (
+    "transform", "_can_transform", "get_metadata_routing", "__eq__", "__ne__")}
+
+
+def _report_preprocessing_steps(steps, parents=(), *, purpose="report"):
+    """Qualify preprocessing, or locate the first step changing the input columns."""
+    transformed = []
+    for pair in steps:
+        if not _plain_sequence(pair) or len(pair) != 2 or type(pair[0]) is not str:
+            return None
+        name, step = pair
+        if _plain_identity_step(step, purpose="report" if purpose == "first_change" else purpose):
+            if type(step) is FunctionTransformer:
+                if not _stock_report_hooks(step):
+                    return None
+                if purpose != "first_change":
+                    transformed.append((name, step))
+            continue
+        if type(step) is Pipeline:
+            children = getattr_static(step, "steps", None)
+            if (id(step) in parents or not _plain_sequence(children) or not children
+                    or not _stock_public_delegate(step)
+                    or any(getattr_static(step, method, None) is not original
+                           for method, original in _REPORT_PREPROCESSOR_METHODS.items())):
+                return None
+            nested = _report_preprocessing_steps(children, (*parents, id(step)), purpose=purpose)
+            if nested is None:
+                return None
+            if purpose == "first_change" and nested:
+                return nested
+            transformed.extend(nested)
+        elif purpose == "first_change":
+            return [(name, step)]
+        elif _report_numeric_step(step) or _report_column_step(step, parents):
+            transformed.append((name, step))
+        else:
+            return None
+    return transformed
+
+
+_TEMPLATE_TAG_METHODS = {
+    cls: (getattr_static(cls, "__sklearn_tags__"),
+          tuple((base, vars(base).get("__sklearn_tags__")) for base in cls.__mro__)) for cls in (
+        Pipeline, ColumnTransformer, FunctionTransformer, BinaryScreening,
+        StandardScaler, MinMaxScaler, SimpleImputer, PCA, NMFClassifier, LogisticRegression)
+}
+
+
+def _template_string(value):
+    return type(value) is str or type(value) is np.str_
+
+
+def _report_template_tags(step, parents=()):
+    """Qualify only the code reached while the search reads its template's tags."""
+    kind = type(step)
+    if not any(kind is cls for cls in _TEMPLATE_TAG_METHODS):
+        return False
+    method, bases = _TEMPLATE_TAG_METHODS[kind]
+    if (getattr_static(step, "__sklearn_tags__", None) is not method
+            or any(vars(base).get("__sklearn_tags__") is not original for base, original in bases)
+            or getattr_static(kind, "__getattribute__") is not object.__getattribute__
+            or getattr_static(kind, "__getattr__", None) is not None
+            or any(getattr_static(kind, name, None) is not getattr(object, name)
+                   for name in ("__eq__", "__ne__", "__hash__"))):
+        return False
+
+    # Pipeline compares members with "passthrough". ColumnTransformer hashes
+    # the declared transformers for its drop/passthrough test. Neither runs
+    # transforms, evaluates column selectors or follows fitted clones here.
+    if kind is Pipeline or kind is ColumnTransformer:
+        if id(step) in parents:
+            return False
+        parents = (*parents, id(step))
+        pipeline = kind is Pipeline
+        members = getattr_static(step, "steps" if pipeline else "transformers", None)
+        if type(members) is not list and type(members) is not tuple:
+            return False
+        for item in members:
+            if (type(item) is not list and type(item) is not tuple) or len(item) != (2 if pipeline else 3):
+                return False
+            child = item[1]
+            if child is None and pipeline:
+                continue
+            if type(child) is str and (child == "passthrough" or (not pipeline and child == "drop")):
+                continue
+            if not _report_template_tags(child, parents):
+                return False
+        return True
+
+    # Only parameters consumed by stock tags need a callback-free scalar.
+    # For example the template's transform function and output mode are unused.
+    if kind is FunctionTransformer:
+        validate = getattr_static(step, "validate", None)
+        if type(validate) is not bool and type(validate) is not np.bool_:
+            return False
+        if not validate:
+            return True
+        sparse = getattr_static(step, "accept_sparse", None)
+        return type(sparse) is bool or type(sparse) is np.bool_
+    if kind is StandardScaler:
+        with_mean = getattr_static(step, "with_mean", None)
+        return type(with_mean) is bool or type(with_mean) is np.bool_
+    if kind is SimpleImputer:
+        missing = getattr_static(step, "missing_values", object())
+        pandas = sys.modules.get("pandas")
+        if pandas is not None and missing is getattr_static(pandas, "NA", object()):
+            return True
+        return any(type(missing) is cls for cls in (
+            type(None), bool, int, float, str, np.bool_, np.str_, *_NATIVE_ID_TYPES))
+    if kind is PCA:
+        solver = getattr_static(step, "svd_solver", None)
+        effective = getattr_static(step, "_fit_svd_solver", solver)
+        return (_template_string(solver) and _template_string(effective)
+                and (effective != "randomized"
+                     or _template_string(getattr_static(step, "power_iteration_normalizer", None))))
+    if kind is LogisticRegression:
+        return _template_string(getattr_static(step, "solver", None))
+    return True
+
+
+def _report_search_template(search):
+    refit = getattr_static(search, "refit", None)
+    if refit is not True and type(refit) is not np.bool_ and not _template_string(refit):
+        # Public method availability truth-tests refit. Plain callable policies
+        # only execute during fitting, but a custom truth hook can run now.
+        missing = object()
+        if not callable(refit) or any(getattr_static(type(refit), name, missing) is not missing
+                                      for name in ("__bool__", "__len__")):
+            return False
+    return _report_template_tags(getattr_static(search, "estimator", None))
+
+
+def _stock_heldout_delegate(wrapper):
+    return (_stock_public_delegate(wrapper)
+            and getattr_static(wrapper, "decision_function", None) is _REPORT_DECISION_METHODS[type(wrapper)]
+            and all(getattr_static(wrapper, name, None) is None for name in
+                    ("predict_with_probabilities", "predict_with_decision_function")))
+
+
+def _heldout_report_target(estimator, *, forwards_user_table=False):
+    """Locate fitted facts, raw column selection and attributable projection evidence."""
+    outer = estimator, True, None, True
+    if type(estimator) not in _PUBLIC_DELEGATES:
+        return outer
+    wrappers, leaf = _stored_query_path(estimator)
+    if (type(leaf) is not NMFClassifier or getattr_static(leaf, "__sklearn_tags__", None) is not _REPORT_NMF_TAGS
+            or getattr_static(leaf, "__sklearn_is_fitted__", None) is not None):
+        return outer
+    # The wrapper's prediction owns validation of stored labels. Preserve its
+    # failure report (and the order of any earlier preprocessing error).
+    try:
+        _validate_class_label(getattr_static(leaf, "positive_label_", None))
+    except ValueError:
+        return outer
+    same_columns = True
+    input_screen = None
+    capture_terminal = True
+    opaque_template = False
+    for wrapper in wrappers:
+        if not _stock_heldout_delegate(wrapper):
+            return outer
+        if type(wrapper) is Pipeline:
+            steps = getattr_static(wrapper, "steps")
+            if not all(_plain_sequence(pair) and len(pair) == 2 for pair in steps):
+                return outer
+            transformed = _report_preprocessing_steps(steps[:-1])
+            if transformed is None:
+                return outer
+            if same_columns:
+                for name, step in transformed:
+                    if type(step) is FunctionTransformer:
+                        # A table accessor or an output warning can run user
+                        # code before the wrapper reaches its terminal step.
+                        if forwards_user_table or _identity_output_mode(step) != "default":
+                            capture_terminal = False
+                        continue
+                    if name == "screen" and type(step) is BinaryScreening:
+                        input_screen = step
+                    same_columns = False
+                    break
+        elif not _report_search_template(wrapper):
+            opaque_template = True
+    if opaque_template:
+        # The stored winner supplies fit evidence only. Its original template
+        # can run user code before the search dispatches a prediction.
+        return leaf, same_columns, input_screen, None
+    return leaf, same_columns, input_screen, same_columns and capture_terminal
+
+
+_SCREEN_TRANSFORM = getattr_static(BinaryScreening, "transform")
+_SCREEN_SUPPORT = getattr_static(BinaryScreening, "get_support")
+
+
+def _stored_raw_selection(wrappers, screen):
+    """Snapshot a fitted screen only while its mask still describes the raw input."""
+    for wrapper in wrappers:
+        if not _stock_heldout_delegate(wrapper):
+            return None
+        if type(wrapper) is not Pipeline:
+            continue
+        steps = getattr_static(wrapper, "steps")
+        first = _report_preprocessing_steps(steps[:-1], purpose="first_change")
+        if first is None:
+            return None
+        if not first:
+            continue
+        name, step = first[0]
+        if (name != "screen" or type(step) is not BinaryScreening or step is not screen
+                or getattr_static(screen, "transform", None) is not _SCREEN_TRANSFORM
+                or getattr_static(screen, "get_support", None) is not _SCREEN_SUPPORT
+                or not _stock_report_hooks(screen)):
+            return None
+        mask = getattr_static(screen, "support_", None)
+        if type(mask) is not np.ndarray or mask.ndim != 1 or mask.dtype.type is not np.bool_:
+            return None
+        counts = []
+        for attr in ("n_constant_features_", "n_infinite_scores_"):
+            count = getattr_static(screen, attr, None)
+            if type(count) is int or (any(type(count) is cls for cls in _NATIVE_ID_TYPES)
+                                      and isinstance(count, np.integer)):
+                counts.append((attr[:-1], int(count)))
+        return mask.tobytes(), tuple(counts)
+    return None
+
+
+class _StoredSearchWinner:
+    """Observe the stored refit between public calls without running template tags."""
+
+    def __init__(self, estimator, input_screen):
+        self.estimator = estimator
+        wrappers, leaf = _stored_query_path(estimator)
+        self.path = (*wrappers, leaf)
+        self.changed = False
+        self.screen = input_screen
+        self.selection = _stored_raw_selection(wrappers, input_screen) if input_screen is not None else None
+
+    def observe(self):
+        wrappers, leaf = _stored_query_path(self.estimator)
+        path = (*wrappers, leaf)
+        if len(path) != len(self.path) or any(a is not b for a, b in zip(self.path, path)):
+            self.changed = True
+            self.selection = None
+        elif self.selection is not None:
+            try:
+                current = _stored_raw_selection(wrappers, self.screen)
+            except RecursionError:
+                # A callback can replace the original prefix with a deeper tree.
+                current = None
+            if current != self.selection:
+                self.selection = None
+
+    def call(self, method, X):
+        self.observe()
+        result = method(X)
+        self.observe()
+        return result
+
+    def add_raw_selection(self, diagnostics):
+        if self.selection is not None:
+            mask, counts = self.selection
+            indices = np.flatnonzero(np.frombuffer(mask, dtype=np.bool_))
+            diagnostics.update(n_selected_features=len(indices), selected_feature_indices=indices.tolist(),
+                               raw_selection_scope="stored_at_public_call_boundaries")
+            diagnostics.update(counts)
+
+
+def _heldout_input_width(estimator, *, failed=False):
+    """Read the fitted input width without calling a search template's tags again."""
+    seen = set()
+    opaque_failure = False
+    while any(type(estimator) is cls for cls in (Pipeline, FeatureUnion, GridSearchCV, RandomizedSearchCV)):
+        if id(estimator) in seen:
+            return None
+        seen.add(id(estimator))
+        if type(estimator) in (Pipeline, FeatureUnion):
+            steps = getattr_static(estimator, "steps" if type(estimator) is Pipeline else "transformer_list", None)
+            if not _plain_sequence(steps) or not steps:
+                return None
+            first = steps[0]
+            if not _plain_sequence(first) or len(first) != 2:
+                return None
+            estimator = first[1]
+        else:
+            if failed and not _report_search_template(estimator):
+                opaque_failure = True
+            estimator = getattr_static(estimator, "best_estimator_", None)
+    if opaque_failure:
+        width = getattr_static(estimator, "n_features_in_", None)
+        if type(width) is int or (any(type(width) is cls for cls in _NATIVE_ID_TYPES)
+                                  and isinstance(width, np.integer)):
+            return width
+        return None
+    return getattr(estimator, "n_features_in_", None)
+
+
+def _heldout_diagnostics(estimator, target, same_columns, capture, input_screen, *, failed=False):
+    if same_columns:
+        if type(target) in _PUBLIC_DELEGATES:
+            return _diagnostics(target, capture, input_width=_heldout_input_width(target, failed=failed),
+                                classes_checked=True)
+        return _diagnostics(target, capture)
+    # An upstream transform can reorder, remove, or create columns. Keep the
+    # terminal selector and fit measurements in that estimator's coordinates.
+    # A prefix can itself call the NMF, so only publish its fitted facts here.
+    terminal = _diagnostics(target, {})
+    result = {"final_estimator": terminal}
+    for key in ("fitted_classifier_type", "classifier_n_iter", "classifier_converged",
+                "classifier_convergence_warnings"):
+        if key in terminal:
+            result[key] = terminal[key]
+    width = _heldout_input_width(estimator, failed=failed)
+    if width is not None:
+        result["n_features_in"] = int(width)
+    if input_screen is not None and hasattr(input_screen, "support_"):
+        result.update(_selection_diagnostics(input_screen))
+    return result
+
+
 def _plain_pipeline(wrapper):
     config = get_config()
     steps = getattr_static(wrapper, "steps")
     return (not config["enable_metadata_routing"] and config["transform_output"] == "default"
             and _stock_public_delegate(wrapper)
-            and all(type(pair) in (tuple, list) and len(pair) == 2 and type(pair[0]) is str for pair in steps)
+            and all(_plain_sequence(pair) and len(pair) == 2 and type(pair[0]) is str for pair in steps)
             and all(_plain_identity_step(step) for _, step in steps[:-1]))
 
 
@@ -2208,6 +2618,7 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
         if estimator is None:
             raise ValueError("The calibration result has no fitted estimator.")
     feature_names = _input_feature_names(X)
+    forwards_user_table = False
     if feature_names is not None:
         if positional_names is None:
             original_table = X
@@ -2240,6 +2651,7 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
             # A downstream stage may also own names created by a transform.
             if not _has_pipeline_input_override(estimator):
                 X = original_table
+                forwards_user_table = True
             elif expected_names is None:
                 raise ValueError("Cannot validate raw feature names for this overridden pipeline.")
         else:
@@ -2251,6 +2663,8 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
     # validated source for the fingerprint and start each raw call from it.
     raw_query = X
     X = _private_query(raw_query)
+    report_target, same_columns, input_screen, capture_terminal = _heldout_report_target(
+        estimator, forwards_user_table=forwards_user_table)
     score_X = None
     if _serial_timing is not None or feature_names is not None:
         # Keep existing copy preparation outside measured prediction intervals.
@@ -2263,20 +2677,22 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
     with (shared_state_guard(),
           (threadpool_limits(limits=threads) if _serial_timing is None
            else _serial_timing_phase(_serial_timing)) as finish_serial_timing,
-          warnings.catch_warnings(record=True) as caught,
-          _capture_projection(estimator) as projection):
+          warnings.catch_warnings(record=True) as caught):
+        capture = (_StoredSearchWinner(estimator, input_screen) if capture_terminal is None
+                   else _ProjectionCapture(report_target if capture_terminal else estimator))
+        projection = capture if capture_terminal else {}
         warnings.simplefilter("always")
         try:
             probability = margin = None
             if hasattr(estimator, "predict_with_probabilities"):
                 check_knn_query(estimator)
-                predicted, all_probabilities = estimator.predict_with_probabilities(X)
+                predicted, all_probabilities = capture.call(estimator.predict_with_probabilities, X)
                 probability = all_probabilities[:, 1]
                 prediction_operation = "joint_label_and_probability_prediction_one_projection"
             elif (hasattr(estimator, "predict_with_decision_function")
                   and not hasattr(estimator, "predict_proba")):
                 check_knn_query(estimator)
-                predicted, margin = estimator.predict_with_decision_function(X)
+                predicted, margin = capture.call(estimator.predict_with_decision_function, X)
                 prediction_operation = "joint_label_and_margin_prediction_one_projection"
             elif _evaluation_pipeline_can_share(estimator):
                 check_is_fitted(estimator)
@@ -2339,20 +2755,20 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                 if _public_query_needs_original(estimator, raw_query, "predict"):
                     X = raw_query
                 check_knn_query(estimator, X)
-                predicted = estimator.predict(X)
+                predicted = capture.call(estimator.predict, X)
                 if hasattr(estimator, "predict_proba"):
                     if _public_query_needs_original(estimator, raw_query, "predict_proba"):
                         score_X = raw_query
                     elif score_X is None:
                         score_X = _private_query(raw_query)
                     check_knn_query(estimator, score_X)
-                    probability = estimator.predict_proba(score_X)[:, 1]
+                    probability = capture.call(estimator.predict_proba, score_X)[:, 1]
                     prediction_operation = "predict_plus_predict_proba_calls"
                 elif hasattr(estimator, "decision_function"):
                     check_knn_query(estimator)
                     if score_X is None:
                         score_X = _private_query(raw_query)
-                    margin = estimator.decision_function(score_X)
+                    margin = capture.call(estimator.decision_function, score_X)
                     prediction_operation = "predict_plus_decision_function_calls"
                 else:
                     prediction_operation = "predict_only"
@@ -2370,10 +2786,17 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
         except Exception as error:
             if _serial_timing is not None:
                 finish_serial_timing()
+            if capture_terminal is None:
+                diagnostics = _diagnostics(estimator, {}, input_width=_heldout_input_width(estimator, failed=True),
+                                           classes_checked=True, selector=None)
+            else:
+                diagnostics = _heldout_diagnostics(estimator, report_target, same_columns, projection, input_screen,
+                                                   failed=True)
             return {**calibration_metadata, "status": "failed", "error_type": type(error).__name__, "error": str(error),
                     "prediction_seconds": (time.perf_counter() - start if _serial_timing is None
                                            else _serial_timing["seconds"]),
-                    "warnings": _warning_records(caught), "diagnostics": _diagnostics(estimator, projection),
+                    "warnings": _warning_records(caught),
+                    "diagnostics": diagnostics,
                     "support_diagnostics": support_diagnostics, "training_majority_reference": majority_reference,
                     "data_sha256": data_sha256}
     elapsed = time.perf_counter() - start if _serial_timing is None else _serial_timing["seconds"]
@@ -2400,12 +2823,31 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                                  for i, label in enumerate(classes)]}
     if not both_classes:
         metrics["undefined_reason"] = "Evaluation split contains only one class; balanced accuracy and ranking metrics omitted."
+    changed_refit = capture_terminal is None and capture.changed
+    if changed_refit:
+        report_target, same_columns, input_screen = estimator, True, None
+    nonconverged = _nonconverged(report_target, caught, projection)
+    if not nonconverged and report_target is not estimator:
+        # An outer estimator can publish its own independent convergence veto.
+        nonconverged = _nonconverged(estimator, caught)
+    status = "provisional_nonconvergence" if nonconverged else "valid"
+    if capture_terminal is None:
+        diagnostics = _diagnostics(estimator, {}, input_width=_heldout_input_width(estimator),
+                                   classes_checked=True, selector=None)
+        if changed_refit:
+            diagnostics["refitted_estimator_changed"] = True
+            status = "provisional_refit_changed"
+        else:
+            diagnostics["refitted_estimator"] = _diagnostics(report_target, {})
+            capture.add_raw_selection(diagnostics)
+    else:
+        diagnostics = _heldout_diagnostics(estimator, report_target, same_columns, projection, input_screen)
     return {**calibration_metadata,
-            "status": "provisional_nonconvergence" if _nonconverged(estimator, caught, projection) else "valid",
+            "status": status,
             "metrics": metrics, "prediction_seconds": elapsed, "prediction_operation": prediction_operation,
             "ranking_score_type": score_type,
             "warnings": _warning_records(caught),
-            "diagnostics": _diagnostics(estimator, projection),
+            "diagnostics": diagnostics,
             "data_sha256": data_sha256,
             "support_diagnostics": support_diagnostics, "training_majority_reference": majority_reference,
             "evaluation_groups": _jsonable(groups),
@@ -2437,6 +2879,10 @@ def format_evaluation_summary(report):
 
     metrics = evaluation.get("metrics", {})
     diagnostics = evaluation.get("diagnostics", {})
+    # A preprocessing pipeline records its terminal fit separately. A stored
+    # search winner can supply fit facts without establishing the decision rule.
+    decision_diagnostics = diagnostics.get("final_estimator", diagnostics)
+    fit_diagnostics = diagnostics.get("refitted_estimator", decision_diagnostics)
     support = evaluation.get("support_diagnostics", {})
     reference = evaluation.get("training_majority_reference", {})
     if metrics:
@@ -2446,8 +2892,8 @@ def format_evaluation_summary(report):
         ranking_class = metrics.get("positive_class")
         if ranking_class is not None:
             lines += ["", f"Ranking metrics use {ranking_class!r} as the positive class."]
-            threshold = diagnostics.get("decision_threshold")
-            threshold_class = diagnostics.get("positive_label")
+            threshold = decision_diagnostics.get("decision_threshold")
+            threshold_class = decision_diagnostics.get("positive_label")
             if threshold is not None and threshold_class is not None and threshold_class != ranking_class:
                 lines.append(f"The fitted decision threshold is {threshold} for {threshold_class!r}.")
         if evaluation.get("ranking_score_type") == "decision_margin":
@@ -2482,6 +2928,12 @@ def format_evaluation_summary(report):
             lines.append(f"Low subject support: fewer than {support['min_groups']} distinct subjects.")
         if not support.get("group_overlap_checked"):
             lines.append("Training/evaluation subject overlap was not checked: paired subject metadata was not supplied.")
+    if "refitted_estimator" in diagnostics:
+        lines += ["", "Fit results describe the stored refitted NMF. Its call-local projection is unavailable."]
+    elif diagnostics.get("refitted_estimator_changed"):
+        lines += ["", "The stored winner changed during prediction. These metrics combine the public outputs."]
+    elif "final_estimator" in diagnostics:
+        lines += ["", "Fit convergence and rows labeled `Fit:` describe the final NMF estimator after preprocessing."]
     phases = (("Overall fit", "converged", "convergence_warnings"),
               ("Factorization", "factorization_converged", "factorization_convergence_warnings"),
               ("Training projection", "training_projection_converged", "training_projection_convergence_warnings"),
@@ -2490,14 +2942,15 @@ def format_evaluation_summary(report):
     lines += ["", "| Numerical phase | Convergence |", "| --- | --- |"]
     phase_warnings = []
     for label, flag, warning_key in phases:
-        value = diagnostics.get(flag)
+        source = diagnostics if flag == "last_transform_converged" else fit_diagnostics
+        value = source.get(flag)
         state = "unavailable" if value is None else "passed" if value else "failed"
-        if flag == "training_projection_converged" and diagnostics.get("training_projection_performed") is False:
+        if flag == "training_projection_converged" and source.get("training_projection_performed") is False:
             state = "not performed"
         if flag == "last_transform_converged" and diagnostics.get("last_transform_performed") is False:
             state = "not performed"
         lines.append(f"| {label} | {state} |")
-        for message in diagnostics.get(warning_key, ()):
+        for message in source.get(warning_key, ()):
             phase_warnings.append(f"{label} warning: {message}")
     if phase_warnings:
         lines += ["", *phase_warnings]
@@ -2518,7 +2971,7 @@ def format_evaluation_summary(report):
     for label, value in [(tuning_label, report.get("tuning_seconds")), *fits,
                          ("Prediction", evaluation.get("prediction_seconds"))]:
         lines.append(f"| {label} | {number(value)} |")
-    fit_times = diagnostics.get("fit_times", {})
+    fit_times = fit_diagnostics.get("fit_times", {})
     stages = ("screening", "factorization", "training_projection", "classifier", "total")
     for label in stages:
         lines.append(f"| Fit: {label.replace('_', ' ')} | {number(fit_times.get(label))} |")

@@ -15,6 +15,7 @@ from importlib.machinery import (
     FileFinder, FrozenImporter, ModuleSpec, SourceFileLoader, SourcelessFileLoader,
 )
 from inspect import getattr_static
+from itertools import chain
 from pathlib import Path
 from types import FunctionType, GetSetDescriptorType, MemberDescriptorType, ModuleType
 from zipimport import ZipImportError, zipimporter
@@ -363,53 +364,177 @@ def _warning_path_spec(directory, name):
     return ModuleSpec(name, finder, is_package=is_package)
 
 
-def _shared_warning_file(name, filename, loader_type):
-    if (sys.prefix == sys.base_prefix or type(site.PREFIXES) is not list
-            or any(type(prefix) is not str for prefix in site.PREFIXES) or sys.base_prefix not in site.PREFIXES
-            or sys.base_exec_prefix not in site.PREFIXES or type(sys.path) is not list):
+def _first_warning_package(entries, name):
+    for entry in entries:
+        if type(entry) is not str:
+            break
+        if not entry:
+            from multiprocessing.process import ORIGINAL_DIR
+            # Loky replaces the interactive empty entry with its startup directory.
+            if type(ORIGINAL_DIR) is not str:
+                break
+            entry = ORIGINAL_DIR
+        # Inspect each entry as supplied. Loky transfers the parent's sys.path
+        # literally, including '..' traversal through symlinks.
+        spec = _warning_path_spec(entry, name)
+        if spec is not None and spec.loader is not None:
+            return Path(entry).absolute(), spec
+    return None, None
+
+
+@lru_cache(maxsize=4)
+def _interpreter_core_paths(executable, cwd, environment):
+    """Read this interpreter's pre-site search path, including platform configuration."""
+    import subprocess
+
+    if type(executable) is not str or not Path(executable).is_absolute():
+        raise ValueError("Unknown interpreter executable")
+    # -P excludes the working directory. Supply PYTHONPATH separately in the
+    # caller. The helper uses only built-in sys and writes a bounded response.
+    script = ("import sys\n"
+              "data = '\\0'.join(sys.path).encode('utf-8', 'surrogatepass')\n"
+              "if 0 < len(data) <= 65536: sys.stdout.buffer.write(b'PATH\\0' + data)")
+    try:
+        result = subprocess.run(
+            [executable, "-B", "-P", "-S", "-c", script], cwd=cwd, env=dict(environment),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=5, check=True)
+    except subprocess.SubprocessError as exc:
+        raise ValueError("Interpreter startup paths unavailable") from exc
+    data = result.stdout
+    if not data.startswith(b"PATH\0") or len(data) > 65541:
+        raise ValueError("Unexpected interpreter path response")
+    paths = tuple(data[5:].decode("utf-8", "surrogatepass").split("\0"))
+    if not all(Path(path).is_absolute() for path in paths):
+        raise ValueError("Ambiguous interpreter path")
+    return paths
+
+
+def _worker_user_site():
+    if sys.prefix != sys.base_prefix or site.ENABLE_USER_SITE is not True or os.environ.get("PYTHONNOUSERSITE"):
+        return None
+    # Compare site's startup cache with the user base a fresh worker would see.
+    get_base = getattr(site, "_getuserbase", None)
+    get_site = getattr(site, "_get_path", None)
+    base = get_base() if get_base is not None else None
+    if get_site is None or type(base) is not str or not Path(base).is_absolute():
+        raise ValueError("Unknown user site")
+    user_site = get_site(base)
+    if user_site != site.USER_SITE:
+        raise ValueError("User site changed")
+    return os.path.abspath(user_site) if os.path.isdir(user_site) else None
+
+
+def _worker_search_entries(entries, user_site):
+    yield from entries
+    # CPython also includes compiled-in and Windows registry paths. Ask the
+    # interpreter only when the numerical packages weren't found on PYTHONPATH.
+    keys = ("PATH", "SYSTEMROOT", "WINDIR", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
+    environment = tuple((key, os.environ[key]) for key in keys if key in os.environ)
+    for path in _interpreter_core_paths(sys.executable, os.getcwd(), environment):
+        yield os.path.abspath(path)
+    sites = site.getsitepackages([sys.prefix, sys.exec_prefix])
+    if user_site is not None:
+        sites.insert(0, user_site)
+    for directory in sites:
+        if os.path.isdir(directory):
+            yield os.path.abspath(directory)
+            # A .pth can introduce a competing package before the next site.
+            # Stop unless the packages already resolved inside this directory.
+            if any(name.endswith(".pth") and not name.startswith(".") for name in os.listdir(directory)):
+                raise ValueError("Unresolved numerical package before .pth processing")
+
+
+def _worker_starts_from_root(package, root, package_spec):
+    # Joblib imports NumPy before Loky installs the parent's sys.path, even
+    # when the warning class belongs to an independently installed SciPy.
+    if (sys.flags.isolated or sys.flags.ignore_environment or sys.flags.no_site or sys.flags.no_user_site
+            or sys.flags.safe_path or any(os.environ.get(key) for key in (
+                "PYTHONSAFEPATH", "PYTHONHOME", "PYTHONPLATLIBDIR", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"))):
+        return False
+    pythonpath = os.environ.get("PYTHONPATH")
+    entries = pythonpath.split(os.pathsep) if pythonpath else []
+    if any(not Path(entry).is_absolute() for entry in entries):
+        return False
+    # site.makepath normalizes startup entries, but the transferred path is
+    # literal. Compare exact spellings even on case-sensitive Windows volumes.
+    entries = [os.path.abspath(entry) for entry in entries]
+    user_site = _worker_user_site()
+    if (str(root) not in entries and str(root) != user_site) or sys.modules.get("numpy") is not np:
+        return False
+    expected = {package: package_spec.origin}
+    if package != "numpy":
+        _, spec = _first_warning_package(sys.path, "numpy")
+        if spec is None or _warning_package_dir("numpy", spec, ordinary=True) is None:
+            return False
+        expected["numpy"] = spec.origin
+
+    # Python prepends cwd after site has removed duplicate startup entries.
+    # site uses normcase only for duplicate suppression; import origins and
+    # eligibility above require exact equality.
+    seen = set()
+    for index, entry in enumerate(chain((os.getcwd(),), _worker_search_entries(entries, user_site))):
+        key = os.path.normcase(entry)
+        if index and key in seen:
+            continue
+        if index:
+            seen.add(key)
+        for name in tuple(expected):
+            spec = _warning_path_spec(entry, name)
+            if spec is not None and spec.loader is not None:
+                if spec.origin != expected.pop(name):
+                    return False
+        if not expected:
+            return True
+    return False
+
+
+def _warning_package_dir(name, spec, *, ordinary):
+    parent = sys.modules.get(name)
+    locations = spec.submodule_search_locations
+    if type(parent) is not ModuleType or type(locations) is not list or len(locations) != 1:
+        return None
+    namespace = vars(parent)
+    path = namespace.get("__path__")
+    if (type(path) is not list or len(path) != 1 or type(path[0]) is not str
+            or path[0] != locations[0] or type(namespace.get("__file__")) is not str
+            or namespace["__file__"] != spec.origin):
+        return None
+    if ordinary and not _ordinary_warning_module(parent, name, spec.origin, type(spec.loader)):
+        return None
+    return path[0]
+
+
+def _searched_warning_file(name, filename, loader_type):
+    if type(sys.path) is not list:
         return False
     parts = name.split(".")
     if not all(part.isidentifier() for part in parts):
         return False
-    base_dirs = _base_package_dirs(sys.base_prefix, sys.base_exec_prefix)
     origin = Path(filename)
-    if not any(origin.is_relative_to(root) for root in base_dirs):
-        return False
-    # Loky workers import by name. A live module can still have a valid base
-    # file after an earlier directory in the search path starts shadowing it.
+    base_dirs = ()
+    if (sys.prefix != sys.base_prefix and type(site.PREFIXES) is list
+            and all(type(prefix) is str for prefix in site.PREFIXES)
+            and sys.base_prefix in site.PREFIXES and sys.base_exec_prefix in site.PREFIXES):
+        base_dirs = _base_package_dirs(sys.base_prefix, sys.base_exec_prefix)
     fullname = parts[0]
+    shared = any(origin.is_relative_to(root) for root in base_dirs)
+    if not shared and (fullname not in ("numpy", "scipy") or len(parts) < 2):
+        return False
     try:
-        for entry in sys.path:
-            if type(entry) is not str:
-                return False
-            if not entry:
-                from multiprocessing.process import ORIGINAL_DIR
-                # Loky replaces the interactive empty entry with its startup directory.
-                if type(ORIGINAL_DIR) is not str:
-                    return False
-                entry = ORIGINAL_DIR
-            # Preserve the entry as the importer sees it. Collapsing '..' can
-            # hide a missing directory or change traversal through a symlink.
-            spec = _warning_path_spec(entry, fullname)
-            if spec is not None and spec.loader is not None:
-                if Path(entry).absolute() not in base_dirs:
-                    return False
-                break
-        else:
+        # A loaded package can have a valid file even after an earlier entry
+        # on the path transferred to the worker starts shadowing it.
+        root, spec = _first_warning_package(sys.path, fullname)
+        if spec is None or (shared and root not in base_dirs):
+            return False
+        if not shared and not _worker_starts_from_root(fullname, root, spec):
             return False
         for part in parts[1:]:
-            parent = sys.modules.get(fullname)
-            locations = spec.submodule_search_locations
-            if type(parent) is not ModuleType or type(locations) is not list or len(locations) != 1:
-                return False
-            namespace = vars(parent)
-            path = namespace.get("__path__")
-            if (type(path) is not list or len(path) != 1 or type(path[0]) is not str
-                    or path[0] != locations[0] or type(namespace.get("__file__")) is not str
-                    or namespace["__file__"] != spec.origin):
+            directory = _warning_package_dir(fullname, spec, ordinary=not shared)
+            if directory is None:
                 return False
             fullname += "." + part
-            spec = _warning_path_spec(locations[0], fullname)
+            spec = _warning_path_spec(directory, fullname)
             if spec is None:
                 return False
         return type(spec.loader) is loader_type and spec.origin == filename
@@ -417,21 +542,27 @@ def _shared_warning_file(name, filename, loader_type):
         return False
 
 
-def _installed_warning_module(module, name):
-    # A loaded plugin may have a genuine file and spec, yet be unreachable by
-    # name in a fresh worker. Inspect the installation without invoking import hooks.
+def _ordinary_warning_module(module, name, filename, loader_type):
     namespace = vars(module)
     spec, loader = namespace.get("__spec__"), namespace.get("__loader__")
-    if type(spec) is not ModuleSpec or type(loader) not in (SourceFileLoader, ExtensionFileLoader):
+    if (type(spec) is not ModuleSpec or type(loader) is not loader_type
+            or (loader_type is not SourceFileLoader and loader_type is not ExtensionFileLoader)):
         return False
-    filename = namespace.get("__file__")
     names = (namespace.get("__name__"), vars(spec).get("name"), vars(loader).get("name"))
     origins = (vars(spec).get("origin"), vars(loader).get("path"))
     return (vars(spec).get("loader") is loader and type(filename) is str
             and all(type(value) is str and value == name for value in names)
-            and all(type(value) is str and value == filename for value in origins)
-            and (_installed_warning_file(name, filename, type(loader) is ExtensionFileLoader)
-                 or _shared_warning_file(name, filename, type(loader))))
+            and all(type(value) is str and value == filename for value in origins))
+
+
+def _installed_warning_module(module, name):
+    # A loaded plugin may have a genuine file and spec, yet be unreachable by
+    # name in a fresh worker. Inspect the installation without invoking import hooks.
+    filename = vars(module).get("__file__")
+    loader_type = type(vars(module).get("__loader__"))
+    return (_ordinary_warning_module(module, name, filename, loader_type)
+            and (_installed_warning_file(name, filename, loader_type is ExtensionFileLoader)
+                 or _searched_warning_file(name, filename, loader_type)))
 
 
 def _portable_warning_class(category, by_value):

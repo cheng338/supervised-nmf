@@ -1,6 +1,6 @@
 # API reference
 
-This page describes version 0.6.4, including its solver-aware MU projection default. Per-observation MU
+This page describes version 0.6.5, including its solver-aware MU projection default. Per-observation MU
 projection was added as an option in 0.4.0; newly fitted MU models now select it
 through `mu_projection="auto"`. Version 0.3.3 introduced optional QR
 projection and MU numerical recovery. Optional KNN SD
@@ -472,7 +472,7 @@ represent even when the updated coordinate is representable. The projection
 checks for this loss with scikit-learn 1.9.0 and 1.9.1 and recovers the
 coordinate when needed. Versions 1.6.1, 1.7.0–1.7.2 and 1.8.0 were also
 qualified for this check before the package minimum rose to 1.9.0.
-On versions outside this list, ordinary batch projection delegates to the
+On versions other than 1.9.0 and 1.9.1, ordinary batch projection delegates to the
 fitted estimator's transform.
 Rowwise projection still solves each observation independently, with the
 additional denominator check disabled. If you replace `numpy.dot`
@@ -747,6 +747,26 @@ convergence. Custom estimators with their own diagnostic contract retain their
 existing handling. Direct prediction methods keep their usual return values,
 warning forwarding and exception behavior.
 
+Evaluation recognizes the estimator's stock transform when a custom predictor
+saves it, assigns another fitted classifier's bound `transform`, then calls
+the saved method. When a custom predictor calls the stock transform through
+a descriptor or borrowed wrapper, the wrapper must assign the corresponding
+`last_transform_*` attributes on the evaluated estimator to publish its own
+diagnostics for that call. Reassigning the same value counts. A change confined
+to a private backing field is invisible to this observer.
+
+When an override returns the first inherited prediction after a second one
+fails while looking up the transform, projecting the data or calling the head,
+evaluation retains the stock diagnostics or ordinary stored custom fields
+from the first completed prediction. It makes a shallow copy of plain
+lists, dictionaries and NumPy arrays in those fields. If any diagnostic uses a
+property or the estimator customizes attribute lookup, evaluation reads the
+custom fields together at report time, so they can reflect later work.
+A propagated error retains the diagnostics available for the failing attempt.
+If the override runs its own classification head or chooses among several
+successful results, evaluation can only report the projection calls and
+diagnostic assignments it observes.
+
 When a call needs to capture process-wide Python warnings or set native thread
 limits, it takes ownership of that shared state until it has restored the
 limits or finished forwarding the warnings. If another Python thread needs
@@ -797,15 +817,33 @@ tree is large.
 
 A virtual environment created with
 `--system-site-packages` can use warning classes from its base installation
-when standard imports resolve to the same installed files. A package earlier
-on the search path can prevent that match. This check assumes a stable import
-environment. Existing workers can retain earlier imports after a change to
-the search path or installed packages. Automatic process selection uses
-Loky's default serializer. A custom reducer for the tree or its numerical data,
+when standard imports resolve to the same installed files. With ordinary
+Python startup, NumPy and SciPy warning classes can also come from an
+absolute directory on `PYTHONPATH`, or from the enabled user site of a
+base interpreter. The check requires absolute `PYTHONPATH` entries and
+compares the caller's import path with the standard worker startup path.
+When those entries do not establish the numerical package locations, the
+first check can start a short Python process with site initialization disabled
+to read the interpreter's configured search path. An earlier `.pth` file
+can make a location ambiguous. Use the one-worker configuration below if
+your numerical packages come solely from a virtual environment's user site.
+A mixed installation can also require one worker, for example when SciPy is
+on `PYTHONPATH` and NumPy is available only in the virtual environment's
+shared base. Keep the installation and import path stable while reusing
+workers, since existing workers can retain earlier imports.
+
+Automatic process selection uses Loky's default serializer.
+A custom reducer for the tree or its numerical data,
 an empty warning-filter list, a warning category from a locally loaded plugin,
 a warning-filter regex with ambiguous set syntax, or memory-mapped fitted
 arrays can require the one-worker configuration below.
 Explicit backend and shared-memory choices govern which queries can run safely.
+
+On interpreters with process-wide warning filters, automatic Loky selection
+for a stock KNN tree requires `np.geterrcall()` to return `None`. If you have
+registered a NumPy floating-point error handler, you can keep it installed and
+use the one-worker configuration below, even when NumPy’s error modes are at
+their defaults.
 
 To retry a stock KNN, set `n_jobs=1` on its fitted head. For calibration,
 set it on the supplied KNN estimator or pipeline step and check any `n_jobs`
@@ -915,7 +953,9 @@ including screening, factorization and the classification head, then returns
 projected training coordinates. Standard SPA models reuse an independent copy
 of the NNLS coordinates already computed during fit, avoiding a second projection.
 CD/MU and custom subclasses or transform overrides retain the fit-then-transform
-path. Labels are required. The returned array contains projected,
+path. If `fit` replaces the transform or returns a different estimator,
+`fit_transform` calls the transform on the estimator returned by `fit`.
+Labels are required. The returned array contains projected,
 unscaled NMF coordinates; it can differ from `training_coordinates_` when a
 CD/MU head was trained on factorization coordinates.
 
@@ -953,11 +993,11 @@ Tags do not replace these checks or change fitting, projection or prediction.
 
 `NMFClassifier` and `BinaryScreening` require exactly two classes, with at least
 two training observations per class. After array and shape validation, negative
-feature values are rejected before target-type and class-count checks. When
-negative features and multiclass labels occur together, the negative-input
-error takes precedence. Generic scikit-learn checks can supply this combination
-while expecting a target error; multiclass rejection is tested separately with
-nonnegative features.
+feature values produce a negative-input error. If the target also contains
+more than two recognizable classes, the same error reports both problems.
+This additional diagnosis covers ordinary integer, integral floating-point and
+text labels. If identifying the classes would require comparing custom label
+objects, the message reports the negative features alone.
 
 The tags do not imply that every generic estimator check passes; the standalone
 SPA coordinate convention below still applies.
@@ -2426,8 +2466,79 @@ as JSON `null`. Loading does not synthesize missing legacy fitted fields. These 
 are available in diagnostic dictionaries, including failed evaluation and
 calibration records. The text summary shows the fitted threshold label and
 cutoff when both are available and the active threshold targets a different
-class from the reported evaluation positive class. Policy extraction
-from arbitrary outer pipelines is outside this direct-estimator reporting scope.
+class from the reported evaluation positive class.
+
+Held-out evaluation recognizes standard scikit-learn pipelines and refitted
+grid and randomized searches that delegate to a fitted `NMFClassifier`.
+For the supported steps below, fit convergence and classifier iterations
+describe that fitted model. A model that reached its iteration
+limit with a convergence warning keeps its provisional status when evaluated
+through the search. Predictions and scores use the supplied wrapper's public
+methods.
+
+For a pipeline with only a final estimator or ordinary identity steps, and
+for a search around such a pipeline or the NMF itself, feature indices refer
+to the evaluation input. This includes a stock `FunctionTransformer()` under
+default, pandas, or Polars output. It also includes
+`FunctionTransformer(feature_names_out="one-to-one")` under default output.
+A transformer's local output setting takes precedence over the global one.
+A refitted search uses its winning transformer's settings for this distinction.
+
+With default output, the report includes diagnostics from the latest projection
+during that call. A plain `FunctionTransformer()` can warn when pandas or
+Polars output is requested. An identity transformer can also invoke user code
+when it reads the columns of a caller-provided named table. In either case,
+the report retains fitted convergence, classifier iterations and feature
+selection, and omits call-local projection details. The NMF fit times describe its own fit and
+exclude the search's cross-validation time. For supported preprocessing
+steps such as ordinary scaling, median imputation, PCA, a column selection,
+or a fitted `BinaryScreening` step, `diagnostics["n_features_in"]` describes
+the wrapper's input when available. Grouping supported steps inside a
+standard preprocessing `Pipeline` preserves this reporting behavior.
+A leading `BinaryScreening` step named
+`screen` also reports its selection in the original columns.
+Read the NMF's selected indices and fit times from
+`diagnostics["final_estimator"]`; the indices refer to the columns that
+reached the NMF. In this case the report omits call-local projection fields
+because a preprocessor can also call the fitted model.
+
+A refitted search checks the original template's scikit-learn tags, then
+predicts with its winning estimator. For example, a search can start with
+`FunctionTransformer(validate=True)` or `FunctionTransformer(func=np.log1p)`
+and select `FunctionTransformer()`. Its report then uses the winning identity
+step's feature coordinates and the fitted classifier's convergence flag and
+iteration count. A standard pipeline can also replace a logistic-regression
+head, `None`, or `"passthrough"` with a fitted NMF.
+
+Some templates run user code while scikit-learn reads their tags. After
+successful public predictions through a supported winning pipeline, the
+report can still describe the stored NMF fit under
+`diagnostics["refitted_estimator"]`. Its feature indices refer to the NMF's
+own input. A recorded fit failure to converge makes the result
+`provisional_nonconvergence`. This fit record does not identify which model
+a callback used inside a public call. The report omits call-local projection
+details on this path.
+
+On this stored-fit reporting path, the raw selection counts and indices for a
+leading fitted screen describe its stored mask at the boundaries of the public
+prediction calls.
+When the evaluator reports these fields, it includes
+`diagnostics["raw_selection_scope"] = "stored_at_public_call_boundaries"`.
+A callback can select different columns and restore the stored mask before
+returning. In that case the reported indices describe the restored mask, and
+the columns used for that prediction cannot be inferred from the report.
+If an observation finds a replacement screen, a different mask, or a new
+column-changing step before the screen, the evaluator omits those raw fields
+and their scope label. A stable terminal NMF still supplies its own fit record
+in its own feature coordinates.
+
+On this stored-fit reporting path, if the winner changes across the observed public calls, the report
+keeps their predictions and metrics, marks the result
+`provisional_refit_changed`, and omits the single-model fit record.
+A tag hook that raises before delegation produces a failed evaluation
+with the public error. After such a failure, the report can omit an input
+width that would require running a user-defined property. For unsupported fitted preprocessing or overridden
+prediction methods, evaluation uses the outer estimator's diagnostics.
 
 ### Prediction policies during evaluation
 

@@ -3,6 +3,7 @@
 from copy import deepcopy
 from hashlib import sha256
 import json
+import re
 import sys
 import warnings
 
@@ -106,6 +107,11 @@ def test_fold_cache_can_differ_from_search_cache(tmp_path, mode):
     x = np.arange(8)[:, None]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
+        # The reference fits deliberately change the cache dtype. Calibration records its own warnings.
+        warnings.filterwarnings(
+            "ignore", category=DeprecationWarning, module=rf"{re.escape(__name__)}\Z",
+            message=r"^Setting the dtype on a NumPy array has been deprecated in NumPy 2\.5\.(?:\n|$)",
+        )
         y = _truth(mode, 1)
         model = CacheChangingClassifier(mode).fit(x, y)
         matrix = confusion_matrix(y, model.predict(x))

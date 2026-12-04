@@ -44,7 +44,7 @@ from threadpoolctl import threadpool_info, threadpool_limits
 
 from ._completed_reuse import _ReuseUnavailable, _quiet_record
 from ._concurrency import ConcurrentOperationError, shared_state_guard, warning_state_guard
-from .classifier import NMFClassifier, _capture_projection
+from .classifier import NMFClassifier, _ProjectionCapture
 
 _STUDY_LABEL_CONVERSION = NMFClassifier._labels_from_probabilities
 from ._calibration import _validate_scoring, _score_predictions, _score_fields
@@ -636,9 +636,11 @@ def _stored_training_representation(fitted, kind):
         f"for the {kind} layout ({detail}).") from cause
 
 
-def _validation_representation(fitted, kind, X):
+def _validation_representation(fitted, kind, X, capture=None):
     if kind == "nmf":
-        coordinates = fitted.transform(X)
+        transform = fitted.transform
+        with capture.transform_scope(transform) if capture is not None else nullcontext():
+            coordinates = transform(X)
         if type(fitted.classifier_) is Pipeline:
             return fitted.classifier_[:-1].transform(coordinates)
         return coordinates
@@ -1098,9 +1100,9 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
                 failure_stage = "projection"
                 start = time.perf_counter()
                 try:
-                    with _capture_projection(fitted) as projection:
-                        validation_coordinates = _validation_representation(
-                            fitted, kind, _named_matrix(X[validation], names))
+                    projection = _ProjectionCapture(fitted)
+                    validation_coordinates = _validation_representation(
+                        fitted, kind, _named_matrix(X[validation], names), projection)
                 finally:
                     record["projection_seconds"] = time.perf_counter() - start
                 validation_values = (_index_query_values(validation_coordinates)

@@ -3,9 +3,10 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy, deepcopy
+from inspect import getattr_static
 from numbers import Integral, Real
 from operator import index
-from types import FunctionType, MethodType
+from types import FunctionType, GetSetDescriptorType, MethodType, SimpleNamespace
 import time
 import warnings
 
@@ -40,6 +41,10 @@ from .screening import BinaryScreening, _binary_data, _clear_fitted_attributes, 
 
 
 _projection_record = ContextVar("supervised_nmf_projection_record", default=None)
+_NO_COMPLETED_PROJECTION = object()
+_PUBLIC_PROJECTION_FIELDS = frozenset((
+    "last_transform_converged_", "last_transform_warnings_", "last_transform_seconds_", "last_transform_error_",
+))
 
 
 class _ProjectionSettings(dict):
@@ -57,32 +62,191 @@ def _project_coordinates(project, decomposition, X, counts):
     return project(decomposition, X)
 
 
-def _uses_projection_diagnostics(estimator):
-    """Leave custom transform implementations on their own diagnostic contract."""
-    return (isinstance(estimator, NMFClassifier)
-            and getattr(getattr(estimator, "transform", None), "__func__", None)
-            is NMFClassifier.transform)
+def _is_own_transform(estimator, transform):
+    return (type(transform) is MethodType and transform.__self__ is estimator
+            and transform.__func__ is _CLASSIFIER_TRANSFORM)
 
 
-@contextmanager
-def _capture_projection(estimator):
-    """Collect a standard estimator's projection evidence for one invocation.
+def _transform_for_prediction(estimator, transform, X):
+    coordinates = transform(X)
+    if not _is_own_transform(estimator, transform):
+        # Standard transform already checks saved labels after X validation.
+        estimator._validate_fitted_labels()
+    return coordinates
 
-    The record belongs to the caller, never the fitted estimator. Context-local
-    storage preserves ordinary method delegation and nested call isolation; it
-    does not make Python warning capture or native thread controls thread-safe.
-    """
-    if not _uses_projection_diagnostics(estimator):
-        yield None
-        return
-    record = dict(last_transform_performed=False, last_transform_converged=None,
-                  last_transform_warnings=(), last_transform_error=None,
-                  last_transform_seconds=0.0)
-    token = _projection_record.set((estimator, record))
-    try:
-        yield record
-    finally:
-        _projection_record.reset(token)
+
+def _has_own_transform(estimator):
+    """Recognize the stock transform without invoking a replacement descriptor."""
+    # A fitted-only descriptor must not be evaluated before fit.
+    raw = getattr_static(estimator, "transform", None)
+    if raw is _CLASSIFIER_TRANSFORM:
+        return "transform" not in vars(estimator)
+    return _is_own_transform(estimator, raw)
+
+
+class _PublicProjectionRecord(dict):
+    """A saved custom report retains the public convergence flag's truth semantics."""
+
+
+def _snapshot_public_projection(estimator):
+    # A custom getter can choose both its value and when it is observable.
+    # Retain its ordinary live-report path instead of calling it at the head.
+    cls = type(estimator)
+    if (_qr_raw_class_attribute(cls, "__getattribute__") is not object.__getattribute__
+            or _qr_raw_class_attribute(cls, "__getattr__") is not None
+            or type(_qr_raw_class_attribute(cls, "__dict__")) is not GetSetDescriptorType):
+        return None
+    snapshot = _PublicProjectionRecord()
+    missing = object()
+    for name in _PUBLIC_PROJECTION_FIELDS:
+        value = getattr_static(estimator, name, missing)
+        if value is missing:
+            continue
+        if getattr_static(type(value), "__get__", None) is not None:
+            return None
+        # Keep later in-place edits to an ordinary warning list or array
+        # from changing a completed report. Avoid custom copy hooks.
+        if type(value) is list or type(value) is dict or type(value) is np.ndarray:
+            value = value.copy()
+        snapshot[name[:-1]] = value
+    return snapshot
+
+
+class _ProjectionCapture:
+    """Collect projection evidence separately for each requested method call."""
+
+    def __init__(self, estimator):
+        self.estimator = estimator
+        self.record = None
+        self.last_completed = _NO_COMPLETED_PROJECTION
+        self._selected = False
+        self._direct_wrapper = False
+        self._completed_attempt = False
+        self._published_before = False
+        self.public_diagnostics_written = False
+
+    def _use_stock(self, stock):
+        if not stock:
+            self.record = None
+        elif self.record is None:
+            self.record = dict(last_transform_performed=False, last_transform_converged=None,
+                               last_transform_warnings=(), last_transform_error=None,
+                               last_transform_seconds=0.0)
+
+    def _begin_attempt(self):
+        self._selected = True
+        self._direct_wrapper = False
+        self._completed_attempt = False
+        self._published_before = self.public_diagnostics_written
+        self.public_diagnostics_written = False
+
+    def resolve_transform(self):
+        # A getter can run unrelated predictions before returning or raising.
+        # Its work cannot complete the prediction that requested the callable.
+        token = _projection_record.set(None)
+        try:
+            return self.estimator.transform
+        except Exception:
+            self._begin_attempt()
+            self.record = None
+            raise
+        finally:
+            _projection_record.reset(token)
+
+    @contextmanager
+    def transform_scope(self, transform):
+        # Prediction overrides can replace the method after capture starts.
+        self._begin_attempt()
+        self._use_stock(_is_own_transform(self.estimator, transform))
+        with self.scope(single_transform=True):
+            yield
+
+    def direct_transform_record(self):
+        # The stock implementation is executing on this recipient. A saved
+        # method can still do so after a donor is installed. A forwarding
+        # descriptor has already run and must not be resolved a second time.
+        raw = getattr_static(self.estimator, "transform", None)
+        foreign_method = type(raw) is MethodType and raw.__self__ is not self.estimator
+        if type(raw) in (MethodType, staticmethod, classmethod):
+            raw = raw.__func__
+        # An ordinary custom transform can enter here through super() and
+        # supply its own public diagnostics after the stock work returns.
+        self._begin_attempt()
+        self._direct_wrapper = foreign_method or (
+            type(raw) is not FunctionType and getattr_static(type(raw), "__get__", None) is not None
+            and getattr_static(type(self.estimator), "transform", None) is raw)
+        self._use_stock(raw is _CLASSIFIER_TRANSFORM or self._direct_wrapper or not callable(raw))
+        return self.record
+
+    def complete(self):
+        self._completed_attempt = True
+        if self.record is None or (self._direct_wrapper and self._published_before):
+            self.last_completed = _snapshot_public_projection(self.estimator)
+        else:
+            self.last_completed = self.record
+
+    def foreign_transform_failed(self):
+        # A qualifier can publish fields and then call a donor. Its failure
+        # starts a distinct attempt even though the recipient did not project.
+        if self._direct_wrapper and self.public_diagnostics_written:
+            self._begin_attempt()
+            self.record = None
+
+    def reported_record(self):
+        # A fit-only report has no prediction dispatch to observe.
+        if not self._selected and isinstance(self.estimator, NMFClassifier):
+            self._selected = True
+            self._use_stock(_is_own_transform(self.estimator, getattr(self.estimator, "transform", None)))
+        # A descriptor or borrowed method may wrap the recipient's stock call
+        # and publish a custom qualification around it.
+        if self._direct_wrapper and (self._published_before or self.public_diagnostics_written):
+            return None
+        return self.record
+
+    @contextmanager
+    def scope(self, *, single_transform=False):
+        if not isinstance(self.estimator, NMFClassifier):
+            yield None
+            return
+        observer = None if single_transform and self.record is None else self
+        binding = SimpleNamespace(capture=observer, single_transform=single_transform)
+        token = _projection_record.set(binding)
+        try:
+            yield self.record
+        finally:
+            # A saved copy of the context must not acquire the report later.
+            binding.capture = None
+            _projection_record.reset(token)
+
+    def call(self, method, X):
+        if not isinstance(self.estimator, NMFClassifier):
+            return method(X)
+        self._selected = False
+        self.record = None
+        self._direct_wrapper = self._completed_attempt = False
+        self._published_before = self.public_diagnostics_written = False
+        with self.scope():
+            self.last_completed = _NO_COMPLETED_PROJECTION
+            try:
+                result = method(X)
+            finally:
+                if not self._selected:
+                    # No recipient projection or stock prediction dispatch.
+                    # The custom predictor may already have read a descriptor.
+                    self._selected = True
+                    self._use_stock(_has_own_transform(self.estimator))
+            # An override can return a saved result after a later transform
+            # or head failed. Propagated errors retain the active attempt.
+            if not self._completed_attempt and self.last_completed is not _NO_COMPLETED_PROJECTION:
+                self.record = self.last_completed
+                self._direct_wrapper = False
+            return result
+
+
+def _capture_projection(estimator, *, single_transform=False):
+    capture = _ProjectionCapture(estimator)
+    capture.reported_record()
+    return capture.scope(single_transform=single_transform)
 
 
 def _record_warnings(operation, *, diagnostics=None):
@@ -125,12 +289,35 @@ def _head_supports(method):
     return check
 
 
-def _head_query_scope(head):
+_FITTED_HEAD = object()
+
+
+def _head_guard(estimator, head):
+    if head is _FITTED_HEAD:
+        head = estimator.classifier_
     # sklearn validates dense inputs inside a warning context. Brute-force
     # neighbor reductions also set BLAS limits inside the query.
-    if knn_may_set_native_limits(head):
-        return shared_state_guard()
-    return warning_state_guard()
+    return shared_state_guard() if knn_may_set_native_limits(head) else warning_state_guard()
+
+
+@contextmanager
+def _head_without_projection_capture(estimator, head, capture):
+    token = _projection_record.set(None)
+    try:
+        with _head_guard(estimator, head):
+            yield
+        # Only a completed head consumed these coordinates successfully.
+        if capture is not None and capture.estimator is estimator:
+            capture.complete()
+    finally:
+        _projection_record.reset(token)
+
+
+def _head_query_scope(estimator, head=_FITTED_HEAD):
+    binding = _projection_record.get()
+    if binding is None:
+        return _head_guard(estimator, head)
+    return _head_without_projection_capture(estimator, head, binding.capture)
 
 
 def _knn_probabilities_preserve_labels(head, coordinates, probabilities):
@@ -583,6 +770,16 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         self.projection_batch_size = projection_batch_size
         self.projection_native_threads = projection_native_threads
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        # Observe ordinary diagnostic publications, including repeated writes
+        # of the same value. The capture is masked inside stock work and heads.
+        if type(name) is str and name in _PUBLIC_PROJECTION_FIELDS:
+            binding = _projection_record.get()
+            capture = binding.capture if binding is not None else None
+            if capture is not None and capture.estimator is self:
+                capture.public_diagnostics_written = True
+
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
         tags.input_tags.positive_only = True
@@ -602,7 +799,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         solvers, subclasses and overridden transform methods.
         """
         if (type(self) is not NMFClassifier or self.solver != "spa"
-                or getattr(self.transform, "__func__", None) is not NMFClassifier.transform):
+                or not _has_own_transform(self)):
             delegate = super().fit_transform
             if not fit_params and _stock_classifier_delegation(self, delegate):
                 scope = _ProjectionScope(self, {}, _CLASSIFIER_FIT, _CLASSIFIER_TRANSFORM)
@@ -612,13 +809,13 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         # the existing TypeError for missing labels or unsupported parameters.
         counts = {}
         inputs = (X,) if y is None else (X, y)
-        _with_projection_counts(counts, self, _CLASSIFIER_FIT, self.fit, *inputs, **fit_params)
-        if (type(self) is NMFClassifier
-                and getattr(self.transform, "__func__", None) is NMFClassifier.transform
+        fitted = _with_projection_counts(counts, self, _CLASSIFIER_FIT, self.fit, *inputs, **fit_params)
+        transform = fitted.transform
+        if (fitted is self and type(self) is NMFClassifier and _is_own_transform(self, transform)
                 and type(self.decomposition_) is FeatureSPA
                 and self.training_coordinates_mode_ == "transform"):
             return self.training_coordinates_.copy()
-        return _with_projection_counts(counts, self, _CLASSIFIER_TRANSFORM, self.transform, X)
+        return _with_projection_counts(counts, self, _CLASSIFIER_TRANSFORM, transform, X)
 
     def _fit_with_screening(self, X, y, selector):
         """Reuse a selector fitted on this training fold by the study runner.
@@ -878,14 +1075,28 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
 
     @_projection_operation
     def transform(self, X):
-        check_is_fitted(self, "classifier_")
-        active = _projection_record.get()
-        diagnostics = active[1] if active is not None and active[0] is self else None
-        if diagnostics is not None:
-            start = time.perf_counter()
-            diagnostics.update(last_transform_performed=True, last_transform_converged=False,
-                               last_transform_warnings=(), last_transform_error=None)
+        binding = _projection_record.get()
+        capture = binding.capture if binding is not None else None
+        diagnostics = token = None
+        if capture is not None and capture.estimator is self:
+            if binding.single_transform:
+                # Claim before fitted-state hooks; output-name callbacks can
+                # also run after this method returns.
+                binding.capture = None
+            token = _projection_record.set(None)
+        start = None
         try:
+            if token is not None:
+                diagnostics = capture.record if binding.single_transform else capture.direct_transform_record()
+            check_is_fitted(self, "classifier_")
+            if diagnostics is not None:
+                # Snapshot only when a later attempt would overwrite a
+                # transform completed in this same public method call.
+                if capture.last_completed is diagnostics:
+                    capture.last_completed = diagnostics.copy()
+                start = time.perf_counter()
+                diagnostics.update(last_transform_performed=True, last_transform_converged=False,
+                                   last_transform_warnings=(), last_transform_error=None)
             projection_settings = self._projection_settings()
             projection_counts = getattr(projection_settings, "counts", None)
             decomposition = self.decomposition_
@@ -923,19 +1134,25 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                 diagnostics=diagnostics)
             if diagnostics is not None:
                 diagnostics["last_transform_converged"] = not messages
+                if not binding.single_transform:
+                    capture.complete()
             return W
         except Exception as error:
-            if diagnostics is not None:
+            if start is not None:
                 diagnostics["last_transform_error"] = f"{type(error).__name__}: {error}"
+            elif capture is not None and capture.estimator is not self:
+                capture.foreign_transform_failed()
             raise
         finally:
-            if diagnostics is not None:
+            if token is not None:
+                _projection_record.reset(token)
+            if start is not None:
                 diagnostics["last_transform_seconds"] = time.perf_counter() - start
 
     def predict(self, X):
         check_is_fitted(self, "classifier_")
         coordinates = self._prediction_coordinates(X)
-        with _head_query_scope(self.classifier_):
+        with _head_query_scope(self):
             head, coordinates = self._head_input(coordinates)
             if self.decision_threshold_ is None:
                 return call_nmf_knn_head(head, coordinates, "predict")
@@ -952,12 +1169,15 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
             return accuracy_score(_label_values(y), _label_values(predicted), sample_weight=sample_weight)
 
     def _prediction_coordinates(self, X):
-        coordinates = self.transform(X)
-        if getattr(self.transform, "__func__", None) is not NMFClassifier.transform:
-            # Standard transform already checks saved labels after X validation.
-            # Preserve custom transform delegation while guarding its consumers.
-            self._validate_fitted_labels()
-        return coordinates
+        binding = _projection_record.get()
+        capture = binding.capture if binding is not None else None
+        if capture is not None and capture.estimator is self:
+            # The stock prediction consumes these coordinates. Capture the
+            # complete bound transform, including sklearn's output wrapping.
+            transform = capture.resolve_transform()
+            with capture.transform_scope(transform):
+                return _transform_for_prediction(self, transform, X)
+        return _transform_for_prediction(self, self.transform, X)
 
     def _head_input(self, coordinates):
         """Apply a fitted head scaler once, without changing the NMF map."""
@@ -977,7 +1197,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         check_is_fitted(self, "classifier_")
         head = self.classifier_
         coordinates = self._prediction_coordinates(X)
-        with _head_query_scope(head):
+        with _head_query_scope(self, head):
             return call_nmf_knn_head(head, coordinates, "predict_proba")
 
     @available_if(_head_supports("predict_proba"))
@@ -995,7 +1215,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         """
         check_is_fitted(self, "classifier_")
         coordinates = self._prediction_coordinates(X)
-        with _head_query_scope(self.classifier_):
+        with _head_query_scope(self):
             head, coordinates = self._head_input(coordinates)
             if type(head) is KNeighborsClassifier:
                 from ._neighbors import _head_query_input, _knn_needs_original, _native_knn_prediction_methods
@@ -1031,7 +1251,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         """Return genuine margins toward classes_[1], with one projection."""
         check_is_fitted(self, "classifier_")
         coordinates = self._prediction_coordinates(X)
-        with _head_query_scope(self.classifier_):
+        with _head_query_scope(self):
             head, coordinates = self._head_input(coordinates)
             check_knn_query(head)
             return head.decision_function(coordinates)
@@ -1047,7 +1267,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         """
         check_is_fitted(self, "classifier_")
         coordinates = self._prediction_coordinates(X)
-        with _head_query_scope(self.classifier_):
+        with _head_query_scope(self):
             head, coordinates = self._head_input(coordinates)
             check_knn_query(head)
             margins = head.decision_function(coordinates)

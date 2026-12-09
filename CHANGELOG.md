@@ -7,6 +7,31 @@ records retain their original scope.
 
 Release dates are GitHub publication dates in America/Indianapolis time.
 
+## 0.6.6 — Unreleased
+
+- Newly fitted `NMFClassifier` KNN heads use one worker by default. Set
+  `knn_n_jobs` when fitting to select a different count or to inherit a
+  Joblib setting. Previously fitted heads keep their saved worker count.
+- Extend warning protection through prediction method lookup and output
+  conversion. On Python 3.12, overlapping requests can still interfere with
+  warning delivery. The [release notes](docs/releases/release-0.6.6.md)
+  explain how to serialize requests or run independent CV folds with Loky.
+- Report when workers may have issued warnings during SPA projection or a
+  recognized BallTree query with a Python distance function. Calibration
+  retains the affected fold scores and excludes provisional candidates from
+  selection. Direct callers can inspect SPA dispatch with
+  `projection_warning_coverage()`.
+- Count rows that reach the iteration limit during rowwise MU projection.
+  Held-out evaluation and calibration can now detect a limit even when a
+  later projection converges or the caller misses the warning. New calibration
+  checkpoints record evidence for these decisions.
+- Report held-out projection convergence through supported preprocessing
+  pipelines when the evaluator can identify the prediction that supplied the
+  returned output. Evaluation reports also distinguish a call returning both
+  labels and scores from a verified shared preprocessing pass.
+- Include the available rank range and training dimensions in errors for an
+  invalid `n_components` in `NMFClassifier`.
+
 ## 0.6.5 — Unreleased
 
 - Report the fitted NMF classifier's convergence and iteration count through

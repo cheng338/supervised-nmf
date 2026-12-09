@@ -12,7 +12,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
-from inspect import signature
+from inspect import getattr_static, signature
 from itertools import chain, islice
 import json
 import math
@@ -44,14 +44,21 @@ from threadpoolctl import threadpool_info, threadpool_limits
 
 from ._completed_reuse import _ReuseUnavailable, _quiet_record
 from ._concurrency import ConcurrentOperationError, shared_state_guard, warning_state_guard
-from .classifier import NMFClassifier, _ProjectionCapture
+from .classifier import NMFClassifier, _ProjectionCapture, _nmf_rank_error
 
 _STUDY_LABEL_CONVERSION = NMFClassifier._labels_from_probabilities
-from ._calibration import _validate_scoring, _score_predictions, _score_fields
+from ._calibration import _validate_scoring, _score_label_values, _score_predictions, _score_fields
+from ._calibration_coverage import (
+    _KNN_WARNING_POLICY, _PROVISIONAL, coverage_state, fold_coverage_gap,
+    knn_fold_coverage, set_coverage_leader,
+)
+from ._calibration_report import _FIT_RECEIPT, _check_coverage_decision, _check_knn_fold_fields, _plain_spa_candidates
 from ._feature_names import _input_feature_names
 from ._identity import configuration_identity, implementation_sources
 from ._labels import _check_labeled_data, _label_values, _validate_class_labels
+from ._knn_execution import has_fitted_knn_jobs
 from ._neighbors import _KNNQueryReuse, _has_euclidean_metric, _is_integer_index
+from ._projection_coverage import projection_warning_coverage
 from ._search_diagnostics import screening_grid_diagnostics, mark_inactive_refinement
 from .decomposition import FeatureSPA
 from .screening import BinaryScreening
@@ -61,7 +68,7 @@ from .validation import (
 from .evaluation import (
     _check_transform_output,
     _diagnostics, _digest, _file_lock, _initialized_provenance, _jsonable, _nonconverged, _search_identity,
-    _named_matrix, _numeric_schema_estimator, _serial_timing_phase, _warning_records, provenance,
+    _named_matrix, _numeric_schema_estimator, _record_fitted_coverage, _serial_timing_phase, _warning_records, provenance,
     refinement_diagnostics, write_json,
 )
 
@@ -328,7 +335,7 @@ def _layout(estimator):
             raise TypeError("calibration_knn_grid requires classifier='knn'; use calibration_search for other classifiers.")
         return "nmf", "n_neighbors", {"weights", "classifier", "logistic_C", "logistic_max_iter",
                                        "logistic_tol", "logistic_class_weight",
-                                       "knn_normalization", "svm_C", "svm_max_iter",
+                                       "knn_normalization", "knn_n_jobs", "svm_C", "svm_max_iter",
                                        "svm_tol", "svm_class_weight",
                                        "decision_threshold", "positive_label"}
     if type(estimator) is KNeighborsClassifier:
@@ -786,12 +793,17 @@ def _fold_order_eligible(configured, kind):
         return False
 
 
-def _check_rank_feasibility(estimator, kind, n_train, n_features):
+def _check_rank_feasibility(estimator, kind, n_train, n_features, *, using_input_width=False):
     if kind == "nmf":
         rank = estimator.n_components
         if (isinstance(rank, (bool, np.bool_)) or not isinstance(rank, Integral)
                 or not 1 <= rank <= min(n_train, n_features)):
-            raise ValueError("n_components must be between 1 and min(training samples, selected features).")
+            before_screening = False
+            if using_input_width:
+                # Only an explicitly disabled screen establishes that every input is retained.
+                mode = estimator.screening
+                before_screening = not ((type(mode) is str or type(mode) is np.str_) and mode == "none")
+            raise _nmf_rank_error(rank, n_train, n_features, before_screening=before_screening)
     elif kind == "pipeline":
         steps = estimator.steps
         standard = ((len(steps) == 2 and type(steps[0][1]) is PCA)
@@ -983,10 +995,83 @@ def _unchanged_kd_coordinates(snapshot, coordinates):
         return False
 
 
+_PROJECTION_WARNING_POLICY = "observed-spa-dispatch-v1"
+_STUDY_PHASES = ("training", "validation")
+
+
+def _merged_phase_state(shared, head):
+    for state in ("incomplete", "unknown", "no_handoff_observed"):
+        if state in (shared, head):
+            return state
+    return "not_run"
+
+
+@contextmanager
+def _observe_study_phase(states, phase):
+    with projection_warning_coverage() as receipt:
+        try:
+            yield
+        finally:
+            states[phase] = _merged_phase_state(states[phase], coverage_state(receipt))
+
+
+def _include_shared_knn_coverage(row, shared):
+    if shared.get("knn_worker_warning_coverage") == "potentially_incomplete":
+        row["knn_worker_warning_coverage"] = "potentially_incomplete"
+        row.pop("knn_worker_warning_attribution", None)
+    elif "knn_worker_warning_attribution" in shared and "knn_worker_warning_coverage" not in row:
+        row["knn_worker_warning_attribution"] = shared["knn_worker_warning_attribution"]
+
+
+def _qualify_shared_fold(record):
+    shared = record["projection_warning_coverage"]
+    if record["status"] == "valid" and fold_coverage_gap(record):
+        record["status"] = _PROVISIONAL
+    for head in record["neighbors"].values():
+        states = head["projection_warning_coverage"]
+        for phase in _STUDY_PHASES:
+            states[phase] = _merged_phase_state(shared[phase], states[phase])
+        if head["status"] == "valid" and (fold_coverage_gap(head) or fold_coverage_gap(record)):
+            head["status"] = _PROVISIONAL
+
+
+def _check_shared_fold_coverage(record, plain_spa, plain_inputs, training_size, kind):
+    _check_coverage_decision(record, _STUDY_PHASES, plain_spa=plain_spa, stable_diagnostics=plain_inputs,
+                             knn_validation=kind in ("nmf", "pipeline"))
+    # Heads share the fitted representation. Its snapshot identifies an
+    # unknown receipt inherited from an older cache.
+    owner = {_FIT_RECEIPT: record[_FIT_RECEIPT]} if _FIT_RECEIPT in record else {}
+    shared = record["projection_warning_coverage"]
+    for key, head in record["neighbors"].items():
+        if record["status"] in ("failed", "nonconverged") and head["status"] != record["status"]:
+            raise ValueError("Saved neighbor status disagrees with its shared representation failure.")
+        entered = head.get("neighbor_prediction_started")
+        if type(entered) is not bool or (entered and int(key) > training_size):
+            raise ValueError("Invalid saved neighbor prediction entry.")
+        if record["status"] in ("failed", "nonconverged") and entered:
+            raise ValueError("A neighbor prediction cannot precede a successful representation.")
+        if (head["status"] in ("valid", _PROVISIONAL) or "score" in head) and not entered:
+            raise ValueError("A completed neighbor prediction lacks its entry observation.")
+        if _FIT_RECEIPT in head:
+            raise ValueError("Saved neighbor coverage must use the shared fitted representation.")
+        local = head | owner
+        # Check the head's own observation before stronger shared evidence
+        # can replace it in the published candidate row.
+        _check_knn_fold_fields(head, entered)
+        if entered or record["status"] in ("failed", "nonconverged"):
+            _include_shared_knn_coverage(local, record)
+        _check_coverage_decision(local, _STUDY_PHASES, knn_validation=entered or kind in ("nmf", "pipeline"))
+        states = head["projection_warning_coverage"]
+        if any(_merged_phase_state(shared[phase], states[phase]) != states[phase] for phase in _STUDY_PHASES):
+            raise ValueError("Saved neighbor coverage omits shared representation work.")
+
+
 def _fit_neighbor_heads(knn_template, head_training_input, training_labels, neighbors, n_train, record):
     models, fit_warnings = {}, {}
     for neighbors_count in neighbors:
-        result = {"n_neighbors": neighbors_count, "fit_seconds": 0.0, "prediction_seconds": 0.0}
+        states = dict.fromkeys(_STUDY_PHASES, "not_run")
+        result = {"n_neighbors": neighbors_count, "fit_seconds": 0.0, "prediction_seconds": 0.0,
+                  "projection_warning_coverage": states, "neighbor_prediction_started": False}
         with warning_state_guard(), warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             try:
@@ -995,7 +1080,8 @@ def _fit_neighbor_heads(knn_template, head_training_input, training_labels, neig
                     raise ValueError("n_neighbors exceeds the number of observations in this training fold.")
                 start = time.perf_counter()
                 try:
-                    classifier.fit(head_training_input, training_labels)
+                    with _observe_study_phase(states, "training"):
+                        classifier.fit(head_training_input, training_labels)
                 finally:
                     result["fit_seconds"] = time.perf_counter() - start
                 models[neighbors_count] = classifier
@@ -1015,6 +1101,7 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
     fitted = None
     projection = None
     caught = []
+    phase_states = record["projection_warning_coverage"] = dict.fromkeys(_STUDY_PHASES, "not_run")
     record.update(representation_fit_seconds=0.0, projection_seconds=0.0,
                   representation_fit_performed=False, neighbors={},
                   neighbor_reuse_setup_seconds=0.0, neighbor_query_seconds=0.0,
@@ -1050,7 +1137,8 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
                 # their ordinary fit: the input dimension may legitimately change.
                 if kind == "nmf" or selected is not None or (kind == "pipeline" and len(fitted.steps) == 2):
                     _check_rank_feasibility(fitted, kind, len(train),
-                                            selected.n_features_selected_ if selected is not None else X.shape[1])
+                                            selected.n_features_selected_ if selected is not None else X.shape[1],
+                                            using_input_width=selected is None)
                 names = (_feature_names if _feature_names is not None and kind == "pipeline"
                          and _numeric_schema_estimator(fitted) else None)
                 if selected is not None and kind == "pipeline":
@@ -1064,16 +1152,18 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
                 record["representation_fit_performed"] = True
                 start = time.perf_counter()
                 try:
-                    training_labels = y[train]
-                    if selected is not None and kind == "nmf":
-                        fitted._fit_with_screening(X[train], training_labels, selected)
-                    elif kind == "pipeline":
-                        adopted_index = _fit_pipeline_for_shared_knn(
-                            fitted, _named_matrix(X[train], names), training_labels)
-                    else:
-                        fitted.fit(_named_matrix(X[train], names), training_labels)
+                    with _observe_study_phase(phase_states, "training"):
+                        training_labels = y[train]
+                        if selected is not None and kind == "nmf":
+                            fitted._fit_with_screening(X[train], training_labels, selected)
+                        elif kind == "pipeline":
+                            adopted_index = _fit_pipeline_for_shared_knn(
+                                fitted, _named_matrix(X[train], names), training_labels)
+                        else:
+                            fitted.fit(_named_matrix(X[train], names), training_labels)
                 finally:
                     record["representation_fit_seconds"] = time.perf_counter() - start
+                _record_fitted_coverage(record, fitted)
                 training_coordinates, knn_template = _stored_training_representation(fitted, kind)
                 head_training_input = training_coordinates
                 if kind == "pipeline" and adopted_index:
@@ -1100,9 +1190,11 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
                 failure_stage = "projection"
                 start = time.perf_counter()
                 try:
-                    projection = _ProjectionCapture(fitted)
-                    validation_coordinates = _validation_representation(
-                        fitted, kind, _named_matrix(X[validation], names), projection)
+                    with (_observe_study_phase(phase_states, "validation"),
+                          knn_fold_coverage(record) if kind in ("nmf", "pipeline") else nullcontext()):
+                        projection = _ProjectionCapture(fitted)
+                        validation_coordinates = _validation_representation(
+                            fitted, kind, _named_matrix(X[validation], names), projection)
                 finally:
                     record["projection_seconds"] = time.perf_counter() - start
                 validation_values = (_index_query_values(validation_coordinates)
@@ -1137,19 +1229,30 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
                     result[field] = record[field]
                 else:
                     result.pop(field, None)
+        _qualify_shared_fold(record)
         return
+    fitted_jobs = vars(fitted).get("knn_n_jobs_") if kind == "nmf" else None
     if kind != "pipeline":
         models, fit_warnings = _fit_neighbor_heads(
             knn_template, head_training_input, y[train], neighbors, len(train), record)
+        if has_fitted_knn_jobs(knn_template, fitted_jobs):
+            # Cloning drops the original head's private execution marker.
+            for model in models.values():
+                jobs = vars(model).get("n_jobs")
+                if type(model) is KNeighborsClassifier and type(jobs) is int and jobs == fitted_jobs:
+                    model._snmf_knn_n_jobs = fitted_jobs
     start = time.perf_counter()
     # This loop owns all head calls and keeps one policy/threshold per fold.
-    # Generic private-adapter callers retain the original full-query behavior.
+    # A decision getter can run a projection or raise. Plan ahead only when
+    # reading the fitted settings cannot invoke such a getter.
     study_calls = None
     if (models and len(train) in models and type(scoring) is str
             and (kind != "nmf" or (type(fitted) is NMFClassifier
-                 and "_labels_from_probabilities" not in fitted.__dict__
-                 and getattr(fitted._labels_from_probabilities, "__func__", None)
-                     is _STUDY_LABEL_CONVERSION))):
+                 and NMFClassifier.__getattribute__ is object.__getattribute__
+                 and "_labels_from_probabilities" not in vars(fitted)
+                 and getattr_static(fitted, "_labels_from_probabilities") is _STUDY_LABEL_CONVERSION
+                 and all(key in vars(fitted) and getattr_static(NMFClassifier, key, None) is None
+                         for key in ("decision_threshold_", "positive_class_index_"))))):
         study_threshold = fitted.decision_threshold_ if kind == "nmf" else None
         study_positive_index = fitted.positive_class_index_ if study_threshold is not None else None
         study_calls = tuple((value, study_threshold is not None, study_threshold, study_positive_index)
@@ -1164,7 +1267,8 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
     del snapshot
     reuse = _KNNQueryReuse(models, validation_coordinates, _study_call_contract=study_calls,
                            _head_fit_input=verified_input, _query_values=validation_values,
-                           _native_input_validation=native_input_validation, _nmf_head=kind == "nmf")
+                           _native_input_validation=native_input_validation, _nmf_head=kind == "nmf",
+                           _nmf_knn_jobs=fitted_jobs)
     record["neighbor_reuse_setup_seconds"] += time.perf_counter() - start
     for neighbors_count, classifier in models.items():
         result = record["neighbors"][str(neighbors_count)]
@@ -1172,23 +1276,35 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
         with warning_state_guard(), warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             try:
-                threshold = fitted.decision_threshold_ if kind == "nmf" else None
-                positive_index = fitted.positive_class_index_ if threshold is not None else None
-                before_shared = reuse.query_seconds
-                start = time.perf_counter()
-                try:
-                    predictions, metadata, shared_warnings = reuse.predict(
-                        neighbors_count, probabilities=threshold is not None,
-                        decision_threshold=threshold, positive_index=positive_index)
-                    result["neighbor_query_reuse"] = metadata
-                    if threshold is not None:
-                        predictions = fitted._labels_from_probabilities(predictions)
-                finally:
-                    # Shared queries are charged once at fold level, not to the
-                    # first k visited or repeatedly to each candidate.
-                    result["prediction_seconds"] = max(
-                        0.0, time.perf_counter() - start - (reuse.query_seconds - before_shared))
-                score = _score_predictions(scoring, y[validation], predictions)
+                with (_observe_study_phase(result["projection_warning_coverage"], "validation"),
+                      knn_fold_coverage(result)):
+                    result["neighbor_prediction_started"] = True
+                    threshold = fitted.decision_threshold_ if kind == "nmf" else None
+                    positive_index = fitted.positive_class_index_ if threshold is not None else None
+                    before_shared = reuse.query_seconds
+                    start = time.perf_counter()
+                    try:
+                        predictions, metadata, shared_warnings = reuse.predict(
+                            neighbors_count, probabilities=threshold is not None,
+                            decision_threshold=threshold, positive_index=positive_index)
+                        result["neighbor_query_reuse"] = metadata
+                        if threshold is not None:
+                            predictions = fitted._labels_from_probabilities(predictions)
+                    finally:
+                        # Shared queries are charged once at fold level.
+                        result["prediction_seconds"] = max(
+                            0.0, time.perf_counter() - start - (reuse.query_seconds - before_shared))
+                truth = y[validation]
+                if type(predictions) is np.ndarray:
+                    score = _score_predictions(scoring, truth, predictions)
+                else:
+                    # A custom head can return labels that project on conversion.
+                    # Observe the producer once and close its receipt before
+                    # selecting or running the scoring metric.
+                    with (_observe_study_phase(result["projection_warning_coverage"], "validation"),
+                          knn_fold_coverage(result)):
+                        labels = _validate_class_labels(predictions)
+                    score = _score_label_values(scoring, _label_values(truth), _label_values(labels))
                 all_warnings = fit_warnings[neighbors_count] + list(caught) + shared_warnings
                 result.update(status="nonconverged" if _nonconverged(classifier, all_warnings) else "valid",
                               **_score_fields(scoring, score))
@@ -1199,6 +1315,7 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
         result["warnings"] = _warning_records(fit_warnings[neighbors_count] + list(caught) + shared_warnings)
     record["neighbor_query_seconds"] = reuse.query_seconds
     record["neighbor_queries"] = reuse.query_records()
+    _qualify_shared_fold(record)
 
 
 def calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=1,
@@ -1466,6 +1583,8 @@ def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=
     folds = build_cv_folds(X, y, cv=cv, seed=seed, groups=groups, folds=folds)
     runtime = _runtime_identity(estimator, threads, candidates, _environment=_reuse_environment)
     identity = _jsonable({"schema_version": 4, "method": "explicit_grid_shared_knn_representation",
+                         "projection_warning_policy": _PROJECTION_WARNING_POLICY,
+                         "knn_warning_policy": _KNN_WARNING_POLICY,
                          "calibration": _search_identity(estimator, candidates, X, original_y, cv, seed, threads,
                                                          refit=False, groups=groups, folds=folds, data_ids=data_ids,
                                                          scoring=scoring, _environment=_reuse_environment,
@@ -1476,6 +1595,12 @@ def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=
                          "neighbor_parameter": neighbor_parameter, "representation_backend": kind})
     if _screening_statistics_recovery == "early":
         identity["screening_statistics_recovery"] = {"requested": "early", "schema": 1}
+    plain_spa = _plain_spa_candidates(identity["calibration"], [{"parameters": params} for params in candidates])
+    # Shared representation diagnostics precede head prediction and scoring.
+    # With ordinary numeric inputs, a stock SPA projection has no label or
+    # array callbacks that could replace the captured training receipt.
+    plain_inputs = all(type(array) is np.ndarray and array.dtype.kind in "biuf" and array.dtype.metadata is None
+                       for array in (X, y))
     previous_configuration = identity["calibration"]["structural_configuration"]
     fingerprint = _digest(identity)
     directory = Path(checkpoint_dir)
@@ -1511,6 +1636,11 @@ def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=
                 from ._screening_recovery import StatisticsEventStore
                 if StatisticsEventStore.committed_paths(directory / "statistics-events"):
                     raise StatisticsRecoveryError("Committed statistics events require the original study identity")
+            report_path = directory / "report.json"
+            if ((report_path.exists() and _read_receipt(report_path).get("fingerprint") != fingerprint)
+                    or any(_read_receipt(path).get("identity") != fingerprint
+                           for path in (directory / "folds").glob("*.json"))):
+                raise ValueError("Existing study evidence belongs to a different identity. Use a fresh directory.")
             _write_receipt(manifest, identity)
         if _screening_statistics_recovery == "early":
             from ._screening_recovery import StatisticsEventStore
@@ -1544,7 +1674,10 @@ def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=
                             record = _read_receipt(path)
                             if record.get("identity") != fingerprint or record.get("key") != key or record.get("state") != "completed":
                                 raise ValueError("The representation checkpoint belongs to another run or is incomplete.")
-                            if _reuse_environment is not None and not _quiet_record(record, len(validation)):
+                            _check_shared_fold_coverage(record, plain_spa[group["candidate_indices"][0]],
+                                                        plain_inputs, len(train), kind)
+                            quiet_input = {**record, "status": "valid"} if record["status"] == _PROVISIONAL else record
+                            if _reuse_environment is not None and not _quiet_record(quiet_input, len(validation)):
                                 raise _ReuseUnavailable("nonfinite_or_unsupported_saved_score")
                             reused += 1
                         else:
@@ -1594,16 +1727,20 @@ def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=
                 rows = []
                 for fold in range(cv):
                     shared = by_representation_fold[representation_key, fold]
-                    if shared["status"] == "valid":
+                    if shared["status"] in ("valid", _PROVISIONAL):
                         row = deepcopy(shared["neighbors"][str(neighbors_count)])
                         row["warnings"] = shared["warnings"] + row["warnings"]
                     else:
                         head = shared["neighbors"].get(str(neighbors_count), {})
                         row = {"status": shared["status"], "fit_seconds": head.get("fit_seconds", 0.0),
+                               "projection_warning_coverage": head.get("projection_warning_coverage",
+                                                                       shared["projection_warning_coverage"]),
                                "prediction_seconds": 0.0, "warnings": shared["warnings"]}
                         for field in ("error", "error_type", "failure_stage", "preflight_rejected"):
                             if field in shared:
                                 row[field] = shared[field]
+                    if row.get("neighbor_prediction_started") or shared["status"] in ("failed", "nonconverged"):
+                        _include_shared_knn_coverage(row, shared)
                     row.update(fold=fold, shared_representation_key=shared["key"],
                                diagnostics=shared.get("diagnostics", {}))
                     rows.append(row)
@@ -1651,6 +1788,7 @@ def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=
                       "tuning_complete": False, "defaults_frozen": False}
             if isinstance(screening_cache, _PersistentScreeningCache):
                 report["screening_statistics_recovery"] = screening_cache.store.summary(receipts, costs)
+            set_coverage_leader(report)
             report = _jsonable(report)
             if _reuse_environment is not None:
                 _reuse_environment(threads)

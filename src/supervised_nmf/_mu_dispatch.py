@@ -1,5 +1,6 @@
 """Select the fixed-basis MU solver at the actual scikit-learn transform boundary."""
 
+from functools import partial
 from math import sqrt
 import sys
 from types import FunctionType, MethodType
@@ -12,13 +13,20 @@ from sklearn.decomposition import NMF
 
 _QUALIFIED = {"1.9.0", "1.9.1"}
 QUALIFIED_VERSION = sklearn.__version__ in _QUALIFIED
-_LEGACY_TAGS = sklearn.__version__ == "1.6.1"
 if QUALIFIED_VERSION:
     from sklearn.decomposition import _nmf
     from sklearn.utils import _set_output, extmath, validation
 
     from ._mu_certificate import capture, qualification
     from ._mu_updates import joint
+    _STOCK_JOINT = joint
+
+
+def _with_row_cap(operation, original, row_cap):
+    """Only the original numerical implementation accepts the private receipt."""
+    if row_cap is not None and operation is original:
+        return partial(operation, _row_cap=row_cap)
+    return operation
 
 
 # NumPy moved multiarray in 2.0. Its original export can identify a caller's
@@ -119,13 +127,8 @@ def _custom_solver(model):
 def _custom_tags(model):
     if _MODERN_TAGS in vars(model):
         return True
-    if _LEGACY_TAGS:
-        for owner in NMF.__mro__:
-            namespace = vars(owner)
-            if _MODERN_TAGS not in namespace and ("_more_tags" in namespace or "_get_tags" in namespace):
-                return True
     # These providers cooperate through super(). Check raw definitions to
-    # leave descriptor binding and legacy warning order to scikit-learn.
+    # leave descriptor binding and warning order to scikit-learn.
     providers = iter((_nmf._BaseNMF, TransformerMixin, BaseEstimator))
     expected = next(providers)
     for owner in NMF.__mro__:
@@ -338,7 +341,7 @@ def _custom_storage(value):
             and any(name in vars(np.ndarray) or name in vars(np.memmap) for name in vars(value)))
 
 
-def native_projection(model, x):
+def native_projection(model, x, *, _row_cap=None):
     """Dispatch after the package has selected ordinary, widened or scaled operands."""
     if not QUALIFIED_VERSION or type(model) is not NMF:
         return model.transform(x)
@@ -361,6 +364,7 @@ def native_projection(model, x):
     output = local_config.get("transform", sklearn.get_config().get("transform_output"))
     if type(output) is not str or output != "default":
         return _guarded_transform(model, x)
-    coordinates = joint(x, model.components_, model.max_iter, model.tol)
+    project = _with_row_cap(joint, _STOCK_JOINT, _row_cap) if _row_cap is not None else joint
+    coordinates = project(x, model.components_, model.max_iter, model.tol)
     # A cap warning can change set_output before sklearn wraps the result.
     return _set_output._wrap_data_with_container("transform", coordinates, x, model)

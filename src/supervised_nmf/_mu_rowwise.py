@@ -2,13 +2,15 @@
 
 import math
 import warnings
+from functools import partial
+from types import GetSetDescriptorType
 
 import numpy as np
 from sklearn.exceptions import ConvergenceWarning
 
 from ._mu import (_CappedPrefix, _SuffixSetup, _standard_mu_basis,
                   _try_log_row_recovery, transform_mu)
-from ._mu_dispatch import QUALIFIED_VERSION, stock_dot
+from ._mu_dispatch import QUALIFIED_VERSION, _INTS, _REALS, stock_dot
 
 if QUALIFIED_VERSION:
     from ._mu_updates import check_stop, recover_update, retry_matmul
@@ -16,6 +18,54 @@ if QUALIFIED_VERSION:
 
 _SUFFIX_CACHE_TRANSFORM = transform_mu
 _SUFFIX_SETUP_TRY = _try_log_row_recovery
+_CAPPED_ROWS = "last_transform_mu_rowwise_capped_rows"
+_QUERY_ROWS = "last_transform_mu_rowwise_query_rows"
+_ARRAY_TYPE = np.ndarray
+_COUNT_DTYPE = np.dtype(np.int64)
+_PLAIN_CLASS_FIELDS = frozenset(("__module__", "__qualname__", "__doc__", "__dict__", "__weakref__",
+                                 "__slots__", "__firstlineno__", "__static_attributes__"))
+
+
+def _failure_control(value, allowed):
+    """Read an ordinary numerical control without dispatching to caller code."""
+    kind = type(value)
+    if any(kind is stock for stock in allowed):
+        return value
+    if type(kind) is not type:
+        return None
+    # A plain Python subclass can expose its built-in value. Any custom
+    # implementation or instance state could change comparison or NumPy
+    # dispatch. Inspect raw class slots without binding caller descriptors.
+    for base in type.__getattribute__(kind, "__mro__"):
+        if base is int:
+            return int.__int__(value)
+        if base is float:
+            return float.__float__(value) if allowed is _REALS else None
+        if base is object or len(type.__getattribute__(base, "__bases__")) != 1:
+            return None
+        for name, slot in type.__getattribute__(base, "__dict__").items():
+            if type(name) is not str or name not in _PLAIN_CLASS_FIELDS:
+                return None
+            if name == "__dict__":
+                if type(slot) is not GetSetDescriptorType or slot.__objclass__ is not base or slot.__name__ != "__dict__":
+                    return None
+                state = slot.__get__(value)
+                if type(state) is not dict or state:
+                    return None
+    return None
+
+
+def _failed_native_caps(iterations, max_iter, tol):
+    if type(iterations) is not _ARRAY_TYPE or iterations.ndim != 1 or iterations.dtype is not _COUNT_DTYPE:
+        return 0
+    threshold = _failure_control(tol, _REALS)
+    limit = _failure_control(max_iter, _INTS)
+    if threshold is None or limit is None or threshold <= 0:
+        return 0
+    limit = int(limit)
+    # Read the native int64 counters as Python ints. This exceptional path
+    # does not call a replaceable NumPy reduction or allocate a comparison array.
+    return sum(count == limit for count in memoryview(iterations))
 
 
 def _direct_row_errors(x, w, h):
@@ -302,7 +352,7 @@ def _native_rows(x, h, max_iter, tol):
     return output, iterations, risky
 
 
-def _recover_rows(decomposition, x, output, recovery):
+def _recover_rows(decomposition, x, output, recovery, *, _projection_diagnostics=None):
     """Keep the established range and rounding behavior for each original row."""
     indices = np.flatnonzero(recovery)
     setup = None
@@ -350,16 +400,34 @@ def _recover_rows(decomposition, x, output, recovery):
             pass
     for index in indices:
         # Preserve two-argument replacements installed by callbacks.
-        if cache is not None and transform_mu is _SUFFIX_CACHE_TRANSFORM:
-            output[index] = transform_mu(
+        use_cache = cache is not None and transform_mu is _SUFFIX_CACHE_TRANSFORM
+        if cache is not None and not use_cache:
+            cache.clear()
+        project = transform_mu
+        if project is _SUFFIX_CACHE_TRANSFORM and _projection_diagnostics is not None:
+            # The same row can hit a cap before a range failure and again
+            # on its retry. Both emissions record this one row's ordinal.
+            count = _projection_diagnostics.get(_CAPPED_ROWS, 0) + 1
+            observe = partial(_projection_diagnostics.__setitem__, _CAPPED_ROWS, count)
+            project = partial(project, _row_cap=observe)
+        if use_cache:
+            output[index] = project(
                 decomposition, x[index:index + 1], _basis_cache=cache)[0]
         else:
-            if cache is not None:
-                cache.clear()
-            output[index] = transform_mu(decomposition, x[index:index + 1])[0]
+            output[index] = project(decomposition, x[index:index + 1])[0]
 
 
-def transform_mu_rowwise(decomposition, selected):
+_STOCK_RECOVER_ROWS = _recover_rows
+
+
+def _recovery_for(diagnostics):
+    recover = _recover_rows
+    if diagnostics is not None and recover is _STOCK_RECOVER_ROWS:
+        return partial(recover, _projection_diagnostics=diagnostics)
+    return recover
+
+
+def transform_mu_rowwise(decomposition, selected, *, _projection_diagnostics=None):
     """Project a standard fitted MU model with a separate stop for each row.
 
     The input must be finite, nonnegative, and have the fitted basis's dtype.
@@ -384,40 +452,69 @@ def transform_mu_rowwise(decomposition, selected):
     if not np.any(selected):
         return np.zeros((len(selected), len(h)), dtype=selected.dtype)
     max_iter, tol = decomposition.max_iter, decomposition.tol
-    if selected.dtype == np.float64:
-        output, iterations, recovery = _native_rows(selected, h, max_iter, tol)
-        _recover_rows(decomposition, selected, output, recovery)
+    query_rows = len(selected) if _projection_diagnostics is not None else None
+    iterations = None
+    try:
+        if selected.dtype == np.float64:
+            output, iterations, recovery = _native_rows(selected, h, max_iter, tol)
+            _recovery_for(_projection_diagnostics)(decomposition, selected, output, recovery)
+        else:
+            limits = np.finfo(np.float32)
+            small = math.sqrt(float(limits.tiny))
+            large = math.sqrt(float(limits.max)) / (4 * max(selected.shape[1], len(h)))
+            original = np.any((selected > 0) & (selected < small), axis=1)
+            # Rank-one range recovery preserves exact subnormal rounding ties.
+            if len(h) == 1 and (np.any((h > 0) & (h < small)) or np.any(h > large)):
+                original[:] = True
+            output = np.zeros((len(selected), len(h)), dtype=np.float32)
+            iterations = np.zeros(len(selected), dtype=np.int64)
+            indices = np.flatnonzero(~original)
+            if len(indices):
+                wide, counts, recovery = _native_rows(
+                    selected[indices].astype(np.float64), h.astype(np.float64), max_iter, tol)
+                retry = (recovery | ~np.isfinite(wide).all(axis=1)
+                         | np.any(wide < 0, axis=1) | np.any(wide > limits.max, axis=1)
+                         | np.any((wide > 0) & (wide < limits.tiny), axis=1))
+                good = indices[~retry]
+                with np.errstate(over="raise", invalid="raise", under="ignore"):
+                    output[good] = wide[~retry].astype(np.float32)
+                iterations[good] = counts[~retry]
+                original[indices[retry]] = True
+            for index in np.flatnonzero(original):
+                row = selected[index:index + 1]
+                values, counts, recovery = _native_rows(row, h, max_iter, tol)
+                _recovery_for(_projection_diagnostics)(decomposition, row, values, recovery)
+                output[index], iterations[index] = values[0], counts[0]
+    except Exception:
+        if _projection_diagnostics is not None and iterations is not None:
+            # The final buffer contains accepted native counts. Unprocessed
+            # float32 rows retain zero and float64 recovery rows carry -1.
+            # Scalar recovery caps have already been recorded separately.
+            try:
+                capped = _failed_native_caps(iterations, max_iter, tol)
+                if capped:
+                    _projection_diagnostics[_CAPPED_ROWS] = _projection_diagnostics.get(_CAPPED_ROWS, 0) + capped
+            except Exception:
+                # The snapshot may fail, for example if allocation fails or
+                # a concurrent callback changes the class dictionary.
+                pass
+        raise
     else:
-        limits = np.finfo(np.float32)
-        small = math.sqrt(float(limits.tiny))
-        large = math.sqrt(float(limits.max)) / (4 * max(selected.shape[1], len(h)))
-        original = np.any((selected > 0) & (selected < small), axis=1)
-        # Rank-one range recovery preserves exact subnormal rounding ties.
-        if len(h) == 1 and (np.any((h > 0) & (h < small)) or np.any(h > large)):
-            original[:] = True
-        output = np.zeros((len(selected), len(h)), dtype=np.float32)
-        iterations = np.zeros(len(selected), dtype=np.int64)
-        indices = np.flatnonzero(~original)
-        if len(indices):
-            wide, counts, recovery = _native_rows(
-                selected[indices].astype(np.float64), h.astype(np.float64), max_iter, tol)
-            retry = (recovery | ~np.isfinite(wide).all(axis=1)
-                     | np.any(wide < 0, axis=1) | np.any(wide > limits.max, axis=1)
-                     | np.any((wide > 0) & (wide < limits.tiny), axis=1))
-            good = indices[~retry]
-            with np.errstate(over="raise", invalid="raise", under="ignore"):
-                output[good] = wide[~retry].astype(np.float32)
-            iterations[good] = counts[~retry]
-            original[indices[retry]] = True
-        for index in np.flatnonzero(original):
-            row = selected[index:index + 1]
-            values, counts, recovery = _native_rows(row, h, max_iter, tol)
-            _recover_rows(decomposition, row, values, recovery)
-            output[index], iterations[index] = values[0], counts[0]
-    capped = int(np.sum(iterations == max_iter))
-    if tol > 0 and capped:
-        warnings.warn(
-            f"Maximum number of iterations {max_iter} reached for {capped} rows "
-            "during rowwise MU projection. Increase it to improve convergence.",
-            ConvergenceWarning, stacklevel=2)
-    return output
+        capped = int(np.sum(iterations == max_iter))
+        if tol > 0 and capped:
+            if _projection_diagnostics is not None:
+                _projection_diagnostics[_CAPPED_ROWS] = _projection_diagnostics.get(_CAPPED_ROWS, 0) + capped
+            warnings.warn(
+                f"Maximum number of iterations {max_iter} reached for {capped} rows "
+                "during rowwise MU projection. Increase it to improve convergence.",
+                ConvergenceWarning, stacklevel=2)
+        return output
+    finally:
+        if _projection_diagnostics is not None and _CAPPED_ROWS in _projection_diagnostics:
+            # A recovery row may warn and then raise before the aggregate cap.
+            _projection_diagnostics[_QUERY_ROWS] = query_rows
+
+
+# Classifier import is deferred. Keep the defining callable's identity even
+# if an application replaces the module binding before loading the classifier.
+_STOCK_ROWWISE_MU = transform_mu_rowwise

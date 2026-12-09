@@ -1,8 +1,12 @@
 """Explicit MU projection policies preserve fitted behavior and numerical range."""
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from fractions import Fraction
 import pickle
+import sys
+from threading import Barrier
+from types import SimpleNamespace
 import warnings
 
 import numpy as np
@@ -16,7 +20,7 @@ from supervised_nmf import NMFClassifier
 from supervised_nmf.classifier import _capture_projection
 from supervised_nmf._mu import transform_mu
 from supervised_nmf._mu_rowwise import transform_mu_rowwise
-from supervised_nmf.evaluation import _diagnostics, evaluate_classifier
+from supervised_nmf.evaluation import _diagnostics, evaluate_classifier, format_evaluation_summary
 from supervised_nmf.screening import BinaryScreening
 
 
@@ -359,6 +363,79 @@ def test_iteration_cap_warning_and_zero_tolerance_semantics():
         warnings.simplefilter("error", ConvergenceWarning)
         fixed = transform_mu_rowwise(capped, q)
     np.testing.assert_array_equal(fixed, values)
+
+
+def test_heldout_rowwise_cap_survives_independent_warning_filter(monkeypatch):
+    from supervised_nmf import _mu_rowwise, classifier
+
+    rng = np.random.default_rng(451)
+    x = rng.uniform(.2, 2, (64, 8))
+    y = (x[:, 0] > np.median(x[:, 0])).astype(int)
+    query = rng.uniform(.2, 2, (8, 8))
+    truth = np.tile([0, 1], 4)
+    model = estimator(weights="uniform", random_state=451, max_iter=1000, tol=.5).fit(x, y)
+    assert model.converged_ and not model.convergence_warnings_
+
+    model.decomposition_.max_iter = 2
+    model.decomposition_.tol = 1e-12
+    reference = evaluate_classifier(model, query, truth)
+    field = "last_transform_mu_rowwise_capped_rows"
+    assert reference["status"] == "provisional_nonconvergence"
+    assert reference["diagnostics"][field] == len(query)
+    message, = reference["warnings"]
+    assert message["category"] == "ConvergenceWarning"
+    assert reference["diagnostics"]["last_transform_warnings"] == [message["message"]]
+
+    # Only schedule the other thread at the aggregate solver warning. The
+    # warning itself uses Python's real emitter, filter and delivery hook.
+    emitted = []
+    def emit(message, category, *, stacklevel):
+        emitted.append((str(message), category))
+        boundary = Barrier(2, timeout=10)
+        def peer():
+            with warnings.catch_warnings(action="ignore", category=ConvergenceWarning):
+                boundary.wait()
+                boundary.wait()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(peer)
+            boundary.wait()
+            try:
+                warnings.warn(message, category, stacklevel=stacklevel + 1)
+            finally:
+                boundary.wait()
+                future.result(timeout=10)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_mu_rowwise, "warnings", SimpleNamespace(warn=emit))
+        crossed = evaluate_classifier(model, query, truth)
+    assert emitted == [(message["message"], ConvergenceWarning)]
+    assert crossed["predictions"] == reference["predictions"]
+    assert crossed["metrics"] == reference["metrics"]
+    assert crossed["status"] == "provisional_nonconvergence"
+    assert crossed["diagnostics"]["last_transform_converged"] is False
+    assert crossed["diagnostics"][field] == len(query)
+    assert "recorded 8 rows at the iteration limit" in format_evaluation_summary(crossed)
+    isolated = getattr(sys.flags, "context_aware_warnings", False)
+    assert crossed["warnings"] == ([message] if isolated else [])
+    assert crossed["diagnostics"]["last_transform_warnings"] == ([message["message"]] if isolated else [])
+
+    dispatch = classifier._project_coordinates
+    calls = []
+    def forward(project, decomposition, selected, counts):
+        calls.append(project)
+        return dispatch(project, decomposition, selected, counts)
+    with monkeypatch.context() as patch:
+        patch.setattr(classifier, "_project_coordinates", forward)
+        delegated = evaluate_classifier(model, query, truth)
+    assert calls == [transform_mu_rowwise]
+    assert delegated["status"] == reference["status"] and delegated["predictions"] == reference["predictions"]
+    assert delegated["warnings"] == [message]
+
+    model.decomposition_.tol = 0
+    fixed = evaluate_classifier(model, query, truth)
+    assert fixed["status"] == "valid" and fixed["diagnostics"]["last_transform_converged"] is True
+    assert field not in fixed["diagnostics"] and not fixed["warnings"]
+    assert "rows at the iteration limit" not in format_evaluation_summary(fixed)
 
 
 @pytest.mark.parametrize("change", ["regularization", "custom_transform", "negative_basis", "dtype"])

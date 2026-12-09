@@ -13,9 +13,10 @@ from sklearn import get_config
 from sklearn.utils.multiclass import check_classification_targets, type_of_target
 from sklearn.utils.validation import check_array, check_is_fitted
 
-from ._concurrency import warning_state_guard
+from ._concurrency import _guard_warning_state, warning_state_guard
 from ._feature_names import _check_input_features, _input_feature_names
 from ._labels import _check_labeled_data, _label_values, _validate_class_labels
+from ._set_output import _OutputOwnership
 
 
 def _clear_fitted_attributes(estimator):
@@ -258,7 +259,7 @@ _SCREENING_MEAN_READY = _screening_capture_reuse("mean")
 _SCREENING_NORMALIZE_READY = _screening_capture_reuse("normalize")
 
 
-class BinaryScreening(TransformerMixin, BaseEstimator):
+class BinaryScreening(TransformerMixin, _OutputOwnership, BaseEstimator):
     """Fit a binary ANOVA/pooled-t feature screen on training observations.
 
     This transformer and NMFClassifier default to ``screening="absolute"``
@@ -473,11 +474,13 @@ class BinaryScreening(TransformerMixin, BaseEstimator):
         _validate_class_labels(self.classes_)
         return X[:, self.support_]
 
+    @_guard_warning_state
     def get_support(self, indices=False):
         check_is_fitted(self, "support_")
         _validate_class_labels(self.classes_)
         return self.selected_features_.copy() if indices else self.support_.copy()
 
+    @_guard_warning_state
     def get_feature_names_out(self, input_features=None):
         check_is_fitted(self, "support_")
         _validate_class_labels(self.classes_)
@@ -492,3 +495,7 @@ class BinaryScreening(TransformerMixin, BaseEstimator):
         if fitted_names is not None and not np.array_equal(names, fitted_names):
             raise ValueError("input_features is not equal to feature_names_in_")
         return names[self.support_]
+
+
+# Include sklearn's output adapter in warning ownership.
+BinaryScreening.transform = _guard_warning_state(BinaryScreening.transform)

@@ -1,6 +1,6 @@
 # API reference
 
-This page describes version 0.6.5, including its solver-aware MU projection default. Per-observation MU
+This page describes version 0.6.6, including its solver-aware MU projection default. Per-observation MU
 projection was added as an option in 0.4.0; newly fitted MU models now select it
 through `mu_projection="auto"`. Version 0.3.3 introduced optional QR
 projection and MU numerical recovery. Optional KNN SD
@@ -107,6 +107,7 @@ classifier = NMFClassifier(
     n_neighbors=5,
     weights="uniform",           # equal votes; "distance" or a callable also supported
     knn_normalization="none",    # optional "sd", fitted on training coordinates
+    knn_n_jobs=1,                # KNN workers used by the fitted head
     logistic_C=1.0,              # inverse L2 regularization strength
     logistic_max_iter=1000,
     logistic_tol=1e-4,
@@ -372,7 +373,7 @@ state remains available. This also applies to the transform stage of
 
 `set_params` changes constructor settings; it does not refit learned objects.
 For `NMFClassifier`, changing the solver, screen, rank, classifier head, KNN
-weights/normalization, class weights, thresholds, training-coordinate policy
+weights, normalization or `knn_n_jobs`, class weights, thresholds, training-coordinate policy
 or MU projection policy takes effect on the next fit. This also applies to
 `max_iter`, `tol`, `random_state` and the head's numerical settings: prediction
 uses the settings already copied into the fitted decomposition and classifier.
@@ -412,13 +413,11 @@ fitted objects without refitting, including settings queued for a future fit.
 Ordinary copying and cloning remain supported; cloning creates an unfitted
 estimator with the saved constructor settings.
 
-`NMFClassifier` and `FeatureSPA` no longer fill missing fields from older
-releases during loading. Cross-release serialized-model compatibility is
-unsupported. An older artifact may still load, but successful loading does
-not establish that prediction, parameter inspection, cloning or refitting
-will work. Use its originating implementation to load an older model, or
-refit from the original training data after upgrading. This is not an
-automatic conversion or retraining API.
+Cross-release serialized-model compatibility is unsupported. When a saved
+`NMFClassifier` lacks the constructor parameter `knn_n_jobs`, loading sets
+it to `None` for cloning and refitting. The fitted KNN keeps its saved worker
+setting. For an older model, use the implementation and dependencies that
+created it, or refit from the original training data after upgrading.
 
 ### Prediction dtype
 
@@ -590,6 +589,36 @@ Standalone `FeatureSPA.nnls_max_iter` does affect its next transform. See
 
 ### Fit diagnostics
 
+After a successful SPA training projection, the fitted classifier stores
+`training_projection_worker_warning_coverage_`. The value
+`"no_handoff_observed"` means the recorder saw no package projection leave
+the caller. The value `"incomplete"` means a projection block was handed off
+and the caller could have missed a worker warning. Evaluation reports show
+`"unknown"` for an identifiable older fitted SPA training projection with no
+saved receipt. Changing the current worker count cannot recover that history.
+Training coverage and the current held-out call's coverage are independent.
+When a prediction callback refits the model, the report also retains the
+training coverage seen at entry if it differs from the final observation.
+For a classifier subclass that owns the attribute, evaluation reads the
+package's observation from the fitted SPA basis.
+An otherwise successful evaluation with incomplete or unknown applicable
+coverage has status `provisional_worker_warning_coverage`. The raw convergence
+flags continue to describe warnings observed during the relevant phases.
+For supported fitted scikit-learn composites the report can also describe
+the warning coverage of stored training coordinates, including coordinates
+reused from a pipeline cache. When prediction delegates through custom code,
+this evidence describes the identifiable stored components at entry. An
+application-owned cache that returns an array without its fitted transformer
+cannot establish how those coordinates were produced.
+
+For an ordinary subclass override of `fit_transform`, the stored observation
+covers package projections during the entire method, including work before or
+after a call to `super()`. A subclass that only returns its fitted anchor
+coordinates can therefore qualify. When only a delegated part of a custom
+method was observable, a recorded handoff still counts. An older fitted SPA
+stage with no usable observation has unknown coverage when its training
+coordinates are reused.
+
 `fit_times_`, `n_iter_`, `converged_`, and `convergence_warnings_` expose fit
 diagnostics. `n_iter_` records CD/MU factorization iterations or SPA's selected
 anchor count; it is not a prediction-iteration or NNLS-iteration counter.
@@ -671,9 +700,9 @@ than a single attempt.
 An explicit training reprojection uses the same correction as prediction;
 joint factorization and the training-coordinate policy remain unchanged.
 
-For a stage that returns successfully, its convergence flag records the absence
-of a captured scikit-learn `ConvergenceWarning`. Other warning categories do not
-determine that flag. A skipped training projection has
+For a fitting stage that returns successfully, its convergence flag records the
+absence of a captured scikit-learn `ConvergenceWarning`. Other warning categories
+do not determine that flag. A skipped training projection has
 `training_projection_performed_=False` and `training_projection_converged_=None`.
 A failed transform raises its error without changing the preceding fit's
 `converged_`. Warnings emitted before a solver failure are forwarded;
@@ -728,10 +757,155 @@ from supervised_nmf.evaluation import evaluate_classifier
 
 report = evaluate_classifier(model, X_validation, y_validation)
 diagnostics = report["diagnostics"]
-print(diagnostics["last_transform_converged"])
+print(report["status"], diagnostics["last_transform_converged"])
 print(diagnostics["last_transform_error"])
 print(diagnostics["last_transform_seconds"])
 ```
+
+Read `last_transform_converged` together with the evaluation status. When the
+package's rowwise MU solver observes rows reaching the iteration limit at
+positive tolerance, `last_transform_mu_rowwise_capped_rows` gives the number
+of distinct rows it observed at the limit. The accompanying
+`last_transform_mu_rowwise_query_rows` gives the number of input rows in that
+projection. A custom prediction method can project more or fewer rows than
+the number of predictions it returns. The convergence flag is false even
+if a concurrent warning filter diverted or suppressed the message.
+`last_transform_warnings` lists the convergence warnings captured during the
+projection.
+
+When a held-out prediction completes, `prediction_mu_rowwise_cap_observed=True`
+records that at least one row in a projection attributed to this evaluation
+reached its iteration limit at positive tolerance. The evaluation has status
+`provisional_nonconvergence` even if a later projection finished quietly and
+the cap warning went to another caller. The `last_transform_*` fields
+continue to describe the latest reported projection.
+
+For a direct fitted NMF or an NMF identified from a stored pipeline or
+refitted search, the object returned by a prediction method can run another
+projection when the evaluator unpacks the result, extracts probabilities,
+or validates labels, probabilities or margins. When it observes a rowwise
+MU cap on that NMF here, the evaluator can record
+`output_mu_rowwise_cap_attribution="unresolved"`. A result object can
+discard the coordinates and return cached values. An otherwise valid
+report has status `provisional_projection_attribution`. If the public
+method itself also produced an attributed cap, both observations appear
+and the evaluation retains `provisional_nonconvergence`.
+
+Some fitted pipelines change columns, and some refitted searches consult a
+custom template before dispatching to the fitted winner. If the NMF stored
+at evaluation entry reaches a rowwise MU limit while the evaluator checks
+for, retrieves or invokes the wrapper's prediction methods, or extracts
+and validates labels or scores from their results, the report can record
+`wrapped_mu_rowwise_cap_attribution="unresolved"`. A descriptor,
+preprocessing step, template tag, fitted classifier or result container
+can project on that same NMF independently of the returned labels or scores. An
+otherwise valid report then has status
+`provisional_projection_attribution`. A captured convergence warning, a
+changed refit, or worker warning coverage gap retains its existing status.
+A failed call retains its exception information and has no measured metrics.
+`ConcurrentOperationError` continues to propagate to the caller.
+Serial prediction timing includes result unpacking and probability extraction
+and ends before output validation. Both forms of observation finish before
+metric calculations and report formatting.
+The evaluator observes the original fitted recipient on the calling thread
+with an identifiable execution owner. A replacement estimator, a separate
+task, or work delegated to another worker can fall outside that observation.
+An absent field means the evaluator recorded no cap on this path. It does
+not certify convergence of arbitrary wrapper code. Consumers that enumerate
+report statuses or operation names should allow the values described here.
+
+On a failed projection the count includes confirmed native results preceding
+the failure. If identifying further capped rows would repeat a user-defined
+numerical comparison after the failure, the count is a lower bound. Rows
+discarded before their results were accepted do not contribute to the count.
+
+If `diagnostics.get("projection_worker_warning_coverage") == "incomplete"`, a
+true convergence flag means the caller observed no convergence warning for
+that projection. A worker may still have issued one.
+
+During held-out evaluation, a scikit-learn BallTree can call a user-defined
+distance in another process. When the package calls a recognized fitted KNN
+prediction method that can execute this way, it sets
+`diagnostics["knn_worker_warning_coverage"]` to `"potentially_incomplete"`.
+An otherwise valid report then has status `provisional_worker_warning_coverage`.
+The field describes where the distance might have run. The warning list
+contains the warnings the evaluator observed. A quiet callback can receive the
+same qualification. The labels, probabilities and metrics remain available.
+After a recognized prediction completes on the same fitted tree, an
+unchanged caller-side distance counter is evidence that the query ran in
+workers, even if a voting callback replaced the backend's last job. A vote
+can also reset the counter after a caller-side query. If the counter started
+and ended at zero, the evaluator also looks for a new multiworker assignment
+on the same process backend. A vote that replaces the original assignment
+with an empty one still leaves this evidence on a recognized, completed path.
+If the vote hides both observations, attribution can remain unresolved.
+On a recognized path, a negative worker count can resolve to one. The
+evaluator checks whether the available CPU limits establish this before and
+after prediction. A vote may still use several processes to compute its
+weights. A vote can restore a previous positive tree count as well as zero.
+When the effective worker count is unknown, an unchanged count after voting
+cannot establish where the distance ran. A new nonempty process job can
+support the informational attribution. Joblib's
+nested thread and child-process fallbacks can also establish caller-side
+execution.
+
+If a prediction fails, another thread can still have submitted work on the
+same backend. To qualify the failure, the evaluator looks for the recognized
+prediction's own process dispatch or a vote reached after its neighbor query.
+When the execution path cannot be identified, a new process job supports
+only the informational attribution. The original exception and observed
+warnings remain in the report. A vote that replaces the distance query's job
+record with an empty job and then raises can still be identified from its
+position after the completed neighbor lookup.
+
+Recognized paths include stock standardization, min–max scaling, literal
+identity transforms, and numeric imputation with its fitted missing-value
+indicator. The distance and voting functions can be ordinary Python bound
+methods and built-in callables such as `math.dist` and `numpy.asarray`.
+Numeric pandas frames can carry string column names, standard row
+indexes including categorical and hierarchical indexes, and ordinary scalar
+metadata such as a units string. The evaluator uses the row values positionally.
+For table output, the evaluator checks how the fitted transformer supplies
+its column names. StandardScaler, MinMaxScaler, Normalizer and Binarizer
+reuse input names. PCA and FeatureSPA generate component names, BinaryScreening
+selects input names, and SimpleImputer can append its fitted indicator's
+names. The checks cover the stock scikit-learn pandas adapter and the corresponding
+Polars adapter when its library is loaded. A directly evaluated pipeline
+can pass numeric Polars output through consecutive recognized transforms
+or a stock identity step to its KNN head. The evaluator checks the frame's
+storage and methods without converting the data again. In a fitted search,
+it also recognizes named Polars inputs whose columns all have built-in
+integer or floating-point types. This check reads the schema without
+evaluating the rows or constructing registered extension types. In either case,
+custom table conversion can submit work or replace the final estimator before
+the query. Custom conversions, naming methods or adapters can therefore
+leave delegation unresolved.
+A random generator used only to fit PCA does not affect this prediction
+check. A stock SPA projection can also precede a KNN query. If prediction
+fails after SPA could have submitted its own jobs, backend work alone does
+not establish that the KNN ran.
+
+Custom transforms, distance functions and voting callbacks can run additional
+searches or replace the estimator or scheduler during prediction. The
+evaluator may then be unable to identify where a particular distance ran.
+For an opaque pipeline, fitted search, or KNN with a custom comparison
+that can run before its distance query, a separate diagnostic can record
+`knn_worker_warning_attribution="unverified"`. It means the fitted path
+contained a Python-distance BallTree and its active process backend recorded
+new work during prediction. The evaluator could not establish whether that
+work ran the stored distance. A callback can bypass the KNN and submit
+unrelated work on the same backend. This observation alone leaves the
+evaluation status, metrics and warning list unchanged.
+
+An absent diagnostic gives no assurance about work hidden by application
+code. For example, a callback can change the backend before submitting a job.
+An application can also restrict which execution details Python may inspect.
+When that makes an observation unavailable, evaluation continues with the
+evidence it has. The prediction can still return its values or raise its own
+exception.
+Recognition checks the public methods, state used during prediction, input representation
+and selected scikit-learn helper bindings. Extension arrays, application
+hooks and changes deeper inside a dependency can obscure which code executed.
 
 The report retains `last_transform_warnings` and adds
 `last_transform_performed`. When projection was not attempted, the latter is
@@ -767,6 +941,14 @@ If the override runs its own classification head or chooses among several
 successful results, evaluation can only report the projection calls and
 diagnostic assignments it observes.
 
+### Concurrent prediction
+
+On Python 3.12, simultaneous predictions can conflict even when neither
+caller changes the fitted model. Python warning filters are shared across
+threads, and numerical libraries can share native thread limits. The
+`knn_n_jobs` and `projection_workers` settings control workers inside a
+single prediction. Two application threads can contend even with both set to one.
+
 When a call needs to capture process-wide Python warnings or set native thread
 limits, it takes ownership of that shared state until it has restored the
 limits or finished forwarding the warnings. If another Python thread needs
@@ -774,7 +956,118 @@ the same state during that interval, it immediately raises
 `supervised_nmf.ConcurrentOperationError`, a subclass of `RuntimeError`.
 This applies across estimator instances. Dense input validation and head
 prediction can enter scikit-learn warning contexts, so a competing call may
-be rejected before checking the input width. Brute-force KNN queries also
+be rejected before checking the input width. With process-wide warning filters,
+the stock `NMFClassifier` methods for fitting, transformation, prediction,
+scoring, `get_support` and `get_feature_names_out` take ownership on entry,
+including when a subclass inherits them. This covers `fit_transform` as well
+as fitted-state tags, delegated fitting and projection, and scikit-learn's
+output configuration and feature-name callbacks. When a direct classifier
+transform is rejected on entry, a fresh call-local projection report
+records an unperformed projection, unknown convergence and zero projection
+time. A retry after the owner returns starts a separate call. Looking up
+an optional prediction method, even with `hasattr(model, "predict_proba")`,
+can also raise `ConcurrentOperationError` because checking a fitted head's
+capabilities can run user code. Retry the lookup after the owning call returns.
+
+Looking up `NMFClassifier.get_feature_names_out` can also invoke user code.
+The package takes warning ownership while its descriptors resolve the name
+on a class or an instance, including delegation to a feature-name provider
+later in the method resolution order. It does the same when its installed
+fallback handles that attribute name. With process-wide warning filters,
+accessing the attribute, including through `hasattr` or when saving a bound
+method, can therefore raise `ConcurrentOperationError`. Calling a saved stock
+method acquires ownership again. A failed lookup with a `str` subclass as its
+key can also enter this scope, because comparing the key to the feature name
+can run user code even when its spelling differs. A subclass can supply its
+own lookup hook or getter directly. Code it runs before entering a package
+method or after that method returns controls its own warnings.
+
+`NMFClassifier`, `BinaryScreening` and `FeatureSPA` take warning ownership
+when an instance looks up scikit-learn's conditional `set_output` method.
+The availability check can read a subclass's output settings and feature-name
+provider. On interpreters with process-wide warning filters, even
+`hasattr(model, "set_output")` can raise `ConcurrentOperationError` while
+another thread owns warning capture. Retry after the competing call finishes.
+Calling the method through the public class or a previously saved binding
+also takes ownership before checking availability or changing output settings.
+The stock classifier still has no instance `set_output` by default.
+Calling a subclass's own override or the scikit-learn mixin directly can
+run user code outside the package scope.
+
+For standalone `BinaryScreening`, ownership covers `fit`, `transform`,
+`get_support` and `get_feature_names_out`. For standalone `FeatureSPA`, it
+covers `fit`, `transform`, `fit_transform` and `inverse_transform`. The
+package-defined transforms hold ownership through scikit-learn's output
+conversion, including its final feature-name lookup.
+
+Scikit-learn defines `BinaryScreening.fit_transform` and
+`FeatureSPA.get_feature_names_out`. When called directly, these inherited
+methods can run callbacks outside any package-owned warning scope. For example,
+screening metadata routing or a fitted-state tag hook can emit a
+`ConvergenceWarning` while another thread is evaluating a model. With
+process-wide warning filters, the evaluation can record that unrelated warning
+and report `provisional_nonconvergence`. If the independent caller configured
+that warning to raise, its callback can instead continue past the warning and
+perform subsequent actions. A later `ConcurrentOperationError` cannot undo
+those actions. Conversely, a temporary filter installed by the independent
+caller can suppress the predictor's own convergence warning and leave its
+evaluation status `valid`.
+
+An external queue can run the same saved method on the same worker for either
+the predictor or an independent caller. If the queue keeps that assignment
+private, the package cannot tell which caller's warning policy applies when
+the warning is issued. With process-wide filters, if either caller relies on
+exact warning delivery, schedule the entire independent operation, including
+installing and restoring its filters, before the evaluation starts or after
+it returns.
+Separate processes also isolate warning state when the callbacks can run in
+different processes.
+
+#### Coordinating independent requests
+
+Independent requests in one application can take turns on their original
+threads. Create one lock for all participating callers and acquire it before
+setting up each request's warning policy. For example, an application that
+records prediction warnings can use the following function with a fitted model.
+
+```python
+import warnings
+from threading import RLock
+
+prediction_lock = RLock()
+
+
+def predict_with_warnings(model, X):
+    with prediction_lock:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            labels = model.predict(X)
+    return labels, caught
+```
+
+The returned list contains the warnings delivered to that caller's recorder.
+The warning policy is restored before another thread can acquire the lock.
+Callbacks run where the prediction would normally run them. All callers sharing warning
+state or native limits must use the same lock for this ordering to hold.
+Keep the model and inputs stable during each request. If a callback starts
+background work that relies on the request's warning state or native limits,
+that work must finish inside the relevant scope. Waiting for a thread that needs
+the same lock can deadlock.
+
+If a stock KNN or logistic classifier needs to return both labels and
+probabilities, use `labels, probabilities = model.predict_with_probabilities(X)`
+inside the same scope. It projects the input once and keeps both responses
+inside one guarded call. If you call `predict` and `predict_proba` separately,
+hold the same application lock across both calls to keep other participating
+callers from entering between them. The joint call can itself raise
+`ConcurrentOperationError` if another thread already holds the guard.
+
+On interpreters with process-wide warning filters, scikit-learn 1.9.1's
+threaded CV workers set up warning scopes before they call the estimator.
+For independent folds, use serial execution or the Loky example in
+[Cross-validation with scikit-learn](#cross-validation-with-scikit-learn).
+
+Brute-force KNN queries also
 delegate native thread control to scikit-learn. Same-thread nesting is
 allowed. On interpreters running with context-aware warning capture, warning
 capture alone does not require exclusive ownership.
@@ -799,64 +1092,67 @@ If a pipeline exposes its fitted steps only through a custom accessor, this
 check can also reject a serial call before identifying the final estimator.
 Use an ordinary pipeline with inspectable fitted steps in that case.
 
-The default `NMFClassifier` fits a KNN on its projected coordinates. When
-it uses a stock Euclidean tree and you set only the Joblib worker count,
-for example `with joblib.parallel_config(n_jobs=2):`, the package can run
-the tree query in Loky worker processes. This keeps the requested width
-and isolates each worker's warning filters. The native KNN vote remains
-in the calling process. The first parallel tree query can incur process
-startup and serialization costs. For a large fitted tree held in ordinary
-arrays, repeated queries with default transport settings can share a
-temporary file between workers. The package retains the most recently used
-eligible tree's snapshot while that tree is alive and checks its four
-buffers byte for byte on each call before reuse. Refitting or editing a
-buffer can require a fresh snapshot. Explicit Joblib transport settings
-remain available for callers who manage their own mapping or temporary
-storage. Small query batches can be faster with one worker even when the
-tree is large.
+A newly fitted `NMFClassifier` uses one KNN worker by default
+(`knn_n_jobs=1`), including when an outer Joblib context requests several
+workers. Cross-validation can parallelize its folds independently. SPA
+projection and native numerical thread limits have their own controls.
 
-A virtual environment created with
-`--system-site-packages` can use warning classes from its base installation
-when standard imports resolve to the same installed files. With ordinary
-Python startup, NumPy and SciPy warning classes can also come from an
-absolute directory on `PYTHONPATH`, or from the enabled user site of a
-base interpreter. The check requires absolute `PYTHONPATH` entries and
-compares the caller's import path with the standard worker startup path.
-When those entries do not establish the numerical package locations, the
-first check can start a short Python process with site initialization disabled
-to read the interpreter's configured search path. An earlier `.pth` file
-can make a location ambiguous. Use the one-worker configuration below if
-your numerical packages come solely from a virtual environment's user site.
-A mixed installation can also require one worker, for example when SciPy is
-on `PYTHONPATH` and NumPy is available only in the virtual environment's
-shared base. Keep the installation and import path stable while reusing
-workers, since existing workers can retain earlier imports.
+The KNN worker count accepts a nonzero Python or NumPy integer or
+`None`. For two-worker prediction on an eligible stock Euclidean tree, fit
+with `knn_n_jobs=2`. With ordinary Joblib settings, the package selects Loky
+for the query. Both uniform weighting (including `weights=None`) and
+distance weighting support this route. The first query can incur process startup and data
+transfer costs. Repeated queries on eligible large trees can reuse a
+temporary mapping of the four native tree buffers. The package checks
+their contents before reuse. Small queries can be faster with one worker.
 
-Automatic process selection uses Loky's default serializer.
-A custom reducer for the tree or its numerical data,
-an empty warning-filter list, a warning category from a locally loaded plugin,
-a warning-filter regex with ambiguous set syntax, or memory-mapped fitted
-arrays can require the one-worker configuration below.
-Explicit backend and shared-memory choices govern which queries can run safely.
+To let the calling application choose the backend and worker count, fit
+with `knn_n_jobs=None` and select them for prediction.
 
-On interpreters with process-wide warning filters, automatic Loky selection
-for a stock KNN tree requires `np.geterrcall()` to return `None`. If you have
-registered a NumPy floating-point error handler, you can keep it installed and
-use the one-worker configuration below, even when NumPy’s error modes are at
-their defaults.
+```python
+from joblib import parallel_config
+from supervised_nmf import NMFClassifier
 
-To retry a stock KNN, set `n_jobs=1` on its fitted head. For calibration,
-set it on the supplied KNN estimator or pipeline step and check any `n_jobs`
-values in the parameter grid. The KNN created by `NMFClassifier` inherits
-Joblib's count by default, so running the call in
-`joblib.parallel_config(backend="threading", n_jobs=1)` also provides a
-one-worker retry for that head. Choosing a different worker
-count can change distances and votes near a tie. If you change the KNN worker
-count or Joblib backend for a checkpointed search, start with a fresh checkpoint
-file or directory so every fold uses the same settings. Standalone calibration
-can reuse saved folds when only the inherited Joblib settings change. After
-temporary contention, you can resume an eligible checkpoint with the original
-settings.
+model = NMFClassifier(knn_n_jobs=None).fit(X_train, y_train)
+with parallel_config(backend="loky", n_jobs=2):
+    labels = model.predict(X_test)
+```
+
+An explicitly selected backend uses its native task transport. With
+`knn_n_jobs=None`, a worker count alone can select threads for a tree
+query. On interpreters with process-wide warning filters the package can
+then raise `ConcurrentOperationError`. Actual process workers use Joblib’s
+Python environment. Keep the caller’s and workers’ numerical dependencies
+consistent.
+Select a process backend explicitly for parallel tree queries when the
+package cannot verify the fitted tree or its execution settings. This
+includes custom weighting callbacks and modified heads. A model loaded with
+memory mapping or an active NumPy floating-point error callback can also
+require explicit backend selection.
+
+A model saved by v0.6.5 or earlier retains the worker count stored on its
+fitted KNN. The constructor setting for a restored estimator is
+`knn_n_jobs=None`, which preserves its historical setting on cloning or
+refitting. If the fitted head's count is `None`, use an explicitly selected
+Loky backend for a parallel tree query. To choose one KNN worker on that fitted model, set
+`model.classifier_.set_params(n_jobs=1)` for an unscaled head, or
+`model.classifier_.set_params(knn__n_jobs=1)` for an SD-scaled head. To
+use the new serial default on a restored model, set `knn_n_jobs=1` before refitting.
+For a caller-supplied scikit-learn KNN or pipeline, configure its
+`n_jobs` or step parameter directly. A caller-supplied head set to one
+worker retains its native Joblib configuration callbacks, including their
+warnings and exceptions. If you supply a custom backend for that head,
+its configuration must honor the one-worker request for serial execution.
+On interpreters with process-wide warning filters, a newly fitted
+package-owned tree with the one-worker default checks the scheduler before
+dispatch. On context-aware warning runtimes the backend is responsible for
+honoring the fitted worker count.
+
+Changing the KNN worker count can change distances and votes near a tie.
+If you change the worker count or backend for a checkpointed search, use
+a fresh checkpoint file or directory so all folds use the same settings.
+Standalone calibration can reuse saved folds when only inherited Joblib
+settings change.
 
 Successful calls preserve the requested calculation. Stock process-backed tree
 queries and qualified compiled brute-force queries can run at their requested
@@ -879,9 +1175,27 @@ fold uses a separate estimator. Their default `error_score=np.nan` can replace
 a failed fold's score with `NaN`. A grid search can still refit a model, and
 even a finite `best_score_` can hide failed folds for competing candidates.
 
-Use `error_score="raise"` to surface fit and scoring errors. Run the folds
-serially or use separate Loky worker processes. The following examples use
-the same folds from the training data `X_train` and `y_train`.
+With process-wide Python warning filters, scikit-learn 1.9.1 workers install
+the caller's filters before calling the estimator and restore the warning
+state they saved on entry afterward. Two threaded workers can therefore
+suppress a convergence warning or send a later warning to the wrong recorder
+even when the estimator calls run one at a time. A fold can return a score
+without an exception in either case, even with `error_score="raise"`. If a
+custom scorer uses a convergence warning to compute its score, losing that
+warning can change which model the search selects even when every fold
+returns a finite score. The scorer can issue the warning after the estimator
+returns. If workers restore their
+warning scopes out of order, a later warning that the caller configured to
+raise can return normally after CV. This can happen even when all fold scores
+and the refitted model's predictions match serial execution.
+
+Use `error_score="raise"` to surface fit and scoring errors. For parallel CV,
+use Loky when the estimator, data and scorer can be sent to worker processes and
+each fold can run independently. This keeps fitting, prediction and scoring
+for a fold in the same worker process. For independent folds whose scorer
+depends on the caller's thread or updates to objects in the parent process,
+run CV serially.
+Both examples use the same folds from the training data `X_train` and `y_train`.
 
 ```python
 from joblib import parallel_config
@@ -901,16 +1215,31 @@ with parallel_config(backend="loky", n_jobs=1, inner_max_num_threads=1):
                           n_jobs=2, error_score="raise").fit(X_train, y_train)
 ```
 
-Either setting works with both CV functions. In the process example, the
+Both CV functions accept these backend settings. In the process example, the
 search explicitly requests two workers, each with one native numerical
-thread. Calls that inherit the Joblib context's worker count, including
-queries by the default KNN head, use one worker. If a custom KNN sets its
-own `n_jobs`, choose its worker count separately.
+thread. The workers fit and score the folds. With refitting enabled,
+`GridSearchCV` then fits the selected model on the full input data in the
+process that called `search.fit`. If other threads in that process
+share warning state or native limits, coordinate the search and refit with
+those callers. Each fitted NMF classifier uses its default of one KNN worker.
+Configure a custom KNN separately through its own `n_jobs` parameter.
+
+In three-fold logistic regression grids on Windows and Linux with Python
+3.12, two Loky workers reproduced all 108 serial split scores across SPA, CD
+and MU (accuracy and negative log loss). Each search also reproduced the
+serial ranking, selected regularization parameter, refit labels and
+probabilities. With the threading backend, the Windows SPA grid selected
+`C=10` instead of the serial `C=0.1`. On the first eleven rows of the data
+used for refitting, the two models predicted identical labels. Their
+predicted probabilities differed on each of those eleven rows.
 
 For a completed search, inspect each candidate's per-split test scores in
-`cv_results_`, across all scoring metrics. If any fits or scores failed,
-rerun the entire grid with the original folds, seed and strict error handling
-before using the ranking or refitted estimator.
+`cv_results_` across all scoring metrics. With a finite `error_score` such as
+`0.0`, a failed fold can have the same score as a successful fold. Check for
+`FitFailedWarning` and scoring-failure warnings. If a fold failed or you
+cannot tell whether a finite fallback was used, rerun the entire grid on the
+original folds with the same seed, `error_score="raise"`, and serial or Loky
+execution before using the ranking or refitted estimator.
 
 ### Training coordinates
 
@@ -1191,6 +1520,54 @@ joblib's reusable loky process pool. Smaller queries execute in the caller.
 For many small in-memory blocks, Joblib can send several blocks to a worker
 in one submission. The solver still processes each block separately and returns
 the coordinates in input row order.
+
+SPA workers execute in separate Python processes with their own warning
+filters. A callback in a worker can issue a convergence warning that the
+caller never receives. A warning can also arise when a worker reconstructs
+an input before the solver starts. To inspect the coverage of a direct
+`FeatureSPA.transform` or `NMFClassifier.transform` call, wrap that call
+in `projection_warning_coverage()`:
+
+```python
+from supervised_nmf import projection_warning_coverage
+
+with projection_warning_coverage() as coverage:
+    coordinates = model.transform(X)
+if coverage.incomplete:
+    print("Worker warnings may be missing from this projection.")
+```
+
+The receipt remains readable if the transform raises. Each scope accumulates
+the package SPA projections it observes. Wrap one call for an individual
+result. When synchronous code starts an event loop on the same thread, a
+scope also covers work that inherits it while that loop runs. This can include
+a side task. A scope opened inside an existing asyncio task follows that
+task and its direct awaits when the runtime exposes a reliable task identity.
+If the runtime cannot identify the task, the receipt can include other work
+that inherits its context on the same loop and thread. If the loop itself
+cannot be identified, the scope can include inherited work on that thread.
+An incomplete receipt
+means a projection block was handed off for worker execution or its execution
+could not be verified after a failed
+handoff. A small query or Joblib's synchronous fallback can run in the
+caller even when multiple workers were requested. Application-managed
+threads, tasks and processes can create a receipt for their own operations.
+Use `projection_workers=1` when a callback needs the caller's original object
+and warning filters for work performed on the calling thread. A callback can
+still start its own thread or subprocess. A clear receipt says nothing about
+warnings in that delegated work. The application controls how its worker
+returns those warnings.
+
+Held-out `evaluate_classifier` records coverage in its execution scope
+automatically. Work a custom predictor delegates to unrelated application
+threads, processes or tasks with their own contexts falls outside that scope. An
+otherwise successful evaluation with incomplete coverage has status
+`provisional_worker_warning_coverage`. The report sets
+`diagnostics["projection_worker_warning_coverage"]` to `"incomplete"`,
+including when prediction fails. It preserves warnings already observed,
+the original failure and stronger evidence such as observed nonconvergence.
+The coverage field records uncertainty about worker warnings.
+
 Compatible calls reuse workers automatically, including across models; no
 pool or cached fitted basis is serialized with an estimator. First use pays
 startup cost, and joblib retires idle workers. `projection_native_threads=1`
@@ -1233,7 +1610,7 @@ accessing a missing control raises `AttributeError` instead of silently
 selecting SciPy or default resource limits. Existing input and value validation
 still applies. The `"auto"` constructor default, explicit
 `projection_solver="scipy"` option and numerical fallback behavior are unchanged.
-Missing fields from older releases are not filled during loading; see the
+Missing projection controls from older releases are not filled during loading. See the
 [persistence support boundary](#model-persistence).
 
 ### Saved decisions
@@ -1541,6 +1918,93 @@ estimators to reconstruct from text. Resume uses the supplied original grid.
 For `calibration_search`, set `report = result.report`. For either specialized
 search, use the returned dictionary as `report`. This gives the qualified CV
 order, with earlier candidates first when their scores tie.
+
+A custom prediction method on an exact `NMFClassifier` can call the stock
+rowwise MU projection more than once in a calibration fold. A positive
+iteration-cap count in any observed call disqualifies that fold and candidate,
+even if the last projection converged and no warning reached the fold recorder.
+The fold retains the score computed from the returned predictions. Its
+`diagnostics["last_transform_converged"]` and other `last_transform_*`
+fields continue to describe the projection selected for the prediction report.
+If a prediction returns deferred labels, calibration also observes stock
+rowwise MU calls made while converting those labels to an array. When the
+public prediction had no projection and conversion completes one on the fitted
+classifier, the diagnostics describe that projection. A conversion callback
+can also return cached labels, so observing a projection does not establish
+that its coordinates determined the labels.
+
+Under versions 2 through 4 of `identity["mu_rowwise_cap_policy"]`, the fold's
+optional `mu_rowwise_query_evidence` lists stock rowwise calls with a
+cap or a convergence warning observed locally or during replay, in execution order.
+Each entry with a cap gives `capped_rows` and `query_rows` for that call.
+`reported` identifies the entry supplying the latest projection diagnostics.
+`warnings` contains the locally captured messages. A corresponding integer in
+`replayed` indexes the same warning observed in the fold log during replay.
+A null entry means the recorder could not identify that replay. The
+half-open interval `[warning_start, warning_stop)` bounds the fold warning
+indices observed during the projection. An optional `replay_windows` entry
+gives the local warning position, the first outer index, and the records
+observed while replaying that one warning. These details are retained when
+the outer display changed or the recorder saw additional or replacement
+warnings. A callback or a peer can emit more than one record during a replay,
+so the observed window alone cannot establish their origin. A null local
+position means the fold observed a convergence warning during replay
+and has no corresponding local message position. This can happen when
+the replay started with another warning category or a deferred projection
+raised before it finished rendering its messages.
+A projection can therefore have a replay window even with no local convergence
+warnings or capped rows. Version 1 archives retain the latest projection's cap
+evidence. Earlier warning-only archives and version 1 archives use their
+recorded rules when read. Their contents do not establish how many earlier
+projections reached the cap.
+
+Exact-classifier checkpoints written with policy version 3 or later can
+record work performed while converting returned labels. If a custom
+predictor supplies a score without a completed projection on the fitted
+classifier, `nmf_custom_predict_without_projection` can be true and
+`last_transform_performed` false. If the reported projection first took
+place during conversion and used a solver other than rowwise MU,
+`nmf_output_projection_replay` can describe its local warning messages and
+their replay in the fold. The optional `nmf_output_warning_observation`
+records convergence warnings observed during label conversion that have
+no corresponding replay record. A callback may use another fitted model or
+issue a warning while formatting a message. This observation identifies
+when the fold saw the warning. Only a rowwise MU query record on the fitted
+classifier supplies its capped-row count.
+
+New exact-classifier checkpoints use `rowwise-mu-query-cap-v4`. A convergence
+warning can come from a fitted KNN head, from a custom `predict` method, or
+from another model that method calls before returning labels. The fold keeps
+the warning and any measured score. Its optional
+`nmf_predict_warning_observation` records where the warning appeared in the
+fold log. A warning from another model can make the fold
+nonconverged even when the fitted classifier performed no validation projection.
+The optional `nmf_score_warning_observation` records convergence warnings
+observed during scoring outside label conversion. Those warnings remain in
+the fold log and can also make the fold nonconverged. The reader uses these
+observations when loading a completed report or resuming an interrupted
+search. Earlier checkpoints retain the evidence their writers recorded.
+If an older checkpoint was rejected because it lacks the origin of a solver
+warning, rerun the search with a fresh checkpoint path.
+
+A custom transform can return coordinates and publish only some
+`last_transform_*` fields, or none. When the stock projection record is
+absent, `nmf_custom_projection_report` identifies the custom dispatch
+and lists the diagnostic fields it supplied. The fold retains its score,
+warnings, and fit diagnostics. If looking up `predict` raises before the
+method runs, a failed fold can record `dispatch="predict_lookup"` along
+with the original exception.
+
+If the projection selected for a custom `predict` report failed,
+`last_transform_error` retains its error. When the predictor handles that
+error, `nmf_custom_predict_projection_error` records whether it returned
+labels or raised a different exception. Returned labels can still produce a
+score. A reported projection failure disqualifies the fold. If the predictor
+returns labels from an earlier completed projection, the diagnostics can
+describe that earlier projection.
+Formatting a fold exception can itself emit a convergence warning. The fold
+keeps that warning in its log. The reader checks the fit and projection
+against the warnings recorded before exception formatting began.
 
 ```python
 qualified = sorted(
@@ -2090,8 +2554,49 @@ validation = evaluate_classifier(calibrated, X_validation, y_validation)
 ```
 
 The cutoff grid above uses the absolute-screening `classifier` configured at
-the start of this page. Suitable ranges depend on the dataset. Any
-failed or nonconverged required fold disqualifies its candidate. The report
+the start of this page. New calibration runs record warning coverage during
+each fold's training and validation prediction and during each candidate's
+full-data refit. In `calibration_search`, validation coverage includes work
+done when the returned labels are converted to an array. The call and the
+conversion each have their own observation scope. A context saved during
+`predict` expires at return, and a separate task can have its own scope.
+The prediction timer ends when `predict` returns. The scoring metric runs
+after the conversion scope closes. An otherwise valid scored fold with incomplete or unknown applicable SPA
+coverage retains its individual score and receives the status
+`provisional_worker_warning_coverage`. It cannot qualify the candidate for
+selection. An otherwise successful full-data refit with this status advances
+the search to the next qualified candidate. The same coverage requirement
+applies to heads that share an SPA representation. In a shared KNN grid,
+worker activity during a head's prediction or conversion of its returned
+labels counts toward validation coverage. A separate projection started by
+the scoring metric after those labels are available does not disqualify
+the head.
+
+A validation fold can also carry `knn_worker_warning_coverage="potentially_incomplete"`
+when its fitted BallTree used a Python distance function and the package finds
+evidence that the query dispatched work to processes. A warning from that distance
+function can stay in the worker. Calibration keeps the measured score and treats
+an otherwise valid fold as provisional. In a shared-neighbor grid this applies
+to the neighbor counts whose validation queries produced the evidence. A
+worker query observed during shared preprocessing also qualifies folds that
+use those validation coordinates. If a
+process job was observed but its connection to the distance calculation is
+unclear, `knn_worker_warning_attribution="unverified"` records that uncertainty
+and the score remains eligible unless another condition disqualifies it.
+
+The report's `provisional_score_leader` gives the candidate index and mean
+score of the highest-scoring candidate disqualified solely by coverage, when
+all its required folds produced scores. The mean uses the same fold weights
+and declaration-order tie rule as the qualified ranking. If coverage leaves
+the search without a winner, `coverage_selection_reason` records whether the
+gap affected CV, full-data refitting, or occurred alongside other exclusions.
+A process-only grid can score perfectly on every fold and still return the
+training-majority fallback. With `refit=False` it can return no selection.
+The report preserves those scores so the reader can assess that consequence.
+Checkpoints keep the qualification rules and selections recorded by their
+writer. A new-policy search requires compatible phase evidence to resume.
+
+Any failed or nonconverged required fold disqualifies its candidate. The report
 retains each attempt, parameters, warnings, folds, selected dimensions, and
 timings. If no candidate qualifies in CV or all qualifying candidates fail
 the full-training refit, standalone `calibration_search(..., refit=True)`
@@ -2489,7 +2994,7 @@ during that call. A plain `FunctionTransformer()` can warn when pandas or
 Polars output is requested. An identity transformer can also invoke user code
 when it reads the columns of a caller-provided named table. In either case,
 the report retains fitted convergence, classifier iterations and feature
-selection, and omits call-local projection details. The NMF fit times describe its own fit and
+selection, and omits latest-transform details. The NMF fit times describe its own fit and
 exclude the search's cross-validation time. For supported preprocessing
 steps such as ordinary scaling, median imputation, PCA, a column selection,
 or a fitted `BinaryScreening` step, `diagnostics["n_features_in"]` describes
@@ -2499,8 +3004,32 @@ A leading `BinaryScreening` step named
 `screen` also reports its selection in the original columns.
 Read the NMF's selected indices and fit times from
 `diagnostics["final_estimator"]`; the indices refer to the columns that
-reached the NMF. In this case the report omits call-local projection fields
-because a preprocessor can also call the fitted model.
+reached the NMF.
+
+After preprocessing, a standard pipeline can report the latest held-out
+projection when the evaluator observes a stock prediction on the fitted NMF
+and finds that same result array with the same values when the public method
+returns and when evaluation reads the outputs. Writes that restore those
+values between observations cannot be distinguished. For these arrays the
+metrics and saved predictions use the values observed before fit diagnostics
+are read.
+When the wrapper returns a probability array subclass, validation and ranking
+use that score object. If evaluation can verify NumPy's standard list
+representation for the numeric values, it copies the scores after computing
+the metrics. For a masked array with standard NumPy data and mask access it
+also copies the mask, so masked entries remain `null` in the saved probabilities.
+Other score objects keep their public serialization behavior when the evaluator
+assembles the report, after it reads fit diagnostics.
+A pipeline with `MinMaxScaler`, for example, can report a successful training fit and a failed CD or MU
+projection on new observations. When labels and scores require separate public
+calls, the latest projection describes the last call. An observed rowwise MU
+cap in an earlier prediction that supplied a returned output still qualifies
+the evaluation. A preprocessing step or a KNN weights callback can project
+other rows on the same fitted NMF and discard them. Such work cannot establish
+the convergence of the projection used for the returned output. A wrapper
+that replaces or modifies the result still supplies its own predictions.
+The latest projection is shown as unavailable when its convergence cannot
+be attributed to that call.
 
 A refitted search checks the original template's scikit-learn tags, then
 predicts with its winning estimator. For example, a search can start with
@@ -2516,7 +3045,7 @@ report can still describe the stored NMF fit under
 `diagnostics["refitted_estimator"]`. Its feature indices refer to the NMF's
 own input. A recorded fit failure to converge makes the result
 `provisional_nonconvergence`. This fit record does not identify which model
-a callback used inside a public call. The report omits call-local projection
+a callback used inside a public call. The report omits latest-transform
 details on this path.
 
 On this stored-fit reporting path, the raw selection counts and indices for a
@@ -2537,8 +3066,18 @@ keeps their predictions and metrics, marks the result
 `provisional_refit_changed`, and omits the single-model fit record.
 A tag hook that raises before delegation produces a failed evaluation
 with the public error. After such a failure, the report can omit an input
-width that would require running a user-defined property. For unsupported fitted preprocessing or overridden
-prediction methods, evaluation uses the outer estimator's diagnostics.
+width that would require running a user-defined property. When preprocessing
+uses a custom transformer, an ordinary pipeline with the same stored terminal
+NMF can still report its fitted numerical phases. Overall fit uses the
+pipeline's own convergence flag when present. Classifier fit and classifier
+iterations describe the fitted prediction head. KNN has no iteration count.
+For a nested pipeline or refitted search, a failed terminal NMF fit also
+qualifies the evaluation when the same fitted model supplied all returned
+prediction outputs, even if their held-out projections converged.
+If evaluation observes a change in the pipeline's stored estimator across
+the public calls, it omits the single-model fit record. A successful pair of
+predictions keeps its measured metrics and receives status
+`provisional_estimator_changed`.
 
 ### Prediction policies during evaluation
 
@@ -2548,6 +3087,26 @@ policies. `predict_with_probabilities` is preferred when available.
 otherwise, available probabilities take precedence over decision margins for
 ranking metrics. Explicit combined methods keep their own label contract.
 The package does not replace a custom decision rule with probability argmax.
+
+For an explicit combined method, `prediction_operation` records
+`predict_with_probabilities_call` or `predict_with_decision_function_call`.
+This identifies the single public prediction call. An unmodified fitted
+`NMFClassifier` with its stock coordinate path shares one projection across
+both outputs. A custom combined method or coordinate transform can change
+how many projections run.
+
+When the evaluator runs a pipeline's preprocessing and head itself, a
+`joint_label_and_probability_prediction` or `joint_label_and_margin_prediction`
+operation ends in `_one_projection` for one shared pass through the active
+preprocessing stages. Both outputs use the result of that pass. The suffix
+`_no_projection` means the evaluator called zero preprocessing stages, as
+in a head-only pipeline or one with only `None` or `"passthrough"` before
+the head. A pass can include several stages, and a stage or a callback can
+perform additional computations internally.
+
+Older reports used `_one_projection` for explicit combined methods and for
+eligible pipelines with an empty preprocessing pass. To establish a count
+for one of those reports, consult the implementation or recorded calls.
 
 Evaluation isolates inputs to in-place operations such as
 `StandardScaler(copy=False)`. When labels and scores require separate

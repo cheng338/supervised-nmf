@@ -33,25 +33,24 @@ the original work has yet to be selected. See [LICENSE](LICENSE) and the
 
 # Installation
 
-Use Python 3.11 or later. Download the wheel from the
-[GitHub release](https://github.com/cheng338/supervised-nmf/releases/tag/v0.6.5),
-then run this command in the download directory.
+Use Python 3.11 or later. To install this 0.6.6 candidate from source, run
+the following command in its checkout or unpacked source distribution.
+Both include the examples, tests and study scripts.
 
 ```sh
-python -m pip install ./supervised_nmf-0.6.5-py3-none-any.whl
-```
-
-For the examples, tests and study scripts, use the matching source archive or
-clone the release.
-
-```sh
-git clone --branch v0.6.5 https://github.com/cheng338/supervised-nmf.git
-cd supervised-nmf
 python -m pip install .
 ```
 
 Use `python -m pip install ".[examples]"` from the source directory for image
 examples. The `study` extra also installs Matplotlib.
+
+Install a wheel by passing its filename to pip in the download directory.
+For the 0.6.6 wheel, use the command below. Published wheels are available
+on the [releases page](https://github.com/cheng338/supervised-nmf/releases).
+
+```sh
+python -m pip install ./supervised_nmf-0.6.6-py3-none-any.whl
+```
 
 # Quick start
 
@@ -85,6 +84,8 @@ for KNN and logistic regression. For the linear SVM, use
 `model.decision_function(X_test)` for decision margins.
 See the [classifier reference](docs/api.md#classifier) for fitted attributes
 and [fit diagnostics](docs/api.md#fit-diagnostics) for convergence and warnings.
+If several application threads call the model, see
+[coordinating independent requests](docs/api.md#coordinating-independent-requests) for the shared-lock example.
 
 ## Training-only tuning
 
@@ -222,5 +223,5 @@ python -I scripts/check_wheel.py
 
 # Changelog
 
-See the [0.6.5 release notes](docs/releases/release-0.6.5.md) for upgrade guidance
+See the [0.6.6 release notes](docs/releases/release-0.6.6.md) for upgrade guidance
 and the [changelog](CHANGELOG.md) for release history.

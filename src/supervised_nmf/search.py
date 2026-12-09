@@ -16,6 +16,7 @@ from sklearn.pipeline import Pipeline
 
 from .classifier import NMFClassifier
 from ._calibration import _validate_scoring
+from ._calibration_coverage import _KNN_WARNING_POLICY, set_coverage_leader
 from ._feature_names import _input_feature_names
 from ._search_diagnostics import mark_inactive_refinement
 from .evaluation import _check_transform_output, _digest, _jsonable, _search_identity, refinement_diagnostics
@@ -24,8 +25,8 @@ from ._labels import _check_labeled_data, _validate_class_labels
 from ._neighbors import _is_integer_index
 from .screening import BinaryScreening
 from .study import (
-    _calibration_knn_grid, _check_captured_folds, _checkpoint_lock, _rank_axis_kind, _read_receipt, _runtime_identity,
-    _write_receipt, calibration_knn_grid,
+    _PROJECTION_WARNING_POLICY, _calibration_knn_grid, _check_captured_folds, _checkpoint_lock, _rank_axis_kind,
+    _read_receipt, _runtime_identity, _write_receipt, calibration_knn_grid,
 )
 from .validation import _rank_count, _validate_fixed_seed, _validate_threads, build_cv_folds, validate_metadata
 
@@ -164,6 +165,8 @@ def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
     runtime = _runtime_identity(estimator, threads, candidates)
     identity = _jsonable({
         "schema_version": 2, "method": "bounded_coordinate_rank_expansion",
+        "projection_warning_policy": _PROJECTION_WARNING_POLICY,
+        "knn_warning_policy": _KNN_WARNING_POLICY,
         "calibration": _search_identity(estimator, candidates, X, y, cv, seed, threads,
                                          refit=False, groups=groups, folds=pairs, data_ids=data_ids,
                                          scoring=scoring, _feature_names=feature_names),
@@ -211,6 +214,26 @@ def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
             if rng_limits and (any(directory.glob("stage-*/identity.json")) or any(directory.glob("stage-*/folds/*.json"))
                                or any(directory.glob("stage-*/report.json")) or (directory / "report.json").exists()):
                 raise ValueError("Saved rank-search stages with unverified randomness or captured state require their original identity.")
+            # Each child records its own explicit grid. Only the rank-search
+            # header or final report identifies its outer expansion policy.
+            stage_fingerprints = {}
+            if (directory / "report.json").exists():
+                saved_report = _read_receipt(directory / "report.json")
+                if saved_report.get("fingerprint") != fingerprint or saved_report.get("identity") != identity:
+                    raise ValueError("Existing rank-search evidence belongs to a different identity. Use a fresh directory.")
+                stage_fingerprints = {f"stage-{index:03d}": stage["fingerprint"]
+                                      for index, stage in enumerate(saved_report["stages"])}
+            for stage_directory in directory.glob("stage-*"):
+                stage_manifest = stage_directory / "identity.json"
+                stage_report = stage_directory / "report.json"
+                fold_paths = list((stage_directory / "folds").glob("*.json"))
+                if stage_manifest.is_file() or stage_report.is_file() or fold_paths:
+                    expected = stage_fingerprints.get(stage_directory.name)
+                    if (expected is None
+                            or stage_manifest.is_file() and _digest(_read_receipt(stage_manifest)) != expected
+                            or stage_report.is_file() and _read_receipt(stage_report).get("fingerprint") != expected
+                            or any(_read_receipt(path).get("identity") != expected for path in fold_paths)):
+                        raise ValueError("Saved rank-search stages require their original rank-search identity.")
             _write_receipt(manifest, identity)
         while True:
             if _runtime_identity(estimator, threads, candidates) != runtime:
@@ -294,6 +317,8 @@ def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
             "fingerprint": fingerprint, "identity": identity, "stages": stages,
             "scoring": scoring,
             "candidates": all_candidates,
+            "ranked_candidate_indices": [row["index"] for row in sorted(
+                (row for row in all_candidates if row["valid"]), key=lambda row: (-row["mean_score"], row["index"]))],
             "selected_parameters": incumbent["parameters"] if incumbent else None,
             "selected_candidate_index": incumbent["index"] if incumbent else None,
             "selected_mean_score": incumbent["mean_score"] if incumbent else None,
@@ -315,6 +340,7 @@ def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
             "reused_representation_folds": sum(stage["reused_representation_folds"] for stage in stages),
             "current_call_wall_seconds": time.perf_counter() - start,
         })
+        set_coverage_leader(report)
         _check_transform_output(runtime["sklearn_transform_output"])
         _write_receipt(directory / "report.json", report)
         return report

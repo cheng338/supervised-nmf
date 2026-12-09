@@ -24,6 +24,7 @@ from sklearn import __version__ as _SKLEARN_VERSION, get_config
 
 from ._concurrency import ConcurrentOperationError, warning_state_guard
 from ._input_copy import _private_head_query
+from ._knn_coverage import run_knn_query
 from ._knn_execution import _NUMPY_COUNTS, call_nmf_knn_head, check_knn_query
 from ._labels import _label_values
 
@@ -161,7 +162,7 @@ def _installed_query_code(module, *, all_definitions=False):
                 definitions.extend(child for child in item.co_consts if type(child) is CodeType)
             return found
         names = _QUERY_METHODS | {"compute", "valid_metrics", "is_usable_for", "__sklearn_tags__",
-                                  "_get_tags", "_more_tags", *_TREE_JOBLIB_METHODS,
+                                  *_TREE_JOBLIB_METHODS,
                                   "with_config", "with_config_and_warning_filters",
                                   "configure", "effective_n_jobs", "compute_batch_size"}
         methods = {method.co_qualname: method for owner in definitions for method in owner.co_consts
@@ -494,20 +495,16 @@ def _capture_callback_bindings(slots, functions):
             continue
         module = sys.modules[owner.__module__]
         code = _installed_query_code(module)
-        names = ("__sklearn_tags__",)
-        if _SKLEARN_VERSION.startswith("1.6."):
-            names += ("_get_tags", "_more_tags")
-        for name in names:
-            namespace = vars(owner)
-            function = namespace.get(name, _CALLBACK_MISSING)
-            key = owner.__name__ + "." + name
-            if function is not _CALLBACK_MISSING or key in code:
-                if not _capture_query_function(function, module, key, slots, functions):
-                    return False
-            slots.append((namespace, name, function))
-        if "__sklearn_is_fitted__" in vars(owner):
+        namespace = vars(owner)
+        function = namespace.get("__sklearn_tags__", _CALLBACK_MISSING)
+        key = owner.__name__ + ".__sklearn_tags__"
+        if function is not _CALLBACK_MISSING or key in code:
+            if not _capture_query_function(function, module, key, slots, functions):
+                return False
+        slots.append((namespace, "__sklearn_tags__", function))
+        if "__sklearn_is_fitted__" in namespace:
             return False
-        slots.append((vars(owner), "__sklearn_is_fitted__", _CALLBACK_MISSING))
+        slots.append((namespace, "__sklearn_is_fitted__", _CALLBACK_MISSING))
 
     for name in _CALLBACK_JOBLIB_FUNCTIONS:
         namespace = vars(_callback_parallel)
@@ -822,11 +819,13 @@ def _stock_process_tree(head, query):
     state = vars(head)
     method = state.get("_fit_method")
     tree = state.get("_tree")
+    weights = state.get("weights")
     spec = _FULL_MEMBERSHIP_TREES.get(method) if type(method) is str else None
     count_type = type(state.get("n_neighbors"))
     if (spec is None or type(tree) is not spec[0]
             or (count_type is not int and not any(count_type is cls for cls in _NUMPY_COUNTS))
-            or type(state.get("weights")) is not str or state["weights"] not in ("uniform", "distance")
+            or "weights" not in state
+            or (weights is not None and (not _plain_knn_string(weights) or weights not in ("uniform", "distance")))
             or type(state.get("metric")) is not str or type(state.get("effective_metric_")) is not str
             or state["effective_metric_"] != "euclidean" or type(state.get("effective_metric_params_")) is not dict
             or state["effective_metric_params_"]
@@ -1039,9 +1038,10 @@ class _KNNQueryReuse:
     """
 
     def __init__(self, models, query, *, _study_call_contract=None, _head_fit_input=None,
-                 _query_values=None, _native_input_validation=False, _nmf_head=False):
+                 _query_values=None, _native_input_validation=False, _nmf_head=False, _nmf_knn_jobs=None):
         self.models = models
         self._nmf_head = _nmf_head
+        self._nmf_knn_jobs = _nmf_knn_jobs
         self.query = query
         # Only the study can identify the array it just passed to every head's fit.
         self._fresh_kd_coordinates = _head_fit_input if type(_head_fit_input) is np.ndarray else None
@@ -1742,10 +1742,12 @@ class _KNNQueryReuse:
 
     def _public(self, model, probabilities):
         if self._nmf_head:
-            return call_nmf_knn_head(model, self.query, "predict_proba" if probabilities else "predict")
+            return call_nmf_knn_head(model, self.query, "predict_proba" if probabilities else "predict",
+                                     self._nmf_knn_jobs)
         check_knn_query(model, self.query)
-        return (model.predict_proba(self.query) if probabilities
-                else model.predict(self.query))
+        if probabilities:
+            return run_knn_query(model, "predict_proba", model.predict_proba, self.query)
+        return run_knn_query(model, "predict", model.predict, self.query)
 
     def query_records(self):
         """Return JSON-compatible shared-cost records, excluding query arrays."""

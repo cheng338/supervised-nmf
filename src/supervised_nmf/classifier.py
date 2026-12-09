@@ -1,11 +1,14 @@
 """Screening and NMF classification, based on Chang Cheng's original scripts."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import copy, deepcopy
+from functools import update_wrapper
 from inspect import getattr_static
 from numbers import Integral, Real
 from operator import index
+import sys
+from threading import local
 from types import FunctionType, GetSetDescriptorType, MethodType, SimpleNamespace
 import time
 import warnings
@@ -25,18 +28,24 @@ from sklearn.utils.metaestimators import available_if
 from sklearn.utils.validation import _generate_get_feature_names_out, check_consistent_length, check_is_fitted
 
 from .decomposition import FeatureSPA, _SPA_FIT
-from ._concurrency import shared_state_guard, warning_state_guard
+from ._concurrency import _guard_warning_state, shared_state_guard, warning_state_guard
 from ._feature_names import _check_input_features
+from ._knn_coverage import _observe, run_knn_query
 from ._knn_execution import call_nmf_knn_head, check_knn_query, knn_may_set_native_limits
 from ._labels import _label_values, _validate_class_label, _validate_class_labels
 from ._mu import transform_mu
-from ._mu_rowwise import transform_mu_rowwise
+from ._mu_rowwise import _STOCK_ROWWISE_MU, transform_mu_rowwise
 from ._projection import (
     _ProjectionScope, _current_projection_counts, _projection_operation,
     _qr_raw_class_attribute, _stock_projection_method, _with_projection_counts,
     validate_projection_parameters,
 )
+from ._calibration_pipeline_coverage import (
+    declared_training_transform, observe_subclass_training_transform, record_training_transform,
+)
+from ._projection_coverage import _current_owner, _UNKNOWN_TASK, projection_warning_coverage
 from ._residual import reconstruction_error
+from ._set_output import _OutputOwnership
 from .screening import BinaryScreening, _binary_data, _clear_fitted_attributes, _nonnegative_array
 
 
@@ -53,13 +62,36 @@ class _ProjectionSettings(dict):
     __slots__ = ("counts",)
 
 
+def _nmf_rank_error(rank, n_samples, n_features, *, before_screening=False):
+    """Describe the dimensional bound without formatting a user-supplied object."""
+    reason = "n_components must be an integer in the range"
+    if type(rank) is int or any(type(rank) is np.dtype(code).type for code in np.typecodes["AllInteger"]):
+        value = int(rank)
+        # Even Python's lowest decimal conversion limit permits a 2048-bit integer.
+        if value.bit_length() <= 2048:
+            reason = f"n_components={value} is outside the valid range"
+    sample = "sample" if n_samples == 1 else "samples"
+    feature = "feature" if n_features == 1 else "features"
+    stage = "input" if before_screening else "selected"
+    return ValueError(f"{reason} [1, {min(n_samples, n_features)}] for "
+                      f"{n_samples} training {sample} and {n_features} {stage} {feature}.")
+
+
 _STOCK_TRANSFORM_MU = transform_mu
 
 
-def _project_coordinates(project, decomposition, X, counts):
+_MISSING_FIT_RECEIPT = object()
+
+
+def _project_coordinates(project, decomposition, X, counts, *, _projection_diagnostics=None):
+    if _projection_diagnostics is not None and project is _STOCK_ROWWISE_MU:
+        return project(decomposition, X, _projection_diagnostics=_projection_diagnostics)
     if counts is not None and project is _STOCK_TRANSFORM_MU:
         return project(decomposition, X, _spa_counts=counts)
     return project(decomposition, X)
+
+
+_STOCK_PROJECT_COORDINATES = _project_coordinates
 
 
 def _is_own_transform(estimator, transform):
@@ -112,10 +144,215 @@ def _snapshot_public_projection(estimator):
     return snapshot
 
 
+class _CalibrationMUQuery:
+    """Replay positions observed in this fold while a stock MU query is active."""
+
+    def __init__(self, diagnostics, outer_warnings, *, returned_output_only=False):
+        self.diagnostics = diagnostics
+        self.outer_warnings = outer_warnings
+        self.returned_output_only = returned_output_only
+        self.replayed = []
+        self.replay_windows = []
+        self.start = len(outer_warnings)
+        self.stop = self.start
+
+    def observe_replay(self, warning, offset, position):
+        # warn() reuses an existing Warning instance. A same-text message from
+        # another emitter cannot identify this replay. A replaced dispatcher
+        # or another warning handler can legitimately leave no such witness.
+        stop = len(self.outer_warnings)
+        if offset == stop:
+            return
+        self.replay_windows.append((position, offset, stop))
+        if position is None:
+            return
+        for i in range(offset, stop):
+            observed = self.outer_warnings[i]
+            if observed.message is warning.message and observed.category is warning.category:
+                self.replayed[position] = i
+                break
+
+    def capture_warnings(self, caught):
+        positions = {}
+        messages = []
+        for i, warning in enumerate(caught):
+            if issubclass(warning.category, ConvergenceWarning):
+                positions[i] = len(positions)
+                if not self.returned_output_only:
+                    messages.append(str(warning.message))
+        self.replayed = [None] * len(positions)
+        self.diagnostics["last_transform_warnings"] = tuple(messages)
+        return positions
+
+    def finish(self):
+        self.stop = len(self.outer_warnings)
+        if len(self.replayed) != len(self.diagnostics["last_transform_warnings"]):
+            # A deferred projection raised before the ordinary transform
+            # rendered its messages. Retain actual outer replay windows
+            # without rendering a warning while its exception propagates.
+            self.replayed.clear()
+            self.replay_windows = [(None, lo, hi) for _, lo, hi in self.replay_windows]
+
+    def archive(self, reported, outer_records):
+        record = self.diagnostics
+        entry = dict(reported=reported is record, warnings=list(record["last_transform_warnings"]),
+                     replayed=self.replayed, warning_start=self.start, warning_stop=self.stop)
+        windows = []
+        for position, start, stop in self.replay_windows:
+            if position is None:
+                # A dispatcher can emit a convergence warning when forwarding
+                # any input category. Use the caller's existing classification.
+                if not any(outer_records[i]["is_convergence_warning"] for i in range(start, stop)):
+                    continue
+            elif (stop == start + 1 and self.replayed[position] == start
+                  and str.__eq__(outer_records[start]["message"], entry["warnings"][position]) is True):
+                continue
+            # Reuse the evaluator's actual displays. Rendering a Warning a
+            # third time could run arbitrary code and produce different text.
+            windows.append(dict(position=position, start=start,
+                                observed=[record.copy() for record in outer_records[start:stop]]))
+        if windows:
+            entry["replay_windows"] = windows
+        if "last_transform_mu_rowwise_capped_rows" in record:
+            entry["capped_rows"] = record["last_transform_mu_rowwise_capped_rows"]
+            entry["query_rows"] = record["last_transform_mu_rowwise_query_rows"]
+        if windows or entry["warnings"] or "capped_rows" in entry:
+            return entry
+        return None
+
+
+def _wrapped_mu_owner(owner):
+    if owner is not None and owner[2] is _UNKNOWN_TASK:
+        # No imported asyncio runtime means synchronous execution here. With
+        # an active or partially available runtime, unknown task/loop identity
+        # cannot separate a copied context on the same thread.
+        if owner[1] is not None or any(name in sys.modules for name in ("asyncio", "asyncio.events", "_asyncio")):
+            return None
+        return owner[0], None, None
+    return owner
+
+
+_wrapper_dispatches = local()
+
+
+def _owns_current_mu_context(owner):
+    current = _wrapped_mu_owner(_observe(_current_owner))
+    return (current is not None and owner is not None and owner[0] == current[0]
+            and owner[1] is current[1] and owner[2] is current[2])
+
+
+class _WrappedMUCap:
+    """Observe the stored recipient without assigning a projection to an output."""
+
+    observed = False
+    suspended = 0
+
+    def __init__(self, recipient, owner):
+        self.recipient = recipient
+        self.owner = _wrapped_mu_owner(owner)
+
+    def owns_current(self):
+        return _owns_current_mu_context(self.owner)
+
+    @contextmanager
+    def dispatch(self):
+        parents = getattr(_wrapper_dispatches, "active", ())
+        _wrapper_dispatches.active = (*parents, self)
+        try:
+            with self.scope():
+                yield
+        finally:
+            _wrapper_dispatches.active = parents
+
+    @contextmanager
+    def scope(self):
+        # A public method can run inside the surrounding availability and
+        # dispatch scope. Expire that earlier phase before entering the method.
+        previous = _projection_record.get()
+        nested = getattr(previous, "wrapped_mu", None) is self
+        if nested:
+            previous.wrapped_mu = None
+        binding = SimpleNamespace(capture=None, wrapped_mu=self)
+        token = _projection_record.set(binding)
+        try:
+            yield
+        finally:
+            # A nested method may have installed a fresh dispatch binding.
+            # A saved context from either phase must not rejoin a later call.
+            _projection_record.get().wrapped_mu = None
+            _projection_record.reset(token)
+            if nested:
+                _projection_record.set(SimpleNamespace(capture=None, wrapped_mu=self))
+
+    def call(self, method, X):
+        with self.scope():
+            return method(X)
+
+    def project(self, binding, operation, project, decomposition, rows, counts):
+        record = {}
+        try:
+            return operation(project, decomposition, rows, counts, _projection_diagnostics=record)
+        finally:
+            if (binding.wrapped_mu is self and not self.suspended
+                    and "last_transform_mu_rowwise_capped_rows" in record and self.owns_current()):
+                self.observed = True
+
+
+class _FoldProjectionBinding:
+    """Only the active projection scope can record work for a calibration fold."""
+
+    def __init__(self, scope, observer, single_transform):
+        self.scope = scope
+        self.token = None
+        self.observer = observer
+        self.single_transform = single_transform
+
+    @property
+    def capture(self):
+        # A foreign thread holding a copied context can still be checking its
+        # owner when the originating call expires and releases this binding.
+        scope, token = self.scope, self.token
+        if scope is None or self.observer is None or scope.suspended or scope.active_binding is not self:
+            return None
+        if not _owns_current_mu_context(scope.owner):
+            if scope.returned_output_only or _projection_record.get() is not self or token is None:
+                return None
+            # The public method still runs in its original Python context
+            # when a nonstandard asyncio runtime cannot identify the task.
+            # Reset succeeds only there, even if another context copied us.
+            try:
+                _projection_record.reset(token)
+            except (ValueError, RuntimeError):
+                return None
+            self.token = _projection_record.set(self)
+        if scope.active_binding is self and not scope.suspended:
+            return self.observer
+        return None
+
+    @capture.setter
+    def capture(self, value):
+        self.observer = value
+
+
 class _ProjectionCapture:
     """Collect projection evidence separately for each requested method call."""
 
-    def __init__(self, estimator):
+    # One held-out evaluation can make several public calls on this capture.
+    mu_rowwise_cap_observed = False
+    returned_output_only = False
+    custom_fold_predict = False
+    custom_predict_raised = False
+    custom_transform_observed = False
+    predict_lookup_failed = False
+    predict_warning_interval = None
+    score_warning_interval = None
+    output_warning_interval = None
+    output_projection_replay = None
+    nonrowwise_replays = None
+    suspended = False
+    active_binding = None
+
+    def __init__(self, estimator, *, fold_warnings=None):
         self.estimator = estimator
         self.record = None
         self.last_completed = _NO_COMPLETED_PROJECTION
@@ -124,14 +361,141 @@ class _ProjectionCapture:
         self._completed_attempt = False
         self._published_before = False
         self.public_diagnostics_written = False
+        self.fold_warnings = fold_warnings if type(estimator) is NMFClassifier else None
+        self.mu_queries = [] if self.fold_warnings is not None else ()
 
     def _use_stock(self, stock):
         if not stock:
             self.record = None
-        elif self.record is None:
+        elif self.record is None or self.fold_warnings is not None:
             self.record = dict(last_transform_performed=False, last_transform_converged=None,
                                last_transform_warnings=(), last_transform_error=None,
                                last_transform_seconds=0.0)
+
+    def archive_mu_queries(self, outer_records):
+        reported = self.reported_record()
+        return [entry for query in self.mu_queries if (entry := query.archive(reported, outer_records)) is not None]
+
+    def add_fold_query_evidence(self, fold):
+        from ._calibration_report import _phase_warning_records
+
+        warnings_ = fold["warnings"]
+        if self.mu_queries:
+            entries = self.archive_mu_queries(warnings_)
+            if entries:
+                fold["mu_rowwise_query_evidence"] = entries
+        if (self.custom_fold_predict and "score" in fold
+                and fold["diagnostics"].get("last_transform_performed") is False):
+            fold["nmf_custom_predict_without_projection"] = True
+        if (self.custom_fold_predict and type(self.record) is dict and self.record.get("last_transform_error") is not None
+                and self.reported_record() is self.record):
+            # The callback can handle a failed recipient projection, translate
+            # its exception or return labels whose validation fails later. Use
+            # the two existing error displays without formatting either again.
+            error = self.record["last_transform_error"]
+            if not self.custom_predict_raised:
+                fold["nmf_custom_predict_projection_error"] = {"outcome": "returned", "projection_error": error}
+            elif error != f"{fold['error_type']}: {fold['error']}":
+                fold["nmf_custom_predict_projection_error"] = {
+                    "outcome": "raised", "projection_error": error, "warning_stop": self.predict_warning_interval[1],
+                    "error_type": fold["error_type"], "error": fold["error"]}
+        if (self.fold_warnings is not None
+                and (self.custom_transform_observed or self.custom_fold_predict or self.predict_lookup_failed)
+                and "last_transform_performed" not in fold["diagnostics"]):
+            fields = sorted(name for name in fold["diagnostics"] if name.startswith("last_transform_"))
+            dispatch = "transform" if self.custom_transform_observed else "predict"
+            fold["nmf_custom_projection_report"] = {
+                "dispatch": "predict_lookup" if self.predict_lookup_failed else dispatch, "fields": fields}
+        if self.output_projection_replay is not None:
+            replay = self.output_projection_replay.archive(self.record, warnings_)
+            if replay is not None:
+                fold["nmf_output_projection_replay"] = replay
+        if self.predict_warning_interval is not None:
+            start, stop = self.predict_warning_interval
+            replays = [entry for query in self.nonrowwise_replays or ()
+                       if (entry := query.archive(self.reported_record(), warnings_)) is not None]
+            observed = _phase_warning_records(fold, start, stop, replays)
+            # A stock call's ordinary reported projection is already checked
+            # against its forwarded warnings. Additional receipts matter for
+            # callbacks, discarded projections or altered/suppressed replays.
+            exceptional = any(not q["reported"] or "replay_windows" in q or None in q["replayed"] for q in replays)
+            if observed or replays and (self.custom_fold_predict or exceptional):
+                observation = dict(warning_start=start, warning_stop=stop, records=observed)
+                if replays:
+                    observation["projection_replays"] = replays
+                fold["nmf_predict_warning_observation"] = observation
+        if self.output_warning_interval is not None:
+            start, stop, reported = self.output_warning_interval
+            observed = _phase_warning_records(fold, start, stop)
+            if observed:
+                fold["nmf_output_warning_observation"] = {
+                    "warning_start": start, "warning_stop": stop, "reported_projection": reported,
+                    "records": observed}
+        if self.score_warning_interval is not None:
+            start, stop = self.score_warning_interval
+            output = self.output_warning_interval
+            labels = output[:2] if output is not None else None
+            observed = _phase_warning_records(fold, start, stop, exclude=labels)
+            if observed:
+                observation = dict(warning_start=start, warning_stop=stop, records=observed)
+                if labels is not None:
+                    observation["output_interval"] = list(labels)
+                fold["nmf_score_warning_observation"] = observation
+
+    @contextmanager
+    def predict_dispatch_warnings(self):
+        if self.fold_warnings is None:
+            yield
+            return
+        # Both lookup and a fitted head can run user code, even when the
+        # resolved outer method is the original NMFClassifier.predict.
+        start = len(self.fold_warnings)
+        try:
+            yield
+        finally:
+            if self.custom_predict_raised or start < len(self.fold_warnings) or self.nonrowwise_replays:
+                self.predict_warning_interval = start, len(self.fold_warnings)
+
+    @contextmanager
+    def score_warnings(self):
+        if self.fold_warnings is None:
+            yield
+            return
+        start = len(self.fold_warnings)
+        try:
+            yield
+        finally:
+            if start < len(self.fold_warnings):
+                self.score_warning_interval = start, len(self.fold_warnings)
+
+    @contextmanager
+    def deferred_label_queries(self):
+        """Collect fold MU replays without replacing the public prediction's diagnostics."""
+        output = _ProjectionCapture(self.estimator, fold_warnings=self.fold_warnings)
+        output.returned_output_only = True
+        output.owner = _wrapped_mu_owner(_observe(_current_owner))
+        if type(self.record) is dict and self.record.get("last_transform_performed") is False:
+            output.nonrowwise_replays = []
+        start = len(self.fold_warnings)
+        try:
+            with output.scope():
+                yield
+        finally:
+            stop = len(self.fold_warnings)
+            self.mu_queries.extend(output.mu_queries)
+            # A deferred result may perform the fold's only projection.
+            # Keep the public call's selected diagnostics whenever it had
+            # a projection or a custom report. A completed conversion-time
+            # projection can fill the stock unperformed record otherwise.
+            completed = output.last_completed
+            reported = (type(self.record) is dict and self.record.get("last_transform_performed") is False
+                        and self.reported_record() is self.record and type(completed) is dict
+                        and completed.get("last_transform_performed") is True)
+            if reported:
+                self.record = completed
+                self.output_projection_replay = next(
+                    (query for query in reversed(output.nonrowwise_replays or ()) if query.diagnostics is completed), None)
+            self.output_warning_interval = start, stop, reported
 
     def _begin_attempt(self):
         self._selected = True
@@ -140,24 +504,40 @@ class _ProjectionCapture:
         self._published_before = self.public_diagnostics_written
         self.public_diagnostics_written = False
 
+    def failed_predict_lookup(self):
+        # Lookup may already have replaced the recipient's transform. Select
+        # its report without invoking that descriptor after prediction failed.
+        self.predict_lookup_failed = True
+        self._selected = True
+        self._use_stock(_observe(_has_own_transform, self.estimator, fallback=False))
+
     def resolve_transform(self):
         # A getter can run unrelated predictions before returning or raising.
         # Its work cannot complete the prediction that requested the callable.
         token = _projection_record.set(None)
+        observing_fold = self.fold_warnings is not None
+        if observing_fold:
+            self.suspended = True
         try:
             return self.estimator.transform
         except Exception:
             self._begin_attempt()
             self.record = None
+            self.custom_transform_observed = True
             raise
         finally:
+            if observing_fold:
+                self.suspended = False
             _projection_record.reset(token)
 
     @contextmanager
     def transform_scope(self, transform):
         # Prediction overrides can replace the method after capture starts.
         self._begin_attempt()
-        self._use_stock(_is_own_transform(self.estimator, transform))
+        stock = _is_own_transform(self.estimator, transform)
+        if not stock:
+            self.custom_transform_observed = True
+        self._use_stock(stock)
         with self.scope(single_transform=True):
             yield
 
@@ -209,19 +589,37 @@ class _ProjectionCapture:
             yield None
             return
         observer = None if single_transform and self.record is None else self
-        binding = SimpleNamespace(capture=observer, single_transform=single_transform)
+        fold = self.fold_warnings is not None
+        previous = self.active_binding
+        binding = (_FoldProjectionBinding(self, observer, single_transform) if fold
+                   else SimpleNamespace(capture=observer, single_transform=single_transform))
         token = _projection_record.set(binding)
+        if fold:
+            self.active_binding = binding
+            binding.token = token
         try:
             yield self.record
         finally:
             # A saved copy of the context must not acquire the report later.
             binding.capture = None
+            if fold:
+                self.active_binding = previous
+                token = binding.token
+                binding.token = binding.scope = None
             _projection_record.reset(token)
 
     def call(self, method, X):
         if not isinstance(self.estimator, NMFClassifier):
             return method(X)
+        if self.fold_warnings is not None:
+            self.owner = _wrapped_mu_owner(_observe(_current_owner))
+            self.custom_fold_predict = not (
+                type(method) is MethodType and method.__self__ is self.estimator
+                and method.__func__ is _CLASSIFIER_PREDICT)
+            self.nonrowwise_replays = []
         self._selected = False
+        if self.mu_queries:
+            self.mu_queries.clear()
         self.record = None
         self._direct_wrapper = self._completed_attempt = False
         self._published_before = self.public_diagnostics_written = False
@@ -229,6 +627,9 @@ class _ProjectionCapture:
             self.last_completed = _NO_COMPLETED_PROJECTION
             try:
                 result = method(X)
+            except Exception:
+                self.custom_predict_raised = self.custom_fold_predict
+                raise
             finally:
                 if not self._selected:
                     # No recipient projection or stock prediction dispatch.
@@ -249,7 +650,7 @@ def _capture_projection(estimator, *, single_transform=False):
     return capture.scope(single_transform=single_transform)
 
 
-def _record_warnings(operation, *, diagnostics=None):
+def _record_warnings(operation, *, diagnostics=None, mu_query=None):
     caught = []
     succeeded = False
     # Replay belongs to the same scope: another projection could otherwise
@@ -261,16 +662,25 @@ def _record_warnings(operation, *, diagnostics=None):
                 result = operation()
             succeeded = True
         finally:
-            if diagnostics is not None:
+            positions = None
+            if mu_query is not None:
+                positions = mu_query.capture_warnings(caught)
+            elif diagnostics is not None:
                 diagnostics["last_transform_warnings"] = tuple(
                     str(w.message) for w in caught if issubclass(w.category, ConvergenceWarning))
-            for warning in caught:
+            for i, warning in enumerate(caught):
+                position = positions.get(i) if positions is not None else None
+                if mu_query is not None:
+                    offset = len(mu_query.outer_warnings)
                 try:
                     warnings.warn(warning.message, warning.category, stacklevel=3)
                 except Warning:
                     # A promoted warning must not replace a pending solver error.
                     if succeeded:
                         raise
+                finally:
+                    if mu_query is not None:
+                        mu_query.observe_replay(warning, offset, position)
     messages = tuple(str(w.message) for w in caught if issubclass(w.category, ConvergenceWarning))
     return result, messages
 
@@ -289,6 +699,27 @@ def _head_supports(method):
     return check
 
 
+class _AvailablePrediction:
+    """Keep sklearn's fitted-head capability check inside warning ownership."""
+
+    def __init__(self, method, capability):
+        self._available = available_if(_head_supports(capability))(_guard_warning_state(method))
+        update_wrapper(self, method)
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            # sklearn defers the capability check until the unbound call.
+            return _guard_warning_state(self._available.__get__(None, owner))
+        # Guard outside available_if, which translates predicate errors to
+        # AttributeError. Contention must remain distinguishable from absence.
+        with warning_state_guard():
+            return self._available.__get__(instance, owner)
+
+
+def _available_prediction(capability):
+    return lambda method: _AvailablePrediction(method, capability)
+
+
 _FITTED_HEAD = object()
 
 
@@ -303,6 +734,9 @@ def _head_guard(estimator, head):
 @contextmanager
 def _head_without_projection_capture(estimator, head, capture):
     token = _projection_record.set(None)
+    output = capture if type(capture) is _ProjectionCapture and capture.fold_warnings is not None else None
+    if output is not None:
+        output.suspended = True
     try:
         with _head_guard(estimator, head):
             yield
@@ -310,12 +744,16 @@ def _head_without_projection_capture(estimator, head, capture):
         if capture is not None and capture.estimator is estimator:
             capture.complete()
     finally:
+        if output is not None:
+            output.suspended = False
         _projection_record.reset(token)
 
 
 def _head_query_scope(estimator, head=_FITTED_HEAD):
     binding = _projection_record.get()
-    if binding is None:
+    if binding is None or getattr(binding, "wrapped_mu", None) is not None:
+        # A head can call this same NMF again. The wrapper receipt only
+        # describes work during dispatch, including such an incidental query.
         return _head_guard(estimator, head)
     return _head_without_projection_capture(estimator, head, binding.capture)
 
@@ -385,6 +823,7 @@ class _FallbackNameMethod:
     def __init__(self, method):
         self.method = method
 
+    @_guard_warning_state
     def __get__(self, instance, owner):
         mro = owner.__mro__
         if any("get_feature_names_out" in vars(base) for base in mro[mro.index(_ClassifierComponentNames) + 1:]):
@@ -404,6 +843,7 @@ class _InheritedNameRoute:
     def __init__(self, declaring_class):
         self.declaring_class = declaring_class
 
+    @_guard_warning_state
     def __get__(self, instance, owner):
         target = owner if instance is None else instance
         return super(self.declaring_class, target).get_feature_names_out
@@ -461,14 +901,15 @@ class _ProviderOutputKeys:
         self.keys = keys
 
     def __get__(self, instance, owner):
-        if instance is not None and (
-            "get_feature_names_out" in object.__getattribute__(instance, "__dict__")
-            or _component_name_provider(owner) is not _NAME_MISSING
-            or _custom_attribute_lookup(owner)
-        ):
-            # sklearn checks availability on this instance before wrapping.
-            return self.keys
-        return ()
+        if instance is None:
+            return ()
+        with warning_state_guard():
+            if ("get_feature_names_out" in object.__getattribute__(instance, "__dict__")
+                    or _component_name_provider(owner) is not _NAME_MISSING
+                    or _custom_attribute_lookup(owner)):
+                # sklearn checks availability on this instance before wrapping.
+                return self.keys
+            return ()
 
 
 def _last_lookup_hook(cls):
@@ -496,20 +937,30 @@ def _enable_stock_name_fallback(cls):
             return _bind_attribute(local_hook, self)(name)
 
     def fallback(self, name):
-        try:
+        if type(name) is str and name != "get_feature_names_out":
             return call_user(self, name)
-        except AttributeError:
-            if name != "get_feature_names_out":
-                raise
-            owner = type(self)
-            # Let a more-derived hook see the miss. With no __getattr__,
-            # re-raising also preserves the primary hook's original exception.
-            if (getattr(owner, _last_lookup_hook(owner)) is not fallback
-                    or "transform" not in owner._sklearn_auto_wrap_output_keys
-                    or name in object.__getattribute__(self, "__dict__")
-                    or _component_name_provider(owner) is not _NAME_MISSING):
-                raise
-        return _ClassifierComponentNames.get_feature_names_out.__get__(self, owner)
+        # Inspect the spelling without invoking a str subclass's comparison.
+        is_feature_name = str.__eq__("get_feature_names_out", name) is True
+        with ExitStack() as ownership:
+            if is_feature_name:
+                ownership.enter_context(warning_state_guard())
+            try:
+                return call_user(self, name)
+            except AttributeError:
+                if not is_feature_name:
+                    # Even a different spelling may run user code here.
+                    ownership.enter_context(warning_state_guard())
+                if name != "get_feature_names_out":
+                    raise
+                owner = type(self)
+                # Let a more-derived hook see the miss. With no __getattr__,
+                # re-raising also preserves the primary hook's original exception.
+                if (getattr(owner, _last_lookup_hook(owner)) is not fallback
+                        or "transform" not in owner._sklearn_auto_wrap_output_keys
+                        or name in object.__getattribute__(self, "__dict__")
+                        or _component_name_provider(owner) is not _NAME_MISSING):
+                    raise
+            return _ClassifierComponentNames.get_feature_names_out.__get__(self, owner)
 
     fallback._snmf_stock_name_fallback = fallback
     setattr(cls, hook_name, fallback)
@@ -540,13 +991,14 @@ class _ClassifierComponentNames:
         return super().__setstate__(state)
 
     @_FallbackNameMethod
+    @_guard_warning_state
     def get_feature_names_out(self, input_features=None):
         """Return the fitted coordinate names, validating any supplied input names."""
         check_is_fitted(self, "n_components_")
         return _generate_get_feature_names_out(self, self.n_components_, input_features)
 
 
-class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin, BaseEstimator):
+class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin, _OutputOwnership, BaseEstimator):
     """Binary supervised NMF classifier with an overridable practical default.
 
     ``solver='spa'`` and ``screening='absolute'`` are practical starting defaults
@@ -587,6 +1039,13 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
     it does not change ``transform`` or ``training_coordinates_``. The fitted
     scaler and KNN are stored in a ``classifier_`` pipeline with steps ``'scale'``
     and ``'knn'``. This option is validated but unused by the other heads.
+
+    ``knn_n_jobs=1`` gives each newly fitted KNN one query worker, including
+    inside a parallel cross-validation call. With ``knn_n_jobs=2`` and
+    ordinary Joblib settings, a stock tree uses two Loky workers. With
+    ``knn_n_jobs=None``, the head inherits Joblib's worker count. Use
+    ``joblib.parallel_config(backend="loky", n_jobs=2)`` to select two
+    process workers for such a head. Changes take effect on the next fit.
 
     KNN ``weights='uniform'`` gives selected neighbors equal votes; optional
     ``'distance'`` uses inverse distances when nearer observations should have
@@ -727,11 +1186,16 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
     thread are supported. Use separate processes for concurrent evaluations.
     """
 
+    def __init_subclass__(cls, **kwargs):
+        original = declared_training_transform(cls)
+        super().__init_subclass__(**kwargs)
+        observe_subclass_training_transform(cls, NMFClassifier, original)
+
     def __init__(self, n_components=2, *, solver="spa", screening="absolute", percentile=10.0,
                  score_threshold=2.0, n_neighbors=5, weights="uniform", max_iter=20000,
                  tol=1e-4, random_state=None, training_coordinates="auto",
                  mu_projection="auto",
-                 classifier="knn", knn_normalization="none",
+                 classifier="knn", knn_normalization="none", knn_n_jobs=1,
                  logistic_C=1.0, logistic_max_iter=1000,
                  logistic_tol=1e-4, logistic_class_weight=None,
                  svm_C=1.0, svm_max_iter=20000, svm_tol=1e-5,
@@ -755,6 +1219,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         self.mu_projection = mu_projection
         self.classifier = classifier
         self.knn_normalization = knn_normalization
+        self.knn_n_jobs = knn_n_jobs
         self.logistic_C = logistic_C
         self.logistic_max_iter = logistic_max_iter
         self.logistic_tol = logistic_tol
@@ -786,6 +1251,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         tags.classifier_tags.multi_class = False
         return tags
 
+    @_guard_warning_state
     @_projection_operation
     def fit(self, X, y):
         return self._fit(X, y)
@@ -817,6 +1283,13 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
             return self.training_coordinates_.copy()
         return _with_projection_counts(counts, self, _CLASSIFIER_TRANSFORM, transform, X)
 
+    def __setstate__(self, state):
+        # Earlier constructors always fitted heads with n_jobs=None. Preserve
+        # that setting on clone/refit and leave any edited fitted head intact.
+        if isinstance(state, dict) and "knn_n_jobs" not in state:
+            state = {**state, "knn_n_jobs": None}
+        super().__setstate__(state)
+
     def _fit_with_screening(self, X, y, selector):
         """Reuse a selector fitted on this training fold by the study runner.
 
@@ -824,17 +1297,17 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         caller owns the fold/data binding and counts screening computation once.
         """
         # A study fit starts a fresh projection operation for this fold.
-        return _ProjectionScope(self, None).run(
-            lambda: self._fit(X, y, prepared_selector=selector))
+        with warning_state_guard():
+            return _ProjectionScope(self, None).run(
+                lambda: self._fit(X, y, prepared_selector=selector))
 
     def _fit(self, X, y, prepared_selector=None):
-        with warning_state_guard():
+        _clear_fitted_attributes(self)
+        try:
+            return self._fit_impl(X, y, prepared_selector)
+        except Exception:
             _clear_fitted_attributes(self)
-            try:
-                return self._fit_impl(X, y, prepared_selector)
-            except Exception:
-                _clear_fitted_attributes(self)
-                raise
+            raise
 
     def _fit_impl(self, X, y, prepared_selector=None):
         start = time.perf_counter()
@@ -874,6 +1347,16 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         if (not isinstance(self.knn_normalization, str)
                 or self.knn_normalization not in {"none", "sd"}):
             raise ValueError("knn_normalization must be 'none' or 'sd'.")
+        knn_n_jobs = self.knn_n_jobs
+        if self.classifier == "knn" and knn_n_jobs is not None:
+            if isinstance(knn_n_jobs, int) and not isinstance(knn_n_jobs, bool):
+                knn_n_jobs = int.__index__(knn_n_jobs)
+            elif isinstance(knn_n_jobs, np.integer) and not isinstance(knn_n_jobs, np.timedelta64):
+                knn_n_jobs = np.generic.item(knn_n_jobs)
+            else:
+                raise ValueError("knn_n_jobs must be None or a nonzero Python or NumPy integer.")
+            if knn_n_jobs == 0:
+                raise ValueError("knn_n_jobs must be None or a nonzero integer.")
         if self.classifier == "linear_svm" and threshold is not None:
             raise ValueError("decision_threshold requires probabilities and is unavailable for linear_svm.")
         if self.classifier in {"logistic", "linear_svm"}:
@@ -944,8 +1427,11 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
             X_selected = np.asarray(X_selected)
             selected_features = selector.get_support(indices=True)
         screen_seconds = time.perf_counter() - stage
-        if isinstance(self.n_components, bool) or not isinstance(self.n_components, Integral) or not 1 <= self.n_components <= min(X_selected.shape):
-            raise ValueError("n_components must be between 1 and min(training samples, selected features).")
+        if isinstance(self.n_components, bool) or not isinstance(self.n_components, Integral):
+            raise _nmf_rank_error(None, *X_selected.shape)
+        rank = self.n_components
+        if not 1 <= rank <= min(X_selected.shape):
+            raise _nmf_rank_error(rank, *X_selected.shape)
         if not np.any(X_selected):
             raise ValueError("Factorization requires at least one positive training value.")
         if self.solver in {"cd", "mu"}:
@@ -969,15 +1455,25 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         factorization_seconds = time.perf_counter() - stage
         stage = time.perf_counter()
         projection_warnings = ()
+        training_coverage = None
         if training_coordinates_mode == "transform":
             projection_transform = transform_mu_rowwise if mu_projection_mode == "rowwise" else transform_mu
-            W, projection_warnings = _record_warnings(lambda: _project_coordinates(
-                projection_transform, decomposition, X_selected, projection_counts or None))
+
+            def project_training():
+                nonlocal training_coverage
+                scope = projection_warning_coverage() if type(decomposition) is FeatureSPA else nullcontext()
+                with scope as training_coverage:
+                    return _project_coordinates(projection_transform, decomposition, X_selected,
+                                                projection_counts or None)
+
+            W, projection_warnings = _record_warnings(project_training)
         training_projection_seconds = time.perf_counter() - stage
         stage = time.perf_counter()
         y = _label_values(y)
         if self.classifier == "knn":
-            classifier = KNeighborsClassifier(n_neighbors=self.n_neighbors, weights=self.weights)
+            classifier = KNeighborsClassifier(n_neighbors=self.n_neighbors, weights=self.weights, n_jobs=knn_n_jobs)
+            if knn_n_jobs is not None:
+                classifier._snmf_knn_n_jobs = knn_n_jobs
             if self.knn_normalization == "sd":
                 classifier = Pipeline([
                     ("scale", StandardScaler(with_mean=False).set_output(transform="default")),
@@ -1022,6 +1518,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
             self.selector_.feature_names_in_ = self.feature_names_in_.copy()
         self.decomposition_ = decomposition
         self.classifier_ = classifier
+        self.knn_n_jobs_ = knn_n_jobs if self.classifier == "knn" else None
         self.knn_normalization_ = self.knn_normalization if self.classifier == "knn" else None
         self.selected_features_ = selected_features
         self.n_features_selected_ = selected_features.size
@@ -1038,6 +1535,20 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         self.classifier_n_iter_ = classifier_n_iter
         self.factorization_convergence_warnings_ = fitting_warnings
         self.factorization_converged_ = not fitting_warnings
+        if training_coverage is not None:
+            receipt = "incomplete" if training_coverage.incomplete else "no_handoff_observed"
+            field = "training_projection_worker_warning_coverage_"
+            if type(self) is not NMFClassifier:
+                # A subclass can publish its own diagnostic after super().fit.
+                # Retain the package observation with the basis that produced it.
+                decomposition._classifier_training_warning_coverage = receipt
+            if type(self) is NMFClassifier or (
+                    getattr_static(type(self), field, _MISSING_FIT_RECEIPT) is _MISSING_FIT_RECEIPT
+                    and getattr_static(type(self), "__setattr__") is NMFClassifier.__setattr__
+                    and getattr_static(type(self), "__delattr__") is object.__delattr__
+                    and type(getattr_static(type(self), "__dict__", None)) is GetSetDescriptorType
+                    and field not in object.__getattribute__(self, "__dict__")):
+                self.training_projection_worker_warning_coverage_ = receipt
         self.training_projection_convergence_warnings_ = projection_warnings
         self.training_coordinates_mode_ = training_coordinates_mode
         self.mu_projection_ = mu_projection_mode
@@ -1077,6 +1588,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
     def transform(self, X):
         binding = _projection_record.get()
         capture = binding.capture if binding is not None else None
+        returned_output_only = capture is not None and capture.returned_output_only
         diagnostics = token = None
         if capture is not None and capture.estimator is self:
             if binding.single_transform:
@@ -1084,6 +1596,12 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                 # also run after this method returns.
                 binding.capture = None
             token = _projection_record.set(None)
+        # The live transform masks its binding, including during warning
+        # replay. A saved copy of the public prediction or conversion context must respect
+        # that same mask. The local capture still receives this operation.
+        output = capture if token is not None and type(binding) is _FoldProjectionBinding else None
+        if output is not None:
+            output.suspended = True
         start = None
         try:
             if token is not None:
@@ -1097,6 +1615,8 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                 start = time.perf_counter()
                 diagnostics.update(last_transform_performed=True, last_transform_converged=False,
                                    last_transform_warnings=(), last_transform_error=None)
+                diagnostics.pop("last_transform_mu_rowwise_capped_rows", None)
+                diagnostics.pop("last_transform_mu_rowwise_query_rows", None)
             projection_settings = self._projection_settings()
             projection_counts = getattr(projection_settings, "counts", None)
             decomposition = self.decomposition_
@@ -1128,45 +1648,88 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
             projection_transform = (transform_mu_rowwise
                                     if self.mu_projection_ == "rowwise"
                                     else transform_mu)
-            W, messages = _record_warnings(
-                lambda: _project_coordinates(projection_transform, decomposition, X_selected,
-                                             projection_counts or None),
-                diagnostics=diagnostics)
+            def project():
+                operation = _project_coordinates
+                if projection_transform is _STOCK_ROWWISE_MU and operation is _STOCK_PROJECT_COORDINATES:
+                    if diagnostics is not None:
+                        return operation(projection_transform, decomposition, X_selected,
+                                         projection_counts or None, _projection_diagnostics=diagnostics)
+                    receipt = getattr(binding, "wrapped_mu", None)
+                    if receipt is not None and receipt.recipient is self and not receipt.observed and not receipt.suspended:
+                        return receipt.project(binding, operation, projection_transform, decomposition,
+                                               X_selected, projection_counts or None)
+                return operation(projection_transform, decomposition, X_selected, projection_counts or None)
+
+            rowwise = projection_transform is _STOCK_ROWWISE_MU and _project_coordinates is _STOCK_PROJECT_COORDINATES
+            if (diagnostics is not None and capture.fold_warnings is not None
+                    and (rowwise or capture.nonrowwise_replays is not None)):
+                query = _CalibrationMUQuery(diagnostics, capture.fold_warnings, returned_output_only=returned_output_only)
+                try:
+                    W, messages = _record_warnings(project, diagnostics=diagnostics, mu_query=query)
+                    if returned_output_only:
+                        diagnostics["last_transform_warnings"] = tuple(str.__str__(message) for message in messages)
+                finally:
+                    query.finish()
+                    if (query.replay_windows or diagnostics["last_transform_warnings"]
+                            or "last_transform_mu_rowwise_capped_rows" in diagnostics):
+                        if rowwise:
+                            capture.mu_queries.append(query)
+                        else:
+                            capture.nonrowwise_replays.append(query)
+            elif diagnostics is not None and returned_output_only:
+                # The public call renders its messages after warning replay.
+                # Reuse that text without retaining a user-defined str subclass.
+                W, messages = _record_warnings(project)
+                diagnostics["last_transform_warnings"] = tuple(str.__str__(message) for message in messages)
+            else:
+                W, messages = _record_warnings(project, diagnostics=diagnostics)
             if diagnostics is not None:
-                diagnostics["last_transform_converged"] = not messages
+                diagnostics["last_transform_converged"] = (
+                    not messages and "last_transform_mu_rowwise_capped_rows" not in diagnostics)
                 if not binding.single_transform:
                     capture.complete()
             return W
         except Exception as error:
-            if start is not None:
+            if start is not None and not returned_output_only:
+                # A failed wrapped projection has no returned output to match.
                 diagnostics["last_transform_error"] = f"{type(error).__name__}: {error}"
             elif capture is not None and capture.estimator is not self:
                 capture.foreign_transform_failed()
             raise
         finally:
+            if output is not None:
+                output.suspended = False
             if token is not None:
                 _projection_record.reset(token)
             if start is not None:
                 diagnostics["last_transform_seconds"] = time.perf_counter() - start
+                if "last_transform_mu_rowwise_capped_rows" in diagnostics:
+                    capture.mu_rowwise_cap_observed = True
 
+    @_guard_warning_state
     def predict(self, X):
+        return _run_prediction(NMFClassifier._predict_labels, self, X)
+
+    def _predict_labels(self, X, capture=None):
         check_is_fitted(self, "classifier_")
-        coordinates = self._prediction_coordinates(X)
+        coordinates = self._prediction_coordinates(X) if capture is None else _terminal_coordinates(self, X, capture)
         with _head_query_scope(self):
             head, coordinates = self._head_input(coordinates)
+            fitted_jobs = vars(self).get("knn_n_jobs_")
             if self.decision_threshold_ is None:
-                return call_nmf_knn_head(head, coordinates, "predict")
-            return self._labels_from_probabilities(call_nmf_knn_head(head, coordinates, "predict_proba"))
+                return call_nmf_knn_head(head, coordinates, "predict", fitted_jobs)
+            probabilities = call_nmf_knn_head(head, coordinates, "predict_proba", fitted_jobs)
+            return self._labels_from_probabilities(probabilities)
 
+    @_guard_warning_state
     def score(self, X, y, sample_weight=None):
         """Return sklearn accuracy while rejecting unsupported target labels."""
         from sklearn.metrics import accuracy_score
 
         predicted = self.predict(X)
-        with warning_state_guard():
-            check_consistent_length(y, predicted, sample_weight)
-            y = _validate_class_labels(y)
-            return accuracy_score(_label_values(y), _label_values(predicted), sample_weight=sample_weight)
+        check_consistent_length(y, predicted, sample_weight)
+        y = _validate_class_labels(y)
+        return accuracy_score(_label_values(y), _label_values(predicted), sample_weight=sample_weight)
 
     def _prediction_coordinates(self, X):
         binding = _projection_record.get()
@@ -1192,15 +1755,18 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                            positive_index, 1 - positive_index)
         return self.classes_[indices]
 
-    @available_if(_head_supports("predict_proba"))
+    @_available_prediction("predict_proba")
     def predict_proba(self, X):
+        return _run_prediction(NMFClassifier._predict_probabilities, self, X)
+
+    def _predict_probabilities(self, X, capture=None):
         check_is_fitted(self, "classifier_")
         head = self.classifier_
-        coordinates = self._prediction_coordinates(X)
+        coordinates = self._prediction_coordinates(X) if capture is None else _terminal_coordinates(self, X, capture)
         with _head_query_scope(self, head):
-            return call_nmf_knn_head(head, coordinates, "predict_proba")
+            return call_nmf_knn_head(head, coordinates, "predict_proba", vars(self).get("knn_n_jobs_"))
 
-    @available_if(_head_supports("predict_proba"))
+    @_available_prediction("predict_proba")
     def predict_with_probabilities(self, X):
         """Return labels and class probabilities with one fixed-basis projection.
 
@@ -1229,34 +1795,38 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                     if self.decision_threshold_ is None:
                         label_input = _head_query_input(head, coordinates, "predict")
                         check_knn_query(head, label_input)
-                        labels = head.predict(label_input)
+                        labels = run_knn_query(head, "predict", head.predict, label_input)
                         # A custom label method may rebind the scoring method.
                         if _knn_needs_original(head, coordinates, "predict_proba"):
                             score_input = coordinates
                         check_knn_query(head, score_input)
-                        return labels, head.predict_proba(score_input)
+                        return labels, run_knn_query(head, "predict_proba", head.predict_proba, score_input)
                     coordinates = score_input
-            probabilities = call_nmf_knn_head(head, coordinates, "predict_proba")
+            fitted_jobs = vars(self).get("knn_n_jobs_")
+            probabilities = call_nmf_knn_head(head, coordinates, "predict_proba", fitted_jobs)
             if self.decision_threshold_ is not None:
                 labels = self._labels_from_probabilities(probabilities)
             elif (type(head) is KNeighborsClassifier
                   and _knn_probabilities_preserve_labels(head, coordinates, probabilities)):
                 labels = self.classes_[probabilities.argmax(axis=1)]
             else:
-                labels = call_nmf_knn_head(head, coordinates, "predict")
+                labels = call_nmf_knn_head(head, coordinates, "predict", fitted_jobs)
         return labels, probabilities
 
-    @available_if(_head_supports("decision_function"))
+    @_available_prediction("decision_function")
     def decision_function(self, X):
         """Return genuine margins toward classes_[1], with one projection."""
+        return _run_prediction(NMFClassifier._predict_margin, self, X)
+
+    def _predict_margin(self, X, capture=None):
         check_is_fitted(self, "classifier_")
-        coordinates = self._prediction_coordinates(X)
+        coordinates = self._prediction_coordinates(X) if capture is None else _terminal_coordinates(self, X, capture)
         with _head_query_scope(self):
             head, coordinates = self._head_input(coordinates)
             check_knn_query(head)
             return head.decision_function(coordinates)
 
-    @available_if(_head_supports("decision_function"))
+    @_available_prediction("decision_function")
     def predict_with_decision_function(self, X):
         """Return labels and real margins with one projection and head scaling.
 
@@ -1273,13 +1843,15 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
             margins = head.decision_function(coordinates)
             if self.decision_threshold_ is not None:
                 check_knn_query(head, coordinates)
-                labels = self._labels_from_probabilities(head.predict_proba(coordinates))
+                probabilities = run_knn_query(head, "predict_proba", head.predict_proba, coordinates)
+                labels = self._labels_from_probabilities(probabilities)
             else:
                 # Both supported binary margin heads use sklearn's strict > 0
                 # rule. Reuse this score instead of multiplying by the head twice.
                 labels = self.classes_[(margins > 0).astype(np.intp)]
         return labels, margins
 
+    @_guard_warning_state
     def get_support(self, indices=False):
         check_is_fitted(self, "classifier_")
         self._validate_fitted_labels()
@@ -1290,8 +1862,54 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         return support
 
 
+# sklearn wraps both methods at class creation. Output configuration and
+# feature-name callbacks run after the method body, under the same ownership.
+NMFClassifier.transform = _guard_warning_state(NMFClassifier.transform)
+NMFClassifier.fit_transform = _guard_warning_state(
+    record_training_transform(NMFClassifier, NMFClassifier.fit_transform))
+
 _CLASSIFIER_FIT = NMFClassifier.fit
 _CLASSIFIER_TRANSFORM = NMFClassifier.transform
+_CLASSIFIER_PREDICT = NMFClassifier.predict
+_PREDICTION_COORDINATES = NMFClassifier._prediction_coordinates
+_TERMINAL_OPERATIONS = (NMFClassifier._predict_labels, NMFClassifier._predict_probabilities,
+                        NMFClassifier._predict_margin)
+
+
+def _terminal_coordinates(estimator, X, capture):
+    # Fittedness checks already ran. Only the actual stock bound transform
+    # receives this projection record. Forwarding overrides and incidental
+    # work stay in the enclosing wrapper's ordinary MU warning scope.
+    coordinates = estimator._prediction_coordinates
+    if (type(coordinates) is not MethodType or coordinates.__self__ is not estimator
+            or coordinates.__func__ is not _PREDICTION_COORDINATES):
+        return coordinates(X)
+    transform = estimator.transform
+    if not _is_own_transform(estimator, transform):
+        return _transform_for_prediction(estimator, transform, X)
+    # The default sklearn output wrapper forwards its input to this method
+    # without calling output-container hooks. A custom output adapter can
+    # reenter prediction before or after the wrapped transform runs.
+    output_config = getattr_static(estimator, "_sklearn_output_config", {})
+    if (type(output_config) is not dict or any(type(key) is not str for key in output_config)
+            or type(mode := output_config.get("transform", get_config()["transform_output"])) is not str
+            or mode != "default"):
+        return _transform_for_prediction(estimator, transform, X)
+    capture.returned_output_only = True
+    with capture.transform_scope(transform):
+        return _transform_for_prediction(estimator, transform, X)
+
+
+def _run_prediction(operation, estimator, X):
+    binding = _projection_record.get()
+    witness = getattr(binding, "wrapped_mu", None)
+    if (witness is not None and witness.recipient is estimator and not witness.suspended
+            and getattr(witness, "pending", None) is not None and witness.owns_current()
+            and any(operation is known for known in _TERMINAL_OPERATIONS)):
+        return witness.predict(operation, estimator, X)
+    return operation(estimator, X)
+
+
 _MIXIN_FIT_TRANSFORM = TransformerMixin.fit_transform
 _ROUTED_METHOD_NAMES = (
     "fit", "partial_fit", "predict", "predict_proba", "predict_log_proba", "decision_function",

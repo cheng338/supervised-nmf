@@ -274,16 +274,24 @@ Matplotlib.
 
 ## Optional Python 3.12 environment for the October studies
 
-For version 0.6.5, follow the [installation guide](../README.md#installation).
-To install current development source, run `python -m pip install .` from its checkout.
-To reproduce the October studies’ five Python 3.12 numerical dependency versions,
-install the [study requirements](../requirements/robust-py312.txt) in a separate
-environment and run the following commands from the archived study checkout.
+For current source and published distributions, follow the [installation guide](../README.md#installation).
+
+The [October study requirements](../requirements/robust-py312.txt) record five
+numerical dependency versions. Two of those pins, Joblib 1.5.3 and
+threadpoolctl 3.5.0, are below the [current package minimums](#current-support-policy).
+For a study that used this profile, activate a separate Python 3.12 environment
+and run the following command from the root of this repository.
 
 ```shell
 python -m pip install -r requirements/robust-py312.txt
-python -m pip install --no-deps .
 ```
+
+For the estimator itself, use the wheel or frozen source recorded for the
+specific study, together with any study adapter. The
+[October 12 evaluation](../research/validation.md#october-12-official-partition-evaluation)
+used version 0.2.0 with an adapter that projected the SPA training observations.
+The [October 20 comparison](../research/validation.md#october-20-public-estimator-comparison)
+used a frozen source snapshot that preceded version 0.3.0.
 
 Screening, fitting and prediction also run with the stock OpenBLAS wheels. Some optimizations depend on the loaded libraries as well as their
 versions. For example, repeated explicit QR projections recompute the factors

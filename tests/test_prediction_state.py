@@ -12,6 +12,7 @@ import warnings
 import numpy as np
 import pytest
 from joblib import Parallel, delayed, parallel_config
+from sklearn import config_context
 from sklearn.base import clone
 from sklearn.exceptions import ConvergenceWarning
 
@@ -32,9 +33,9 @@ def data():
     return X, y
 
 
-def fitted(data, policy="spa", head="knn", dtype=np.float64):
+def fitted(data, policy="spa", head="knn", dtype=np.float64, *, model_type=NMFClassifier):
     X, y = data
-    return NMFClassifier(
+    return model_type(
         solver="mu" if policy == "rowwise" else policy,
         mu_projection="rowwise" if policy == "rowwise" else "batch",
         classifier=head, screening="none", n_components=3, n_neighbors=3,
@@ -98,7 +99,8 @@ def test_nested_records_restore_outer_owner_and_do_not_leak(data):
     assert empty["last_transform_converged"] is None
 
 
-def test_concurrent_success_and_error_have_separate_records(data):
+@pytest.mark.parametrize("method", ["predict", "transform"])
+def test_concurrent_success_and_error_have_separate_records(data, method):
     model = fitted(data)
     X, _ = data
     entered, failed = Event(), Event()
@@ -120,10 +122,8 @@ def test_concurrent_success_and_error_have_separate_records(data):
         assert entered.wait(10)
         try:
             with _capture_projection(model) as record:
-                # Dense sklearn validation itself captures warnings on legacy
-                # interpreters. Contention is detected before its width check.
                 with pytest.raises(ConcurrentOperationError if shared_warnings else ValueError):
-                    model.predict(X[:6, :-1])
+                    getattr(model, method)(X[:6, :-1])
             return record
         finally:
             failed.set()
@@ -133,10 +133,19 @@ def test_concurrent_success_and_error_have_separate_records(data):
         good, bad = good.result(timeout=20), bad.result(timeout=20)
     assert good["last_transform_converged"] is True
     assert good["last_transform_error"] is None
-    assert bad["last_transform_converged"] is False
-    assert ("ConcurrentOperationError" if shared_warnings else "expecting") in bad["last_transform_error"]
-    with pytest.raises(ValueError, match="expecting"):
-        model.predict(X[:6, :-1])
+    if shared_warnings:
+        assert bad == dict(last_transform_performed=False, last_transform_converged=None,
+                           last_transform_warnings=(), last_transform_error=None, last_transform_seconds=0.0)
+    else:
+        assert bad["last_transform_performed"] is True
+        assert bad["last_transform_converged"] is False
+        assert "expecting" in bad["last_transform_error"]
+    with _capture_projection(model) as retry:
+        with pytest.raises(ValueError, match="expecting"):
+            getattr(model, method)(X[:6, :-1])
+    assert retry["last_transform_performed"] is True
+    assert retry["last_transform_converged"] is False
+    assert "expecting" in retry["last_transform_error"]
     assert not any(key.startswith("last_transform_") for key in vars(model))
 
 
@@ -212,6 +221,346 @@ def test_competing_predictions_restore_warning_delivery(data, same_model):
     assert fallback.report["is_fallback"]
     assert sum(str(w.message) == "warning after prediction" for w in seen) == 1
     assert sum(w.category is CalibrationFallbackWarning for w in seen) == 1
+
+
+class _ObservedTransformer(NMFClassifier, auto_wrap_output_keys=("transform",)):
+    """Inherit each public operation and observe hooks called on its behalf."""
+
+    def observe(self, hook):
+        pass
+
+    def __sklearn_tags__(self):
+        self.observe("tags")
+        return super().__sklearn_tags__()
+
+    def get_metadata_routing(self):
+        self.observe("routing")
+        return super().get_metadata_routing()
+
+    def _fit(self, X, y, prepared_selector=None):
+        self.observe("fit dispatch")
+        return super()._fit(X, y, prepared_selector=prepared_selector)
+
+    def get_feature_names_out(self, input_features=None):
+        self.observe("output names")
+        return ["left", "middle", "right"]
+
+
+def _call_transformer(model, method, X, y):
+    with config_context(enable_metadata_routing=True):
+        if method == "transform":
+            return model.transform(X)
+        return getattr(model, method)(X, y)
+
+
+@pytest.mark.parametrize(("method", "hook"), [
+    ("transform", "tags"), ("fit_transform", "routing"), ("fit", "fit dispatch"),
+])
+@pytest.mark.parametrize("owner_warns", [False, True])
+def test_direct_transformer_rejects_before_callbacks_in_foreign_evaluation(data, monkeypatch, method, hook, owner_warns):
+    from supervised_nmf.evaluation import evaluate_classifier
+
+    X, y = data
+    owner = fitted(data, head="logistic")
+    contender = fitted(data, head="logistic", model_type=_ObservedTransformer)
+    expected_coordinates = contender.transform(X)
+    original_head = contender.classifier_
+    expected_labels = owner.predict(X)
+    project = owner.decomposition_.transform
+    entered, release = Event(), Event()
+    calls = []
+
+    def pause_owner(query):
+        entered.set()
+        assert release.wait(10)
+        if owner_warns:
+            warnings.warn("evaluated projection", ConvergenceWarning)
+        return project(query)
+
+    def warn_on_callback(name):
+        if name == hook:
+            calls.append(name)
+            warnings.warn(name, ConvergenceWarning)
+
+    monkeypatch.setattr(owner.decomposition_, "transform", pause_owner)
+    monkeypatch.setattr(contender, "observe", warn_on_callback)
+    with warnings.catch_warnings(), ThreadPoolExecutor(max_workers=1) as pool:
+        warnings.simplefilter("error", ConvergenceWarning)
+        pending = pool.submit(evaluate_classifier, owner, X, y, threads=1)
+        try:
+            assert entered.wait(10)
+            with _capture_projection(contender) as record:
+                with pytest.raises(ConcurrentOperationError if shared_warnings else ConvergenceWarning):
+                    _call_transformer(contender, method, X, y)
+            assert calls == ([] if shared_warnings else [hook])
+            assert record["last_transform_performed"] is False
+            assert record["last_transform_error"] is None
+        finally:
+            release.set()
+        report = pending.result(timeout=10)
+        with pytest.raises(ConvergenceWarning, match=hook):
+            _call_transformer(contender, method, X, y)
+    assert contender.classifier_ is original_head
+    messages = ["evaluated projection"] if owner_warns else []
+    assert report["warnings"] == [{"category": "ConvergenceWarning", "message": m} for m in messages]
+    assert report["diagnostics"]["last_transform_converged"] is (not owner_warns)
+    assert report["status"] == ("provisional_nonconvergence" if owner_warns else "valid")
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], expected_labels)
+
+    calls.clear()
+    with pytest.warns(ConvergenceWarning) as seen:
+        result = _call_transformer(contender, method, X, y)
+    assert [str(item.message) for item in seen] == calls
+    if method == "fit":
+        assert result is contender
+        result = contender.transform(X)
+    np.testing.assert_array_equal(result, expected_coordinates)
+
+
+@pytest.mark.parametrize(("method", "hook"), [
+    ("transform", "tags"), ("fit_transform", "routing"), ("fit", "fit dispatch"),
+    ("transform", "output names"), ("fit_transform", "output names"),
+])
+def test_direct_transformer_owns_callback_until_output_is_returned(data, method, hook):
+    from supervised_nmf.evaluation import evaluate_classifier
+
+    X, y = data
+    evaluator = fitted(data, head="logistic")
+    model = fitted(data, head="logistic", model_type=_ObservedTransformer)
+    query = X
+    if hook == "output names":
+        pd = pytest.importorskip("pandas")
+        query = pd.DataFrame(X, index=np.arange(len(X))[::-1])
+        model.set_output(transform="pandas")
+
+    # A delegated fit_transform can wrap several intermediate results. Pause
+    # its final name callback, after all nested fit/transform calls returned.
+    calls = []
+    model.observe = calls.append
+    expected = _call_transformer(model, method, query, y)
+    quiet_count = calls.count(hook)
+    assert quiet_count > 0
+    pause_at = quiet_count if hook == "output names" else 1
+    entered, release = Event(), Event()
+    calls.clear()
+
+    def pause(name):
+        if name == hook:
+            calls.append(name)
+            if len(calls) == pause_at:
+                entered.set()
+                assert release.wait(10)
+                warnings.warn(name, ConvergenceWarning)
+
+    def run_owner():
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always", ConvergenceWarning)
+            result = _call_transformer(model, method, query, y)
+        return result, [str(item.message) for item in seen]
+
+    model.observe = pause
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(run_owner)
+        try:
+            assert entered.wait(10)
+            if shared_warnings:
+                with pytest.raises(ConcurrentOperationError):
+                    evaluate_classifier(evaluator, X, y, threads=1)
+            else:
+                assert evaluate_classifier(evaluator, X, y, threads=1)["status"] == "valid"
+        finally:
+            release.set()
+        result, messages = pending.result(timeout=10)
+    assert messages == [hook]
+    if hook == "output names":
+        assert list(result.columns) == ["left", "middle", "right"]
+        assert result.index.equals(query.index)
+    if method == "fit":
+        assert result is model
+    else:
+        np.testing.assert_array_equal(result, expected)
+    retry = evaluate_classifier(evaluator, X, y, threads=1)
+    assert retry["status"] == "valid" and retry["warnings"] == []
+
+
+@pytest.mark.parametrize("owner_warns", [False, True])
+def test_prediction_rejects_before_resolving_transform_in_another_evaluation(data, monkeypatch, owner_warns):
+    from supervised_nmf.evaluation import evaluate_classifier
+
+    class Contender(NMFClassifier):
+        pass
+
+    X, y = data
+    owner = fitted(data, head="logistic")
+    contender = Contender(**owner.get_params()).fit(X, y)
+    expected = owner.predict(X)
+    project = owner.decomposition_.transform
+    ready, release = Event(), Event()
+    resolutions = []
+
+    def controlled(query):
+        ready.set()
+        assert release.wait(10)
+        if owner_warns:
+            warnings.warn("evaluated projection", ConvergenceWarning)
+        return project(query)
+
+    def resolve_transform(model):
+        resolutions.append(model)
+        warnings.warn("competing transform", ConvergenceWarning)
+        return super(Contender, model).transform
+
+    monkeypatch.setattr(owner.decomposition_, "transform", controlled)
+    monkeypatch.setattr(Contender, "transform", property(resolve_transform))
+    methods = ("predict", "predict_proba", "decision_function", "predict_with_probabilities",
+               "predict_with_decision_function", "score")
+    # Establish the caller's filter before the evaluator opens its warning scope.
+    with warnings.catch_warnings(), ThreadPoolExecutor(max_workers=1) as pool:
+        warnings.simplefilter("error", ConvergenceWarning)
+        pending = pool.submit(evaluate_classifier, owner, X, y, threads=1)
+        try:
+            assert ready.wait(10)
+            for method in methods:
+                args = (X, y) if method == "score" else (X,)
+                with pytest.raises(ConcurrentOperationError if shared_warnings else ConvergenceWarning):
+                    getattr(contender, method)(*args)
+        finally:
+            release.set()
+        report = pending.result(timeout=10)
+        assert resolutions == ([] if shared_warnings else [contender] * len(methods))
+        with pytest.raises(ConvergenceWarning, match="competing transform"):
+            contender.predict(X)
+
+    assert report["status"] == ("provisional_nonconvergence" if owner_warns else "valid")
+    assert report["warnings"] == ([{"category": "ConvergenceWarning", "message": "evaluated projection"}]
+                                  if owner_warns else [])
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], expected)
+    with pytest.warns(ConvergenceWarning, match="competing transform") as seen:
+        np.testing.assert_array_equal(contender.predict(X), expected)
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("method", ["score", "predict"])
+def test_prediction_owns_overridden_callback_before_foreign_evaluation(data, method):
+    from supervised_nmf.evaluation import evaluate_classifier
+
+    ready, release = Event(), Event()
+
+    def pause():
+        ready.set()
+        assert release.wait(10)
+        warnings.warn("owner callback", ConvergenceWarning)
+
+    class CustomPredict(NMFClassifier):
+        def predict(self, X):
+            pause()
+            return super().predict(X)
+
+    class CustomTransform(NMFClassifier):
+        def transform(self, X):
+            pause()
+            return super().transform(X)
+
+    X, y = data
+    other = fitted(data, head="logistic")
+    model_type = CustomPredict if method == "score" else CustomTransform
+    owner = fitted(data, head="logistic", model_type=model_type)
+    args = (X, y) if method == "score" else (X,)
+    expected = getattr(other, method)(*args)
+
+    def run_owner():
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always", ConvergenceWarning)
+            result = getattr(owner, method)(*args)
+        return result, [str(item.message) for item in seen]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(run_owner)
+        try:
+            assert ready.wait(10)
+            if shared_warnings:
+                with pytest.raises(ConcurrentOperationError):
+                    evaluate_classifier(other, X, y, threads=1)
+            else:
+                assert evaluate_classifier(other, X, y, threads=1)["status"] == "valid"
+        finally:
+            release.set()
+        result, messages = pending.result(timeout=10)
+    np.testing.assert_array_equal(result, expected)
+    assert messages == ["owner callback"]
+    assert evaluate_classifier(other, X, y, threads=1)["status"] == "valid"
+
+
+@pytest.mark.parametrize("entry", ["predict", "bound", "saved", "unbound", "exposed", "hidden"])
+def test_prediction_tags_and_head_capabilities_respect_warning_ownership(data, entry):
+    from inspect import signature
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.utils.metaestimators import available_if
+    from supervised_nmf._concurrency import warning_state_guard
+
+    observed = False
+    callbacks = []
+
+    def notify(message):
+        if observed:
+            callbacks.append(message)
+            warnings.warn(message, ConvergenceWarning)
+
+    class Tagged(NMFClassifier):
+        def __sklearn_tags__(self):
+            notify("estimator tags")
+            return super().__sklearn_tags__()
+
+    class ConditionalHead(LogisticRegression):
+        exposed = True
+
+        def offers_probability(self):
+            notify("head capability")
+            return self.exposed
+
+        @available_if(offers_probability)
+        def predict_proba(self, X):
+            return super().predict_proba(X)
+
+    X, y = data
+    model = fitted(data, head="logistic", model_type=Tagged)
+    pipeline = model.classifier_
+    head = ConditionalHead(**pipeline.named_steps["logistic"].get_params())
+    head.fit(pipeline[:-1].transform(model.transform(X)), y)
+    pipeline.set_params(logistic=head)
+    saved, unbound = model.predict_proba, NMFClassifier.predict_proba
+    assert tuple(signature(saved).parameters) == ("X",)
+    assert tuple(signature(unbound).parameters) == ("self", "X")
+    head.exposed = entry != "hidden"
+    assert hasattr(model, "predict_proba") is head.exposed
+    if not head.exposed:
+        with pytest.raises(AttributeError):
+            unbound(model, X)
+    operation = {"predict": lambda: model.predict(X), "bound": lambda: model.predict_proba(X),
+                 "saved": lambda: saved(X), "unbound": lambda: unbound(model, X),
+                 "exposed": lambda: hasattr(model, "predict_proba"),
+                 "hidden": lambda: hasattr(model, "predict_proba")}[entry]
+    expected = operation()
+    observed = True
+
+    def assert_caller_result():
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always", ConvergenceWarning)
+            np.testing.assert_array_equal(operation(), expected)
+        marker = "estimator tags" if entry in ("predict", "saved") else "head capability"
+        assert marker in [str(item.message) for item in seen]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with warning_state_guard(), warnings.catch_warnings(record=True) as owner:
+            warnings.simplefilter("always")
+            if shared_warnings:
+                with pytest.raises(ConcurrentOperationError):
+                    pool.submit(operation).result(timeout=10)
+                assert callbacks == []
+            else:
+                pool.submit(assert_caller_result).result(timeout=10)
+        assert not owner
+    assert_caller_result()
 
 
 def test_prediction_callback_can_reenter_without_waiting_on_another_thread(data, monkeypatch):

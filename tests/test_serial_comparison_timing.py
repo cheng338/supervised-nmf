@@ -16,6 +16,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_info
 
+from supervised_nmf import NMFClassifier
 from supervised_nmf import evaluation
 from supervised_nmf.evaluation import run_comparison
 
@@ -174,6 +175,51 @@ def test_serial_final_clone_overrides_registered_integral_worker_counts():
     for name in ("head__n_jobs", "head__projection_workers", "head__projection_native_threads"):
         assert model.get_params()[name] == 2
         assert fitted.get_params()[name] == attempt["fit_timing"]["worker_parameter_overrides"][name] == 1
+
+
+@pytest.mark.parametrize("width,nested", [(2, False), (-1, True), (None, True)])
+def test_serial_final_refit_and_prediction_pin_knn_width(width, nested):
+    X = np.random.default_rng(482).uniform(.1, 1.5, (32, 4))
+    y = np.arange(len(X)) % 2
+    model = NMFClassifier(screening="none", knn_n_jobs=width, random_state=6)
+    source = Pipeline([("model", model)]) if nested else model
+    name = "model__knn_n_jobs" if nested else "knn_n_jobs"
+    attempt, prediction = {}, {}
+    with parallel_config(backend="threading", n_jobs=2):
+        assert evaluation._serial_worker_overrides(source) == {name: 1}
+        fitted = evaluation._serial_comparison_fit(clone(source), X, y, attempt)
+        head = fitted.named_steps["model"].classifier_ if nested else fitted.classifier_
+        assert fitted.get_params()[name] == head.n_jobs == 1
+        assert source.get_params()[name] == width
+        report = evaluation.evaluate_classifier(fitted, X, y, _serial_timing=prediction)
+        assert effective_n_jobs(None) == 2
+    assert report["status"] == "valid", report
+    assert attempt["fit_timing"]["worker_parameter_overrides"] == {name: 1}
+    check_evidence(attempt["fit_timing"])
+    check_evidence(prediction)
+    assert attempt["fit_timing"]["finished_utc"] <= prediction["started_utc"]
+
+
+def test_serial_pinning_avoids_application_scalar_comparisons():
+    class CustomWidth(int):
+        def __eq__(self, other):
+            raise AssertionError("serial timing compared a caller's worker count")
+
+        def __ne__(self, other):
+            raise AssertionError("serial timing compared a caller's worker count")
+
+        def __int__(self):
+            raise AssertionError("serial timing converted a caller's worker count")
+
+    width = CustomWidth(-1)
+    source = Pipeline([("model", NMFClassifier(screening="none", knn_n_jobs=width))])
+    assert evaluation._serial_worker_overrides(source) == {"model__knn_n_jobs": 1}
+    X = np.random.default_rng(229).uniform(.1, 1., (24, 3))
+    attempt = {}
+    fitted = evaluation._serial_comparison_fit(clone(source), X, np.arange(len(X)) % 2, attempt)
+    assert source.get_params()["model__knn_n_jobs"] is width
+    assert fitted.named_steps["model"].classifier_.n_jobs == 1
+    assert attempt["fit_timing"]["worker_parameter_overrides"] == {"model__knn_n_jobs": 1}
 
 
 def test_serial_majority_fallback_and_unrestricted_default(tmp_path):

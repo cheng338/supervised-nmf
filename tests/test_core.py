@@ -436,6 +436,53 @@ class ClassifierTests(CoreTestCase):
         with self.assertRaisesRegex(ValueError, "features"):
             model.predict(self.X[:, :5])
 
+    def test_rank_errors_use_the_selected_training_shape(self):
+        y = np.tile([0, 1], 20)
+        X = np.column_stack([1 + y, np.ones(40)])
+        model = self.model(screening="absolute", score_threshold=0)
+        model.set_params(n_components=np.int64(1)).fit(X, y)
+        np.testing.assert_array_equal(model.get_support(indices=True), [0])
+
+        for rank, prefix in (
+            (np.int64(2), "n_components=2 is outside the valid range"),
+            (0, "n_components=0 is outside the valid range"),
+            (1.5, "n_components must be an integer in the range"),
+            (True, "n_components must be an integer in the range"),
+            (np.bool_(False), "n_components must be an integer in the range"),
+        ):
+            with self.subTest(rank=rank):
+                with self.assertRaises(ValueError) as caught:
+                    model.set_params(n_components=rank).fit(X, y)
+                self.assertEqual(str(caught.exception),
+                                 f"{prefix} [1, 1] for 40 training samples and 1 selected feature.")
+
+        rows = [0, 1, 24, 25]
+        with self.assertRaises(ValueError) as caught:
+            self.model(screening="none", n_components=5).fit(self.X[rows], self.y[rows])
+        self.assertEqual(str(caught.exception), "n_components=5 is outside the valid range "
+                         "[1, 4] for 4 training samples and 12 selected features.")
+
+    def test_rank_error_skips_user_supplied_value_formatting(self):
+        calls = []
+
+        def unexpected_conversion(*args):
+            calls.append("converted")
+            raise AssertionError("rank diagnostics must not convert custom values")
+
+        class UnknownRank:
+            __format__ = __repr__ = __str__ = __int__ = unexpected_conversion
+
+        class CustomInteger(int):
+            __format__ = __repr__ = __str__ = __int__ = unexpected_conversion
+
+        for rank in (UnknownRank(), CustomInteger(-1), 1 << 20_000):
+            with self.subTest(rank_type=type(rank).__name__):
+                with self.assertRaises(ValueError) as caught:
+                    self.model(screening="none", n_components=rank).fit(self.X, self.y)
+                self.assertEqual(str(caught.exception), "n_components must be an integer in the range "
+                                 "[1, 12] for 48 training samples and 12 selected features.")
+        self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

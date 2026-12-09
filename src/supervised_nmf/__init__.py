@@ -3,14 +3,16 @@
 import sys as _sys
 
 from ._concurrency import ConcurrentOperationError
+from ._projection_coverage import projection_warning_coverage
 from .decomposition import FeatureSPA
 from .screening import BinaryScreening
 # Preserve numerical capability captures when the package is first imported.
 from . import _mu, _mu_rowwise
 
 __author__ = "Chang Cheng"
-__version__ = "0.6.5"
-__all__ = ["NMFClassifier", "FeatureSPA", "BinaryScreening", "ConcurrentOperationError"]
+__version__ = "0.6.6"
+__all__ = ["NMFClassifier", "FeatureSPA", "BinaryScreening", "ConcurrentOperationError",
+           "projection_warning_coverage"]
 
 
 def __getattr__(name):

@@ -8,8 +8,12 @@ from scipy.optimize import nnls
 from sklearn.base import BaseEstimator, ClassNamePrefixFeaturesOutMixin, TransformerMixin
 from sklearn.utils.validation import check_is_fitted
 
-from ._concurrency import warning_state_guard
+from ._calibration_pipeline_coverage import (
+    declared_training_transform, observe_subclass_training_transform, record_training_transform,
+)
+from ._concurrency import _guard_warning_state, warning_state_guard
 from ._feature_names import _check_input_features, _input_feature_names
+from ._set_output import _OutputOwnership
 from .screening import _clear_fitted_attributes, _nonnegative_array
 from ._nnls import project_nnls
 from ._projection import (
@@ -35,7 +39,7 @@ def _fit_basis(coordinates, X, maxiter):
     return np.ascontiguousarray(rows.T)
 
 
-class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
+class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, _OutputOwnership, BaseEstimator):
     """Successive Projection Algorithm with feature columns as anchors.
 
     Rows are observations and columns are features. With ``normalize=True``,
@@ -119,6 +123,11 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimato
     QR admission applies per worker call and scaling group, so chunks with
     fewer than 32 rows can use the current solver despite a large total query.
     """
+
+    def __init_subclass__(cls, **kwargs):
+        original = declared_training_transform(cls)
+        super().__init_subclass__(**kwargs)
+        observe_subclass_training_transform(cls, FeatureSPA, original, spa_transformer=True)
 
     def __init__(self, n_components=2, *, normalize=True, condition_limit=1e12, nnls_max_iter=None,
                  projection_solver="auto", projection_workers=1,
@@ -303,23 +312,25 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimato
         # Never overwrite the fitted basis. The guarded batched path falls
         # back to the public solver when numerical qualification fails.
         design = np.ascontiguousarray(self.components_.T)
-        # The parent process may receive joblib warnings while scheduling workers.
-        with warning_state_guard():
-            if type(self) is FeatureSPA and type(self.projection_solver) is str and self.projection_solver == "qr" and type(self.components_) is np.ndarray:
-                return project_rows(design, X, maxiter=self.nnls_max_iter,
-                    _qr_owner=self.components_, _qr_owned=design.flags.owndata,
-                    **self._projection_options())
+        if type(self) is FeatureSPA and type(self.projection_solver) is str and self.projection_solver == "qr" and type(self.components_) is np.ndarray:
             return project_rows(design, X, maxiter=self.nnls_max_iter,
-                                **self._projection_options())
+                _qr_owner=self.components_, _qr_owned=design.flags.owndata,
+                **self._projection_options())
+        return project_rows(design, X, maxiter=self.nnls_max_iter,
+                            **self._projection_options())
 
+    @_guard_warning_state
     def inverse_transform(self, W):
         check_is_fitted(self, "components_")
         W = _nonnegative_array(W)
         if W.shape[1] != self.n_components_:
             raise ValueError(f"W must have {self.n_components_} columns.")
-        with warning_state_guard():
-            return W @ self.components_
+        return W @ self.components_
 
 
+# Cover sklearn's container conversion as well as the method it wraps.
+FeatureSPA.transform = _guard_warning_state(FeatureSPA.transform)
+FeatureSPA.fit_transform = _guard_warning_state(
+    record_training_transform(FeatureSPA, FeatureSPA.fit_transform, spa_transformer=True))
 _SPA_FIT = FeatureSPA.fit
 _SPA_TRANSFORM = FeatureSPA.transform

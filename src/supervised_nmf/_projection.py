@@ -23,6 +23,7 @@ from threadpoolctl import ThreadpoolController
 
 from ._concurrency import ConcurrentOperationError, shared_state_guard
 from ._nnls import project_nnls, _QRPrepared, _QRFitCapture, _qr_context
+from ._projection_coverage import _run_projection_jobs
 
 
 _controller = None
@@ -651,8 +652,9 @@ serialization. A first call still pays process startup cost.
                 design, native_threads, previous_entry, not one_wave)
     with parallel_config(backend="loky", inner_max_num_threads=native_threads):
         dispatch_batch = _dispatch_batch_size(design, rows, solver, maxiter, batch_size, len(spans), count)
-        chunks = Parallel(n_jobs=count, batch_size=dispatch_batch, max_nbytes="1M",
-                          mmap_mode="r", pre_dispatch="2*n_jobs")(
+        parallel = Parallel(n_jobs=count, batch_size=dispatch_batch, max_nbytes="1M",
+                            mmap_mode="r", pre_dispatch="2*n_jobs")
+        jobs = (
             (delayed(_project_shared_block)(design, rows[start:start + batch_size],
                  solver, maxiter, batch_size, native_threads, payload)
              if payload is not None else
@@ -660,6 +662,7 @@ serialization. A first call still pays process startup cost.
                  solver, maxiter, batch_size, native_threads))
             for start in spans
         )
+        chunks = _run_projection_jobs(parallel, jobs)
     answer = np.vstack(chunks)
     if (parent_owner is not None and type(parent_entry) is _QRPrepared
             and parent_entry is not previous_entry):

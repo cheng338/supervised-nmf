@@ -503,7 +503,13 @@ def test_public_capped_projection_diagnostics_and_warning_forwarding(stopped_row
         return result, diagnostics
     expected, actual = solve(True), solve(False)
     same(actual[0], expected[0], error=ConvergenceWarning if strict else None)
-    assert actual[1] == expected[1]
+    # Only the stock solver owns the numerical record for the slow middle row.
+    assert "last_transform_mu_rowwise_capped_rows" not in expected[1]
+    assert "last_transform_mu_rowwise_query_rows" not in expected[1]
+    assert actual[1] == {
+        **expected[1], "last_transform_mu_rowwise_capped_rows": 1,
+        "last_transform_mu_rowwise_query_rows": len(query),
+    }
 
 
 @pytest.mark.parametrize("first_cap", [None, 16])

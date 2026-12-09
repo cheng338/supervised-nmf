@@ -12,11 +12,12 @@ from scipy.special import logsumexp
 from sklearn.decomposition import NMF
 from sklearn.exceptions import ConvergenceWarning
 
-from ._mu_dispatch import initial_or_restored_transform, native_projection
+from ._mu_dispatch import _with_row_cap, initial_or_restored_transform, native_projection
 
 
 _CappedPrefix = namedtuple("_CappedPrefix", "count coordinates")
 _SuffixSetup = namedtuple("_SuffixSetup", "result cache")
+_STOCK_NATIVE_PROJECTION = native_projection
 
 
 _NMF_TRANSFORM = vars(NMF).get("transform")
@@ -378,7 +379,7 @@ def _row_log_invariant(cache, key, calculate):
     return value
 
 
-def _project_log_mu(x, h, max_iter, tol, *, _basis_cache=None, emit_warning=True):
+def _project_log_mu(x, h, max_iter, tol, *, _basis_cache=None, emit_warning=True, _row_cap=None):
     """Frobenius MU with fixed H and positive products represented by logs.
 
     A uniform initializer and the every-ten-iterations relative-improvement
@@ -447,6 +448,8 @@ def _project_log_mu(x, h, max_iter, tol, *, _basis_cache=None, emit_warning=True
         if _basis_cache is not None:
             _basis_cache.clear()
         if emit_warning:
+            if _row_cap is not None:
+                _row_cap()
             warnings.warn(f"Maximum number of iterations {max_iter} reached. "
                           "Increase it to improve convergence.", ConvergenceWarning, stacklevel=2)
     return (_rank_one_output(x, h) if len(h) == 1
@@ -682,12 +685,13 @@ def _try_log_row_recovery(x, h, max_iter, tol, *, _retain_capped_prefix=False,
         return None
 
 
-def _project_float64_mu(decomposition, selected, basis):
+def _project_float64_mu(decomposition, selected, basis, *, _row_cap=None):
     """Retry float32 arithmetic in float64 without changing the fitted model."""
     widened = copy(decomposition)
     widened.components_ = basis.astype(np.float64)
     with np.errstate(invalid="raise", divide="raise", over="raise", under="raise"):
-        result = native_projection(widened, selected.astype(np.float64))
+        project = _with_row_cap(native_projection, _STOCK_NATIVE_PROJECTION, _row_cap)
+        result = project(widened, selected.astype(np.float64))
     if (result.shape != (len(selected), basis.shape[0])
             or not np.isfinite(result).all() or np.any(result < 0)
             or np.any(result > np.finfo(selected.dtype).max)):
@@ -703,7 +707,7 @@ def _project_float64_mu(decomposition, selected, basis):
     return result
 
 
-def _project_scaled_float64_mu(decomposition, selected, basis, *, _basis_cache=None):
+def _project_scaled_float64_mu(decomposition, selected, basis, *, _basis_cache=None, _row_cap=None):
     """Retry a bounded float64 problem using coupled power-of-two scaling.
 
     H' = 2**k H and X' = 2**(2k) X imply W' = 2**k W, including
@@ -756,7 +760,8 @@ def _project_scaled_float64_mu(decomposition, selected, basis, *, _basis_cache=N
     if _basis_cache is not None:
         _basis_cache.clear()
     with np.errstate(invalid="raise", divide="raise", over="raise", under="raise"):
-        result = native_projection(temporary, scaled_x)
+        project = _with_row_cap(native_projection, _STOCK_NATIVE_PROJECTION, _row_cap)
+        result = project(temporary, scaled_x)
     if (result.shape != (len(selected), len(basis))
             or not np.isfinite(result).all() or np.any(result < 0)):
         raise FloatingPointError("Scaled MU coordinates are invalid.")
@@ -1007,7 +1012,12 @@ _SUFFIX_CACHE_FUNCTIONS = (
 )
 
 
-def transform_mu(decomposition, selected, *, _basis_cache=None, _spa_counts=None):
+_STOCK_WIDENED_MU = _project_float64_mu
+_STOCK_SCALED_MU = _project_scaled_float64_mu
+_STOCK_LOG_MU = _project_log_mu
+
+
+def transform_mu(decomposition, selected, *, _basis_cache=None, _spa_counts=None, _row_cap=None):
     """Preserve ordinary projection and correct qualified MU range failures."""
     basis = _standard_mu_basis(decomposition, selected)
     if basis is None:
@@ -1044,27 +1054,32 @@ def transform_mu(decomposition, selected, *, _basis_cache=None, _spa_counts=None
             _basis_cache.clear()
         try:
             with np.errstate(invalid="raise", divide="raise", over="raise", under="raise"):
-                return native_projection(decomposition, selected)
+                project = (_with_row_cap(native_projection, _STOCK_NATIVE_PROJECTION, _row_cap)
+                           if _row_cap is not None else native_projection)
+                return project(decomposition, selected)
         except FloatingPointError:
             pass
     if selected.dtype == np.float32 and not small_input:
         try:
-            return _project_float64_mu(decomposition, selected, basis)
+            project = _with_row_cap(_project_float64_mu, _STOCK_WIDENED_MU, _row_cap)
+            return project(decomposition, selected, basis)
         except FloatingPointError:
             pass
     if selected.dtype == np.float64 and small_basis and not small_input:
         try:
+            project = _with_row_cap(_project_scaled_float64_mu, _STOCK_SCALED_MU, _row_cap)
             if _basis_cache is not None:
-                return _project_scaled_float64_mu(
+                return project(
                     decomposition, selected, basis, _basis_cache=_basis_cache)
-            return _project_scaled_float64_mu(decomposition, selected, basis)
+            return project(decomposition, selected, basis)
         except FloatingPointError:
             pass
+    project = _with_row_cap(_project_log_mu, _STOCK_LOG_MU, _row_cap)
     if _basis_cache is not None:
-        return _project_log_mu(
+        return project(
             selected, basis, decomposition.max_iter, decomposition.tol,
             _basis_cache=_basis_cache)
-    return _project_log_mu(selected, basis, decomposition.max_iter, decomposition.tol)
+    return project(selected, basis, decomposition.max_iter, decomposition.tol)
 
 
 _SUFFIX_SETUP_FUNCTIONS = (

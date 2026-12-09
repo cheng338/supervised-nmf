@@ -21,7 +21,7 @@ import traceback
 CASES = ('namespace', 'class_attribute', 'module_attribute', 'from_module',
          'direct_submodule', 'star', 'reload_before_use', 'reload_rebind',
          'reload_missing', 'reload_deleted', 'concurrent', 'concurrent_failure', 'failure_class',
-         'failure_module', 'anchors', 'anchor_mutations', 'class_lifecycle')
+         'failure_module', 'anchors', 'anchor_mutations', 'rowwise_callback', 'class_lifecycle')
 
 
 def package():
@@ -147,7 +147,8 @@ def run_case(case, output):
     assert evidence['before']['raw_class'] is False
     assert evidence['before']['module_loaded'] is False
     if case == 'namespace':
-        assert module.__all__ == ['NMFClassifier', 'FeatureSPA', 'BinaryScreening', 'ConcurrentOperationError']
+        assert module.__all__ == ['NMFClassifier', 'FeatureSPA', 'BinaryScreening',
+                                  'ConcurrentOperationError', 'projection_warning_coverage']
         assert set(module.__all__) | {'classifier'} <= set(dir(module))
         for name in ('missing_public_export', '__missing_private_export__'):
             assert not hasattr(module, name)
@@ -285,6 +286,36 @@ def run_case(case, output):
         assert mu._owned_log_sum_compatible() is ready
         evidence.update(owned_reduction_before=ready, changed_owned_reduction=False,
                         transform_replacement_not_recaptured=True)
+    elif case == 'rowwise_callback':
+        import numpy as np
+        rowwise = sys.modules['supervised_nmf._mu_rowwise']
+        original = rowwise.transform_mu_rowwise
+        calls = []
+
+        def project(decomposition, rows):
+            calls.append(len(rows))
+            return original(decomposition, rows)
+
+        rowwise.transform_mu_rowwise = project
+        from supervised_nmf import NMFClassifier
+        from supervised_nmf.evaluation import evaluate_classifier
+        rng = np.random.default_rng(451)
+        train = rng.uniform(.2, 2, (24, 4))
+        model = NMFClassifier(solver='mu', screening='none', n_components=2,
+                              training_coordinates='fit_transform', mu_projection='rowwise',
+                              n_neighbors=1, max_iter=2, tol=0, random_state=451)
+        model.fit(train, np.tile([0, 1], 12))
+        assert not calls
+        model.decomposition_.tol = 1e-12
+        query = rng.uniform(.2, 2, (4, 4))
+        report = evaluate_classifier(model, query, [0, 1, 0, 1], threads=1)
+        assert calls and all(count == len(query) for count in calls)
+        assert report['status'] == 'provisional_nonconvergence', report
+        diagnostics = report['diagnostics']
+        assert diagnostics['last_transform_converged'] is False
+        assert any('for 4 rows' in message for message in diagnostics['last_transform_warnings'])
+        assert 'last_transform_mu_rowwise_capped_rows' not in diagnostics
+        evidence.update(callback_rows=calls, status=report['status'])
     elif case == 'class_lifecycle':
         from sklearn.base import clone
         cls = module.NMFClassifier

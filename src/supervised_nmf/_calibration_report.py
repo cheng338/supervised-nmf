@@ -10,12 +10,13 @@ import sys
 from collections import Counter
 from fractions import Fraction
 from functools import lru_cache
-from itertools import pairwise, permutations
+from itertools import chain, pairwise, permutations
 from pathlib import Path
 
 import numpy as np
 
 from ._calibration import _validate_scoring
+from ._calibration_coverage import _KNN_WARNING_POLICY, _PROVISIONAL, check_coverage_leader, check_phase_coverage
 from ._calibration_parameters import (
     _check_display, _complex_coordinate, _exact_numpy_text, _extended_display, _matches_infinity, _numpy_bool,
     _refinement_key, _string_items,
@@ -319,6 +320,28 @@ _LOGISTIC = "sklearn.linear_model._logistic.LogisticRegression"
 # These releases share the checked solver iteration, warning and storage rules.
 _AUDITED_SOLVER_VERSIONS = ("1.9.0", "1.9.1")
 _NMF_CLASSIFIER = "supervised_nmf.classifier.NMFClassifier"
+_MU_CAP_ROWS = "last_transform_mu_rowwise_capped_rows"
+_MU_QUERY_ROWS = "last_transform_mu_rowwise_query_rows"
+_MU_CAP_FIELDS = frozenset((_MU_CAP_ROWS, _MU_QUERY_ROWS))
+_NMF_CAP_MESSAGE = re.compile(
+    r"Maximum number of iterations ([1-9][0-9]{0,18}) reached"
+    r"( for [1-9][0-9]* rows during rowwise MU projection)?\. Increase it to improve convergence\.")
+_PREVIOUS_MU_CAP_POLICY = "rowwise-mu-query-cap-v1"
+_MU_CAP_POLICY = "rowwise-mu-query-cap-v4"
+_OUTPUT_POLICIES = ("rowwise-mu-query-cap-v3", _MU_CAP_POLICY)
+_MU_QUERY_POLICIES = ("rowwise-mu-query-cap-v2", *_OUTPUT_POLICIES)
+_MU_POLICIES = (_PREVIOUS_MU_CAP_POLICY, *_MU_QUERY_POLICIES)
+_MU_QUERIES = "mu_rowwise_query_evidence"
+_CUSTOM_PREDICT = "nmf_custom_predict_without_projection"
+_OUTPUT_WARNINGS = "nmf_output_warning_observation"
+_OUTPUT_REPLAY = "nmf_output_projection_replay"
+_PREDICT_WARNINGS = "nmf_predict_warning_observation"
+_SCORE_WARNINGS = "nmf_score_warning_observation"
+_CUSTOM_REPORT = "nmf_custom_projection_report"
+_PREDICT_ERROR = "nmf_custom_predict_projection_error"
+_ERROR_DISPLAY = "nmf_error_display_warning_start"
+_MU_FOLD_OBSERVATIONS = frozenset((_MU_QUERIES, _CUSTOM_PREDICT, _OUTPUT_WARNINGS, _OUTPUT_REPLAY,
+                                   _PREDICT_WARNINGS, _SCORE_WARNINGS, _CUSTOM_REPORT, _PREDICT_ERROR, _ERROR_DISPLAY))
 _NMF_HEADS = {
     "sklearn.neighbors._classification.KNeighborsClassifier": "knn",
     _LOGISTIC: "logistic",
@@ -539,9 +562,7 @@ def _nmf_solver_warning(message, solver, head, iterations, settings):
     # Unqualified legacy warning names alone cannot establish their origin.
     # These stock solver messages carry independent iteration/configuration evidence.
     if solver in ("cd", "mu"):
-        match = re.fullmatch(r"Maximum number of iterations ([1-9][0-9]{0,18}) reached"
-                             r"( for [1-9][0-9]* rows during rowwise MU projection)?\. "
-                             r"Increase it to improve convergence\.", message)
+        match = _NMF_CAP_MESSAGE.fullmatch(message)
         if match and (not match[2] or solver == "mu"):
             return _matches_iteration_limit(settings["max_iter"], int(match[1]))
     if head == "linear_svm" and message == "Liblinear failed to converge, increase the number of iterations.":
@@ -615,15 +636,112 @@ def _check_nmf_query(fold, diagnostics, scored, plain):
             or not _number(seconds) or seconds < 0):
         raise ValueError("Invalid NMF query projection diagnostics.")
     if not performed:
-        if scored or flag is not None or messages or error is not None or seconds != 0:
+        if (scored and fold.get(_CUSTOM_PREDICT) is not True
+                or flag is not None or messages or error is not None or seconds != 0):
             raise ValueError("NMF fold reports results for an unperformed query projection.")
     elif error is not None:
-        if (scored or type(error) is not str or flag is not False
-                or plain and error != f"{fold['error_type']}: {fold['error']}"):
+        if (type(error) is not str or flag is not False or _PREDICT_ERROR not in fold and (
+                scored or plain and error != f"{fold['error_type']}: {fold['error']}")):
             raise ValueError("NMF query projection error disagrees with the failed fold.")
-    elif flag is not (not messages):
-        raise ValueError("NMF query convergence disagrees with its warnings.")
+    elif flag is not (not messages and _MU_CAP_ROWS not in diagnostics):
+        raise ValueError("NMF query convergence disagrees with its warnings or iteration-cap evidence.")
     return performed
+
+
+def _archived_projection_queries(fold):
+    queries = fold.get(_MU_QUERIES, ())
+    if _PREDICT_WARNINGS in fold:
+        queries = (*queries, *fold[_PREDICT_WARNINGS].get("projection_replays", ()))
+    return (*queries, fold[_OUTPUT_REPLAY]) if _OUTPUT_REPLAY in fold else queries
+
+
+def _replay_indices(queries):
+    replayed = {i for query in queries for i in query["replayed"] if i is not None}
+    for query in queries:
+        for window in query.get("replay_windows", ()):
+            # A callback can emit further warnings during this replay.
+            replayed.update(range(window["start"], window["start"] + len(window["observed"])))
+    return replayed
+
+
+def _phase_warning_records(fold, start, stop, additional_queries=(), *, exclude=None):
+    """Convergence warnings in this phase outside identified recipient replays."""
+    replayed = _replay_indices((*_archived_projection_queries(fold), *additional_queries))
+    outer = fold["warnings"]
+    return [{"index": i, "observed": outer[i].copy()} for i in range(start, stop)
+            if i not in replayed and (exclude is None or not exclude[0] <= i < exclude[1])
+            and outer[i]["is_convergence_warning"]]
+
+
+def _check_nmf_phase_replay(fold, version, settings, sklearn_version, decision, checked_warnings):
+    # A solver-shaped warning emitted while displaying an exception cannot
+    # corroborate an earlier fit or query, or contradict its diagnostics.
+    failed_predict = fold.get(_PREDICT_ERROR, {})
+    if failed_predict.get("outcome") == "raised":
+        checked_warnings = checked_warnings[:failed_predict["warning_stop"]]
+    elif _ERROR_DISPLAY in fold:
+        checked_warnings = checked_warnings[:fold[_ERROR_DISPLAY]]
+    diagnostics = fold["diagnostics"]
+    fitting_warnings = [message for phase in ("factorization", "training_projection", "classifier")
+                        for message in diagnostics[phase + "_convergence_warnings"]]
+    head = _NMF_HEADS.get(diagnostics["fitted_classifier_type"])
+    iterations = diagnostics["classifier_n_iter"]
+    solver = _text_choice(settings["solver"], ("spa", "cd", "mu"))
+    # _record_warnings forwards every captured warning after each phase.
+    # Other fold operations can emit additional warnings. Consume matches
+    # in order so that one outer warning cannot witness two occurrences.
+    # Legacy warnings lack type ancestry and can only corroborate the text.
+    queries = _archived_projection_queries(fold)
+    # Each identified replay has an index in the enclosing warning log.
+    # It cannot also corroborate a fit phase, even for identical messages.
+    replayed = _replay_indices(queries)
+    # A callback can emit an ordinary solver warning during either public phase
+    # without projecting on the recipient. Keep those records out of the
+    # fit and public prediction checks, even when the message is identical.
+    output = fold.get(_OUTPUT_WARNINGS)
+    predict = fold.get(_PREDICT_WARNINGS)
+    score = fold.get(_SCORE_WARNINGS)
+    for observed in (predict, output, score):
+        if observed is not None:
+            replayed.update(item["index"] for item in observed["records"])
+    remaining = [w for i, w in enumerate(checked_warnings) if i not in replayed]
+    forwarded = ((i, w["message"]) for i, w in enumerate(checked_warnings)
+                 if i not in replayed and (version is None or w["is_convergence_warning"]))
+    reported_query = any(query["reported"] for query in queries)
+    query_warnings = [] if reported_query or _CUSTOM_REPORT in fold else diagnostics["last_transform_warnings"]
+    if output is not None and output["reported_projection"] and query_warnings:
+        raise ValueError("NMF output projection lacks its reported warning replay.")
+    phases = fitting_warnings + query_warnings
+    # A caller can intercept a query warning at replay, after the projection
+    # already recorded it. A solver-owned cap independently witnesses that
+    # query's failed convergence. Earlier fit phases still require witnesses.
+    required = phases
+    if _MU_CAP_ROWS in diagnostics:
+        required = fitting_warnings + [
+            text for text in query_warnings
+            if not _NMF_CAP_MESSAGE.fullmatch(text)]
+    for phase_index, message in enumerate(required):
+        outer_index = next((i for i, text in forwarded if text == message), None)
+        if (outer_index is None or output is not None and outer_index >= output["warning_start"]
+                or score is not None and outer_index >= score["warning_start"]
+                or phase_index < len(fitting_warnings) and (
+                    predict is not None and outer_index >= predict["warning_start"]
+                    or queries and outer_index >= min(q["warning_start"] for q in queries))):
+            raise ValueError("NMF convergence diagnostics lack a corresponding forwarded phase warning.")
+    # Conversely, a recognizable stock solver warning cannot disappear
+    # from every phase. Warnings from screening, scoring or custom code
+    # are not in general part of the fit or query diagnostics.
+    extra = Counter(w["message"] for w in remaining if w["category"] == "ConvergenceWarning"
+                    and (version is None or w["is_convergence_warning"]))
+    extra.subtract(phases)
+    if any(count > 0 and _nmf_solver_warning(text, solver, head, iterations, settings)
+           for text, count in extra.items()):
+        raise ValueError("NMF convergence diagnostics omit a recorded stock solver warning.")
+    if (head == "logistic" and version is None and decision == "valid"
+            and any(count > 0 and _legacy_lbfgs_limit_warning(text, settings["logistic_max_iter"],
+                                                              iterations[0], sklearn_version)
+                    for text, count in extra.items())):
+        raise ValueError("Valid NMF fold contradicts its recorded L-BFGS convergence warning.")
 
 
 def _check_nmf_convergence(fold, version, settings, plain, sklearn_version, decision, checked_warnings):
@@ -637,7 +755,7 @@ def _check_nmf_convergence(fold, version, settings, plain, sklearn_version, deci
             raise ValueError("Timed NMF fit or prediction is missing its diagnostics.")
         return
     diagnostics = fold["diagnostics"]
-    queried = _check_nmf_query(fold, diagnostics, scored, plain)
+    queried = _CUSTOM_REPORT not in fold and _check_nmf_query(fold, diagnostics, scored, plain)
     if not scored and not queried and "fit_times" not in diagnostics:
         # Both release writers clear fitted attributes if fit raises. In this
         # case _diagnostics reports only the empty call-local projection record.
@@ -699,31 +817,12 @@ def _check_nmf_convergence(fold, version, settings, plain, sklearn_version, deci
         _check_nmf_iterations(settings, solver, head, diagnostics, plain, sklearn_version)
 
     if plain:
-        # _record_warnings forwards every captured warning after each phase.
-        # Other fold operations can emit additional warnings. Consume matches
-        # in order so that one outer warning cannot witness two occurrences.
-        # Legacy warnings lack type ancestry and can only corroborate the text.
-        forwarded = (w["message"] for w in checked_warnings if version is None or w["is_convergence_warning"])
-        phases = fitting_warnings + diagnostics["last_transform_warnings"]
-        for message in phases:
-            if not any(text == message for text in forwarded):
-                raise ValueError("NMF convergence diagnostics lack a corresponding forwarded phase warning.")
-        # Conversely, a recognizable stock solver warning cannot disappear
-        # from every phase. Warnings from screening, scoring or custom code
-        # are not in general part of the fit or query diagnostics.
-        extra = Counter(w["message"] for w in checked_warnings if w["category"] == "ConvergenceWarning"
-                        and (version is None or w["is_convergence_warning"]))
-        extra.subtract(phases)
-        if any(count > 0 and _nmf_solver_warning(text, solver, head, iterations, settings)
-               for text, count in extra.items()):
-            raise ValueError("NMF convergence diagnostics omit a recorded stock solver warning.")
-        if (head == "logistic" and version is None and decision == "valid"
-                and any(count > 0 and _legacy_lbfgs_limit_warning(text, settings["logistic_max_iter"],
-                                                                  iterations[0], sklearn_version)
-                        for text, count in extra.items())):
-            raise ValueError("Valid NMF fold contradicts its recorded L-BFGS convergence warning.")
+        _check_nmf_phase_replay(fold, version, settings, sklearn_version, decision, checked_warnings)
 
-    failed = not diagnostics["converged"] or not diagnostics["last_transform_converged"]
+    failed = (not diagnostics["converged"] or queried and not diagnostics["last_transform_converged"]
+              or _CUSTOM_REPORT in fold and "convergence_check" in fold
+              and not fold["convergence_check"]["flag_checks"]["last_transform_converged"]["passed"]
+              or any("capped_rows" in query for query in fold.get(_MU_QUERIES, ())))
     if (decision == "valid" and failed
             or decision == "nonconverged" and not failed
             and (not fold["warnings"] or version is not None and fold["convergence_check"]["reason"] == "estimator")):
@@ -804,6 +903,10 @@ def _check_observed_flags(fold, estimator_type, tracked_head):
 
 def _check_fold_convergence(fold, version, settings, estimator_type=None, plain=False, sklearn_version=None):
     status, recorded = fold["status"], fold["warnings"]
+    if status == _PROVISIONAL:
+        # The caller's convergence test succeeded. A separate phase receipt
+        # disqualified the score after that test.
+        status = "valid"
     decision = status
     checked_warnings = recorded
     if version is not None and any(type(w["is_convergence_warning"]) is not bool for w in recorded):
@@ -818,7 +921,8 @@ def _check_fold_convergence(fold, version, settings, estimator_type=None, plain=
         if status == "failed" and ("score" not in fold or type(fold.get("diagnostics")) is not dict):
             raise ValueError("Failed fold's completed convergence check lacks scoring or fitted evidence.")
         if (type(checked) is not int or not 0 <= checked <= len(recorded)
-                or reason not in (None, "warning", "estimator")
+                or reason not in (None, "warning", "estimator", "mu_rowwise_cap")
+                or reason == "mu_rowwise_cap" and not any("capped_rows" in q for q in fold.get(_MU_QUERIES, ()))
                 or (status != "failed" and decision != status)
                 or (reason == "warning") != any(w["is_convergence_warning"] for w in recorded[:checked])):
             raise ValueError("Fold status disagrees with its recorded convergence check.")
@@ -999,7 +1103,8 @@ def _fold_target_evidence(fold, identity):
 
 def _validate_fold(fold, scoring, other_scoring, validation_size, identity, settings, plain):
     status = fold["status"]
-    if status not in ("valid", "nonconverged", "failed"):
+    if status not in ("valid", "nonconverged", "failed") and not (
+            status == _PROVISIONAL and identity.get("projection_warning_policy") == "observed-spa-dispatch-v1"):
         raise ValueError("Invalid calibration fold status.")
     if other_scoring in fold:
         raise ValueError("Fold contains a score for a different objective.")
@@ -1441,7 +1546,7 @@ def _tracked_fit_disqualifies(fold, tracked_head, version):
     all_clean = version != 6 and not prefix and converged and not any(name in diagnostics for name in flags)
     estimator_reason = (fold["convergence_check"]["reason"] == "estimator" if version is not None
                         else not fold["warnings"])
-    if (failed and fold["status"] == "valid"
+    if (failed and fold["status"] in ("valid", _PROVISIONAL)
             or all_clean and fold["status"] == "nonconverged" and estimator_reason):
         raise ValueError("Fold status disagrees with the tracked classifier convergence evidence.")
     return failed
@@ -2576,6 +2681,576 @@ def _check_archived_partition(report, identity):
     return uncertain_labels
 
 
+_COVERAGE_POLICY = "observed-spa-dispatch-v1"
+_COVERAGE_SUMMARY = ("provisional_score_leader", "coverage_selection_reason")
+_FIT_COVERAGE = "training_projection_worker_warning_coverage"
+_FIT_RECEIPT = "fitted_training_projection_worker_warning_coverage"
+_KNN_COVERAGE = "knn_worker_warning_coverage"
+_KNN_ATTRIBUTION = "knn_worker_warning_attribution"
+
+
+def _plain_spa_candidates(identity, candidates):
+    if identity["estimator"] != _NMF_CLASSIFIER:
+        return [False] * len(candidates)
+    config = _string_items(identity["structural_configuration"])
+    plain = []
+    for candidate, declaration in zip(candidates, config["candidates"]["items"], strict=True):
+        settings = _stock_settings(config["estimator"], declaration, candidate["parameters"])
+        plain.append(settings is not None and _text_choice(settings["solver"], ("spa",)) == "spa"
+                     and all(_plain_setting(value) for value in settings.values()))
+    return plain
+
+
+def _check_knn_fold_fields(row, knn_validation):
+    if _KNN_COVERAGE in row or _KNN_ATTRIBUTION in row:
+        # Only an entered prediction can publish a KNN receipt. Confirmed
+        # exposure takes precedence when the observer also saw an unverified call.
+        if not knn_validation:
+            raise ValueError("Calibration KNN evidence requires a policy covering this validation query.")
+        states = row.get("projection_warning_coverage")
+        if (type(states) is not dict or states.get("validation", "not_run") == "not_run"
+                or _KNN_COVERAGE in row and row[_KNN_COVERAGE] != "potentially_incomplete"
+                or _KNN_ATTRIBUTION in row and row[_KNN_ATTRIBUTION] != "unverified"
+                or _KNN_COVERAGE in row and _KNN_ATTRIBUTION in row):
+            raise ValueError("Invalid calibration KNN validation warning evidence.")
+
+
+def _check_coverage_decision(row, phases, *, plain_spa=False, stable_diagnostics=False, knn_validation=False):
+    _check_knn_fold_fields(row, knn_validation)
+    check_phase_coverage(row, phases)
+    if row.get("status") == "fallback" and ("candidate_index" in row or "parameters" in row):
+        raise ValueError("Candidate fields contradict the recorded majority fallback.")
+    states = row["projection_warning_coverage"]
+    owner = row.get(_FIT_RECEIPT)
+    if _FIT_RECEIPT in row:
+        if (owner not in ("no_handoff_observed", "unknown", "incomplete")
+                or states["training"] == "not_run"
+                or owner == "incomplete" and states["training"] != "incomplete"
+                or owner == "unknown" and states["training"] not in ("incomplete", "unknown")):
+            raise ValueError("Training coverage disagrees with the fitted estimator's observed receipt.")
+    # A validation scope always publishes a Boolean handoff observation. Only
+    # the fitted-owner snapshot or recovery of an interrupted fit can supply
+    # an unknown training receipt.
+    if (states.get("validation") == "unknown" or states["training"] == "unknown"
+            and owner != "unknown" and row.get("status") != "interrupted_before_publication"):
+        raise ValueError("Unknown calibration coverage lacks a fitted or interrupted training observation.")
+    completed_fit = (row.get("status") in ("valid", "nonconverged", _PROVISIONAL)
+                     or "score" in row or states.get("validation", "not_run") != "not_run")
+    if plain_spa and completed_fit:
+        # A fresh stock SPA fit publishes this exact instance attribute before
+        # returning. The evaluator snapshots it before predicting or scoring.
+        if owner not in ("incomplete", "no_handoff_observed"):
+            raise ValueError("A completed stock SPA fit lacks its fitted warning coverage receipt.")
+        if stable_diagnostics and row["diagnostics"].get(_FIT_COVERAGE) != owner:
+            raise ValueError("Stock SPA fit diagnostics disagree with its fitted warning coverage receipt.")
+    if states["training"] == "not_run" and states.get("validation", "not_run") != "not_run":
+        raise ValueError("Calibration validation precedes an unentered training phase.")
+    if "score" in row and "not_run" in states.values():
+        raise ValueError("A calibration score requires both training and validation.")
+
+
+def _check_refit_coverage(attempt, plain_spa):
+    # Refit collects diagnostics immediately after the fitted-owner snapshot.
+    _check_coverage_decision(attempt, ("training",), plain_spa=plain_spa, stable_diagnostics=True)
+    status = attempt["status"]
+    if status == "fallback" and attempt["projection_warning_coverage"]["training"] == "not_run":
+        raise ValueError("A completed majority fallback lacks its training coverage observation.")
+    if status == "failed" and (type(attempt.get("error_type")) is not str or type(attempt.get("error")) is not str):
+        raise ValueError("Failed calibration refit lacks its recorded exception.")
+    if status in ("fallback", "interrupted", "interrupted_before_fit",
+                  "interrupted_before_publication", "timing_verification_failed"):
+        return
+    if status not in ("valid", _PROVISIONAL, "nonconverged", "failed"):
+        raise ValueError("Invalid calibration refit status.")
+    if status == "failed" and "convergence_check" not in attempt:
+        return
+    check, recorded = attempt["convergence_check"], attempt["warnings"]
+    checked, reason = check["warnings_checked"], check["reason"]
+    if (type(recorded) is not list or any(type(w["is_convergence_warning"]) is not bool for w in recorded)
+            or type(checked) is not int or not 0 <= checked <= len(recorded)
+            or reason not in (None, "warning", "estimator")
+            or (reason == "warning") != any(w["is_convergence_warning"] for w in recorded[:checked])
+            or status != "failed" and (reason is not None) != (status == "nonconverged")):
+        raise ValueError("Refit status disagrees with the observed convergence check.")
+    # Fit properties can change between the diagnostic snapshot and the
+    # predicate. Its short circuit and captured warning prefix remain verifiable.
+    _check_observed_flags(attempt, None, None)
+
+
+def _check_calibration_coverage_checkpoint(report, *, checked_outcomes=False):
+    """Validate coverage evidence before consuming folds, refit attempts or a CV seal."""
+    try:
+        _check_coverage_checkpoint_contents(report, checked_outcomes=checked_outcomes)
+    except (KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as error:
+        raise ValueError("Malformed calibration coverage evidence.") from error
+
+
+def _mu_replay_windows(query, outer):
+    if "replay_windows" not in query:
+        return {}, set()
+    windows = query["replay_windows"]
+    if type(windows) is not list or not windows:
+        raise ValueError("Invalid NMF query convergence replay windows.")
+    bounds = {}
+    unindexed = set()
+    previous = -1
+    cursor = query["warning_start"]
+    for window in windows:
+        if type(window) is not dict or set(window) != {"position", "start", "observed"}:
+            raise ValueError("Invalid NMF query convergence replay window.")
+        position, start, observed = window["position"], window["start"], window["observed"]
+        if (position is not None and (type(position) is not int or not previous < position < len(query["warnings"]))
+                or type(start) is not int or type(observed) is not list or not observed):
+            raise ValueError("Invalid NMF query convergence replay window bounds.")
+        stop = start + len(observed)
+        if not cursor <= start < stop <= query["warning_stop"]:
+            raise ValueError("NMF query convergence replay window is outside the projection.")
+        cursor = stop
+        for i, item in enumerate(observed, start):
+            if (type(item) is not dict or set(item) != {"category", "message", "is_convergence_warning"}
+                    or type(item["category"]) is not str or type(item["message"]) is not str
+                    or type(item["is_convergence_warning"]) is not bool or item != outer[i]):
+                raise ValueError("NMF query convergence replay window disagrees with the fold warning log.")
+        if position is None:
+            if not any(item["is_convergence_warning"] for item in observed):
+                raise ValueError("Unindexed NMF replay window lacks an outer convergence warning.")
+            unindexed.update(range(start, stop))
+        else:
+            bounds[position] = start, stop
+            previous = position
+    return bounds, unindexed
+
+
+def _check_mu_query_evidence(fold, diagnostics, queries, *, require_reported_cap=True):
+    if type(queries) is not list or not queries:
+        raise ValueError("NMF query convergence requires a nonempty list of MU observations.")
+    outer = fold["warnings"]
+    checked = fold.get("convergence_check", {}).get("warnings_checked", len(outer))
+    fields = {"reported", "warnings", "replayed", "warning_start", "warning_stop"}
+    cap_fields = {"capped_rows", "query_rows"}
+    reported = False
+    previous = 0
+    for query in queries:
+        if type(query) is not dict or set(query) - {"replay_windows"} not in (fields, fields | cap_fields):
+            raise ValueError("Invalid NMF query convergence fields.")
+        messages, indices = query["warnings"], query["replayed"]
+        start, stop = query["warning_start"], query["warning_stop"]
+        if (type(query["reported"]) is not bool or type(messages) is not list or type(indices) is not list
+                or len(messages) != len(indices) or any(type(text) is not str for text in messages)
+                or type(start) is not int or type(stop) is not int or not previous <= start <= stop <= checked):
+            raise ValueError("Invalid NMF query convergence warning observations.")
+        previous = stop
+        windows, unindexed = _mu_replay_windows(query, outer)
+        cursor = start
+        for position, (text, i) in enumerate(zip(messages, indices)):
+            if i is not None and (type(i) is not int or not cursor <= i < stop or i in unindexed
+                                  or outer[i]["is_convergence_warning"] is not True):
+                raise ValueError("NMF query convergence replay disagrees with its recorded warning.")
+            if position in windows:
+                lo, hi = windows[position]
+                if lo < cursor or i is not None and not lo <= i < hi:
+                    raise ValueError("NMF query convergence replay windows overlap or disagree with their indices.")
+                if hi == lo + 1 and i == lo and outer[i]["message"] == text:
+                    raise ValueError("Unexpected exceptional NMF query convergence replay window.")
+                cursor = hi
+            elif i is not None:
+                if outer[i]["message"] != text:
+                    raise ValueError("NMF query convergence replay lacks its observed display.")
+                cursor = i + 1
+        cap = query.get("capped_rows")
+        if "capped_rows" in query:
+            rows = query["query_rows"]
+            if type(cap) is not int or type(rows) is not int or not 1 <= cap <= rows <= sys.maxsize:
+                raise ValueError("Invalid NMF query convergence iteration counts.")
+            if fold["status"] not in ("failed", "nonconverged"):
+                raise ValueError("NMF query convergence cap contradicts the fold outcome.")
+        elif not messages and not unindexed:
+            raise ValueError("Empty NMF query convergence observation.")
+        if query["reported"]:
+            expected_convergence = not (messages or cap or diagnostics.get("last_transform_error") is not None)
+            if (reported or diagnostics.get("last_transform_performed") is not True
+                    or diagnostics.get("last_transform_converged") is not expected_convergence
+                    or messages != diagnostics.get("last_transform_warnings")
+                    or cap != diagnostics.get(_MU_CAP_ROWS)
+                    or query.get("query_rows") != diagnostics.get(_MU_QUERY_ROWS)):
+                raise ValueError("NMF query convergence observation disagrees with the reported projection.")
+            reported = True
+    if require_reported_cap and _MU_CAP_ROWS in diagnostics and not reported:
+        raise ValueError("NMF query convergence lacks the reported MU observation.")
+
+
+def _check_phase_warning_records(fold, start, stop, observed, *, exclude=None):
+    if (type(observed) is not list or any(
+            type(item) is not dict or type(item.get("index")) is not int or type(item.get("observed")) is not dict
+            or item["observed"].get("is_convergence_warning") is not True for item in observed)
+            or observed != _phase_warning_records(fold, start, stop, exclude=exclude)):
+        raise ValueError("NMF prediction warning observations disagree with the fold warning log or query intervals.")
+
+
+def _check_predict_warning_observation(fold, diagnostics):
+    predict = fold[_PREDICT_WARNINGS]
+    fields = {"warning_start", "warning_stop", "records"}
+    if (type(predict) is not dict or set(predict) not in (fields, fields | {"projection_replays"})
+            or fold["projection_warning_coverage"]["validation"] == "not_run"):
+        raise ValueError("Invalid NMF public prediction warning observation.")
+    start, stop = predict["warning_start"], predict["warning_stop"]
+    checked = fold.get("convergence_check", {}).get("warnings_checked", len(fold["warnings"]))
+    if type(start) is not int or type(stop) is not int or not 0 <= start <= stop <= checked <= len(fold["warnings"]):
+        raise ValueError("Invalid NMF public prediction warning boundary.")
+    if "projection_replays" in predict:
+        replays = predict["projection_replays"]
+        _check_mu_query_evidence(fold, diagnostics, replays, require_reported_cap=False)
+        if any("capped_rows" in q or not start <= q["warning_start"] <= q["warning_stop"] <= stop for q in replays):
+            raise ValueError("Invalid NMF public prediction projection replay.")
+        # Each receipt identifies one operation on the recipient. MU and
+        # other projection receipts cannot claim the same call or its output.
+        ordered = sorted(_archived_projection_queries(fold), key=lambda q: (q["warning_start"], q["warning_stop"]))
+        if (sum(q["reported"] for q in ordered) > 1
+                or any(a["warning_stop"] > b["warning_start"] for a, b in zip(ordered, ordered[1:]))):
+            raise ValueError("NMF public prediction replay overlaps another projection.")
+    elif not predict["records"]:
+        raise ValueError("Empty NMF public prediction warning observation.")
+    if (_OUTPUT_WARNINGS in fold and fold[_OUTPUT_WARNINGS]["warning_start"] < stop
+            or _OUTPUT_REPLAY in fold and fold[_OUTPUT_REPLAY]["warning_start"] < stop
+            or any(q["warning_start"] < start or q["warning_start"] < stop < q["warning_stop"]
+                   for q in fold.get(_MU_QUERIES, ()))):
+        raise ValueError("NMF projection or output crosses the public prediction warning boundary.")
+    _check_phase_warning_records(fold, start, stop, predict["records"])
+
+
+def _check_score_warning_observation(fold):
+    score = fold[_SCORE_WARNINGS]
+    fields = {"warning_start", "warning_stop", "records"}
+    if (type(score) is not dict or set(score) not in (fields, fields | {"output_interval"})
+            or not score["records"] or fold["projection_warning_coverage"]["validation"] == "not_run"):
+        raise ValueError("Invalid NMF scoring warning observation.")
+    start, stop = score["warning_start"], score["warning_stop"]
+    checked = fold.get("convergence_check", {}).get("warnings_checked", len(fold["warnings"]))
+    if (type(start) is not int or type(stop) is not int or not 0 <= start < stop <= checked <= len(fold["warnings"])
+            or _PREDICT_WARNINGS in fold and fold[_PREDICT_WARNINGS]["warning_stop"] > start):
+        raise ValueError("Invalid NMF scoring warning boundary.")
+    output = score.get("output_interval")
+    if "output_interval" in score and (type(output) is not list or len(output) != 2
+            or any(type(i) is not int for i in output) or not start <= output[0] <= output[1] <= stop):
+        raise ValueError("Invalid NMF scoring label conversion interval.")
+    if _OUTPUT_WARNINGS in fold:
+        observed = fold[_OUTPUT_WARNINGS]
+        if output != [observed["warning_start"], observed["warning_stop"]]:
+            raise ValueError("NMF scoring contradicts the recorded label conversion interval.")
+    elif output is not None and _phase_warning_records(fold, *output):
+        raise ValueError("NMF scoring lacks the warnings observed during label conversion.")
+    for query in _archived_projection_queries(fold):
+        lo, hi = query["warning_start"], query["warning_stop"]
+        if ((hi > start or query is fold.get(_OUTPUT_REPLAY))
+                and (output is None or not output[0] <= lo <= hi <= output[1])):
+            raise ValueError("NMF projection overlaps scoring outside label conversion.")
+    _check_phase_warning_records(fold, start, stop, score["records"], exclude=output)
+
+
+def _check_nmf_cap_fold(fold, identity, policy):
+    diagnostics = fold.get("diagnostics", {})
+    if _ERROR_DISPLAY in fold:
+        start = fold[_ERROR_DISPLAY]
+        if (policy != _MU_CAP_POLICY or identity.get("fold_evidence_version") != 6
+                or fold["status"] != "failed" or type(fold.get("error_type")) is not str or type(fold.get("error")) is not str
+                or type(start) is not int or not 0 <= start < len(fold["warnings"])
+                or not any(w["is_convergence_warning"] is True for w in fold["warnings"][start:])
+                or fold.get("convergence_check", {}).get("warnings_checked", 0) > start
+                or any(fold[key]["warning_stop"] > start for key in (_PREDICT_WARNINGS, _OUTPUT_WARNINGS, _SCORE_WARNINGS)
+                       if key in fold)
+                or any(q["warning_stop"] > start for q in _archived_projection_queries(fold))):
+            raise ValueError("Invalid NMF fold exception display warning boundary.")
+    if _PREDICT_ERROR in fold:
+        witness = fold[_PREDICT_ERROR]
+        predict = fold.get(_PREDICT_WARNINGS)
+        if (policy != _MU_CAP_POLICY or identity.get("fold_evidence_version") != 6
+                or type(witness) is not dict or witness.get("outcome") not in ("returned", "raised")
+                or type(witness.get("projection_error")) is not str
+                or witness["projection_error"] != diagnostics.get("last_transform_error")
+                or diagnostics.get("last_transform_performed") is not True
+                or diagnostics.get("last_transform_converged") is not False
+                or fold["projection_warning_coverage"]["validation"] == "not_run"):
+            raise ValueError("Invalid NMF custom prediction projection error.")
+        scored = "score" in fold
+        scoring = identity["scoring"]
+        if (any((metric in fold) != (scored and scoring == metric) for metric in ("accuracy", "balanced_accuracy"))
+                or (not scored or scoring != "balanced_accuracy") and any(key.startswith("balanced_accuracy_") for key in fold)):
+            raise ValueError("NMF prediction error disagrees with the published scoring fields.")
+        if witness["outcome"] == "returned":
+            check = fold.get("convergence_check")
+            if (set(witness) != {"outcome", "projection_error"}
+                    or fold["status"] not in ("failed", "nonconverged")
+                    or check is not None and check["flag_checks"]["last_transform_converged"] != {
+                        "passed": False, "exact_scalar": True}):
+                raise ValueError("Returned NMF prediction disagrees with its reported projection failure.")
+        # Rendering the fold exception may emit further warnings after predict
+        # exits. Every owned query, even a filtered replay, ends at or before
+        # the observed boundary when no result was returned for conversion.
+        elif (set(witness) != {"outcome", "projection_error", "error_type", "error", "warning_stop"}
+                or fold["status"] != "failed" or any(key in fold for key in (
+                    "score", "convergence_check", _OUTPUT_WARNINGS, _OUTPUT_REPLAY, _SCORE_WARNINGS))
+                or type(witness["warning_stop"]) is not int or not 0 <= witness["warning_stop"] <= len(fold["warnings"])
+                or _ERROR_DISPLAY in fold and witness["warning_stop"] > fold[_ERROR_DISPLAY]
+                or predict is not None and witness["warning_stop"] != predict["warning_stop"]
+                or any(q["warning_stop"] > witness["warning_stop"] for q in fold.get(_MU_QUERIES, ()))
+                or type(witness["error_type"]) is not str or type(witness["error"]) is not str
+                or witness["error_type"] != fold["error_type"] or witness["error"] != fold["error"]
+                or witness["projection_error"] == f"{fold['error_type']}: {fold['error']}"):
+            raise ValueError("Raised NMF prediction disagrees with its observed exception.")
+    if policy in _OUTPUT_POLICIES and "score" in fold and diagnostics.get("last_transform_performed") is False:
+        _check_nmf_query(fold, diagnostics, True, False)
+    if _PREDICT_WARNINGS in fold or _SCORE_WARNINGS in fold or _CUSTOM_REPORT in fold:
+        if policy != _MU_CAP_POLICY or identity.get("fold_evidence_version") != 6:
+            raise ValueError("NMF public prediction warning observations lack their recorded policy.")
+        if _PREDICT_WARNINGS in fold:
+            _check_predict_warning_observation(fold, diagnostics)
+        if _SCORE_WARNINGS in fold:
+            _check_score_warning_observation(fold)
+        if _CUSTOM_REPORT in fold:
+            report = fold[_CUSTOM_REPORT]
+            fields = sorted(name for name in diagnostics if name.startswith("last_transform_"))
+            allowed = {"last_transform_converged", "last_transform_seconds", "last_transform_warnings", "last_transform_error"}
+            if (type(report) is not dict or set(report) != {"dispatch", "fields"}
+                    or report["dispatch"] not in ("transform", "predict", "predict_lookup") or report["fields"] != fields
+                    or not allowed.issuperset(fields) or fold["projection_warning_coverage"]["validation"] == "not_run"):
+                raise ValueError("Invalid NMF custom projection report.")
+            if report["dispatch"] == "predict_lookup" and (
+                    fold["status"] != "failed" or any(k in fold for k in (
+                        "score", "convergence_check", _MU_QUERIES, _OUTPUT_REPLAY, _OUTPUT_WARNINGS, _SCORE_WARNINGS))
+                    or "projection_replays" in fold.get(_PREDICT_WARNINGS, {})):
+                raise ValueError("Failed NMF prediction lookup contradicts the recorded method or score evidence.")
+    if (policy == _MU_CAP_POLICY and "fit_times" in diagnostics and fold["projection_warning_coverage"]["validation"] != "not_run"
+            and "last_transform_performed" not in diagnostics and _CUSTOM_REPORT not in fold):
+        raise ValueError("NMF fold lacks its stock or custom projection report.")
+    if _CUSTOM_PREDICT in fold or _OUTPUT_WARNINGS in fold or _OUTPUT_REPLAY in fold:
+        if policy not in _OUTPUT_POLICIES or identity.get("fold_evidence_version") != 6:
+            raise ValueError("NMF prediction output observations lack their recorded policy.")
+        if _CUSTOM_PREDICT in fold:
+            if (fold[_CUSTOM_PREDICT] is not True or "score" not in fold
+                    or diagnostics.get("last_transform_performed") is not False):
+                raise ValueError("Invalid NMF custom prediction observation.")
+        if _OUTPUT_REPLAY in fold:
+            replay = fold[_OUTPUT_REPLAY]
+            if (type(replay) is not dict or replay.get("reported") is not True or "capped_rows" in replay
+                    or _MU_CAP_ROWS in diagnostics or fold["projection_warning_coverage"]["validation"] == "not_run"):
+                raise ValueError("Invalid NMF output projection replay.")
+            _check_mu_query_evidence(fold, diagnostics, [replay])
+            for q in fold.get(_MU_QUERIES, ()):
+                if q["reported"] or (q["warning_start"] < replay["warning_stop"] and replay["warning_start"] < q["warning_stop"]):
+                    raise ValueError("NMF output projection replay overlaps another projection.")
+        if _OUTPUT_WARNINGS in fold:
+            output = fold[_OUTPUT_WARNINGS]
+            outer = fold["warnings"]
+            checked = fold.get("convergence_check", {}).get("warnings_checked", len(outer))
+            if (type(output) is not dict or set(output) != {"warning_start", "warning_stop", "reported_projection", "records"}
+                    or fold["projection_warning_coverage"]["validation"] == "not_run"):
+                raise ValueError("Invalid NMF output warning observation.")
+            start, stop = output["warning_start"], output["warning_stop"]
+            reported, observed = output["reported_projection"], output["records"]
+            if (type(start) is not int or type(stop) is not int or not 0 <= start < stop <= checked <= len(outer)
+                    or type(reported) is not bool or reported and diagnostics.get("last_transform_performed") is not True):
+                raise ValueError("Invalid NMF output warning boundary.")
+            if _OUTPUT_REPLAY in fold and not reported:
+                raise ValueError("NMF output projection replay contradicts the materialization boundary.")
+            for query in _archived_projection_queries(fold):
+                lo, hi = query["warning_start"], query["warning_stop"]
+                if (lo < start < hi or hi > stop
+                        or query["reported"] and (lo < start if reported else hi > start)):
+                    raise ValueError("NMF query crosses its recorded output warning boundary.")
+            if not observed:
+                raise ValueError("Empty NMF output warning observation.")
+            _check_phase_warning_records(fold, start, stop, observed)
+    if _MU_QUERIES in fold:
+        if policy not in _MU_QUERY_POLICIES or identity.get("fold_evidence_version") != 6:
+            raise ValueError("NMF query convergence observations lack their recorded policy.")
+        _check_mu_query_evidence(fold, diagnostics, fold[_MU_QUERIES])
+    elif policy in _MU_QUERY_POLICIES and _MU_CAP_ROWS in diagnostics:
+        raise ValueError("NMF query convergence lacks the reported MU observation.")
+    if (_MU_QUERY_ROWS in diagnostics) != (_MU_CAP_ROWS in diagnostics):
+        raise ValueError("NMF query convergence requires paired projected and capped row counts.")
+    if _MU_CAP_ROWS in diagnostics:
+        if policy not in _MU_POLICIES or identity.get("fold_evidence_version") != 6:
+            raise ValueError("NMF query cap evidence lacks its recorded policy or fold evidence version.")
+        count = diagnostics[_MU_CAP_ROWS]
+        size = diagnostics[_MU_QUERY_ROWS]
+        if (type(count) is not int or type(size) is not int or not 1 <= count <= size <= sys.maxsize
+                or diagnostics.get("last_transform_performed") is not True
+                or diagnostics.get("last_transform_converged") is not False
+                or fold["status"] not in ("failed", "nonconverged")):
+            raise ValueError("Invalid NMF query iteration-cap evidence.")
+        check = fold.get("convergence_check")
+        if check is not None and check["flag_checks"]["last_transform_converged"]["passed"] is not False:
+            raise ValueError("NMF query cap disagrees with the observed convergence check.")
+    elif (policy in _MU_POLICIES and diagnostics.get("last_transform_performed") is True
+          and diagnostics.get("last_transform_converged") is False
+          and diagnostics.get("last_transform_warnings") == []
+          and "last_transform_error" in diagnostics and diagnostics["last_transform_error"] is None):
+        # Stock call records have a performed flag. A custom transform may
+        # publish its own diagnostics or none at all on an exact classifier.
+        raise ValueError("NMF query convergence lacks its warning or iteration-cap evidence.")
+
+
+def _has_replayable_nmf_fit(fold, policy):
+    diagnostics = fold.get("diagnostics", {})
+    return (diagnostics.get("last_transform_performed") is True
+            or any(key in fold for key in (_CUSTOM_PREDICT, _OUTPUT_WARNINGS, _PREDICT_WARNINGS, _SCORE_WARNINGS, _CUSTOM_REPORT))
+            or policy == _MU_CAP_POLICY and diagnostics.get("last_transform_performed") is False
+            and "fit_times" in diagnostics)
+
+
+def _check_coverage_checkpoint_contents(report, *, checked_outcomes=False):
+    identity = report["identity"]
+    candidates, attempts = report["candidates"], report["final_fit_attempts"]
+    pending = report.get("pending_final_fit")
+    mu_policy = identity.get("mu_rowwise_cap_policy")
+    if ("mu_rowwise_cap_policy" in identity and
+            (mu_policy not in _MU_POLICIES or identity["estimator"] != _NMF_CLASSIFIER)):
+        raise ValueError("Unsupported calibration rowwise MU cap policy.")
+    if any(not _MU_FOLD_OBSERVATIONS.isdisjoint(row)
+           for row in chain(attempts, () if pending is None else (pending,))):
+        raise ValueError("NMF refit contains query evidence without a validation projection.")
+    if identity["estimator"] == _NMF_CLASSIFIER and any(
+            not _MU_CAP_FIELDS.isdisjoint(row.get("diagnostics", {}))
+            for row in chain(attempts, () if pending is None else (pending,))):
+        raise ValueError("NMF refit contains query evidence without a validation projection.")
+    knn_validation = "knn_warning_policy" in identity
+    if knn_validation and (identity["knn_warning_policy"] != _KNN_WARNING_POLICY
+                           or "projection_warning_policy" not in identity):
+        raise ValueError("Unsupported calibration KNN warning policy.")
+    if "projection_warning_policy" not in identity:
+        phase_rows = (fold for candidate in candidates for fold in candidate["folds"])
+        if (any(key in report for key in (*_COVERAGE_SUMMARY, "final_fit_attempt_start_index"))
+                or any(not _MU_FOLD_OBSERVATIONS.isdisjoint(row)
+                       or "projection_warning_coverage" in row or _FIT_RECEIPT in row
+                       or _KNN_COVERAGE in row or _KNN_ATTRIBUTION in row
+                       or identity["estimator"] == _NMF_CLASSIFIER and not _MU_CAP_FIELDS.isdisjoint(row.get("diagnostics", {}))
+                       or row.get("status") == _PROVISIONAL
+                       for row in chain(phase_rows, attempts, () if pending is None else (pending,)))):
+            raise ValueError("Calibration coverage evidence lacks its recorded policy.")
+        return
+    if identity["projection_warning_policy"] != _COVERAGE_POLICY:
+        raise ValueError("Unsupported calibration projection warning policy.")
+    state = report["state"]
+    terminal = state in ("completed", "cv_completed")
+    cv = len(report["folds"])
+    scoring = identity["scoring"]
+    plain_spa = _plain_spa_candidates(identity, candidates)
+    # A fold's later diagnostics may see state changed by prediction or scoring
+    # callbacks. Only the current balanced-accuracy writer records enough
+    # target and prediction observations to exclude custom label operations.
+    target = identity.get("class_label_evidence", {})
+    plain_numeric_target = (target.get("dtype_kind") in ("b", "i", "u", "f")
+                            and target.get("dtype_has_metadata") is False)
+    for index, candidate in enumerate(candidates):
+        folds = candidate["folds"]
+        # A partial checkpoint can be consumed before full CV outcome
+        # validation. The solver's scalar recovery and aggregate notification
+        # have different warning text, and a removed receipt supplies no clue.
+        # Run the same phase check for every recorded stock projection.
+        settings = None
+        if (not checked_outcomes and mu_policy in _MU_QUERY_POLICIES
+                and any(_has_replayable_nmf_fit(f, mu_policy) for f in folds)):
+            config = _string_items(identity["structural_configuration"])
+            declared = config["candidates"]["items"][index]
+            actual = _stock_settings(config["estimator"], declared, candidate["parameters"], folds)
+            if actual is not None and all(_plain_setting(value) for value in actual.values()):
+                settings = actual
+        ids = [fold["fold"] for fold in folds]
+        if (type(candidate["index"]) is not int or candidate["index"] != index
+                or any(type(i) is not int or not 0 <= i < cv for i in ids)
+                or len(set(ids)) != len(ids) or terminal and len(folds) != cv):
+            raise ValueError("Invalid candidate or fold indices for calibration coverage.")
+        for fold in folds:
+            if identity["estimator"] == _NMF_CLASSIFIER:
+                _check_nmf_cap_fold(fold, identity, mu_policy)
+                diagnostics = fold.get("diagnostics", {})
+                if (not checked_outcomes and mu_policy == _MU_CAP_POLICY
+                        and diagnostics.get("last_transform_performed") is True
+                        and diagnostics.get("last_transform_error") is not None):
+                    # A scored stock projection error requires a public-method
+                    # outcome for every declaration. Only a plain declaration
+                    # also establishes how an unhandled error was displayed.
+                    _check_nmf_query(fold, diagnostics, "score" in fold, settings is not None)
+                if settings is not None and _has_replayable_nmf_fit(fold, mu_policy):
+                    warnings = fold["warnings"]
+                    check = fold.get("convergence_check", {})
+                    _check_nmf_phase_replay(fold, 6, settings, identity["software"].get("scikit-learn"),
+                                            fold["status"], warnings[:check.get("warnings_checked", len(warnings))])
+            elif not _MU_FOLD_OBSERVATIONS.isdisjoint(fold):
+                raise ValueError("Unexpected NMF query convergence observations on a different estimator.")
+            stable = (plain_numeric_target and fold.get("balanced_accuracy_custom_scalar_inputs") == "none"
+                      and fold.get("balanced_accuracy_target_cache") == "none"
+                      and fold.get("balanced_accuracy_prediction_kind") in ("b", "i", "u", "f")
+                      and "balanced_accuracy_confusion_rows" not in fold)
+            _check_coverage_decision(fold, ("training", "validation"), plain_spa=plain_spa[index],
+                                     stable_diagnostics=stable, knn_validation=knn_validation)
+            status = fold["status"]
+            if status not in ("valid", _PROVISIONAL, "nonconverged", "failed"):
+                raise ValueError("Invalid calibration fold status.")
+            if status != "failed" or "score" in fold:
+                score = fold["score"]
+                if not _number(score) or not 0 <= score <= 1 or not _number(fold[scoring]) or score != fold[scoring]:
+                    raise ValueError("Invalid calibration fold score or metric alias.")
+            # CV-only loading checks the full solver and score evidence below.
+            # A partial run also needs the recorded convergence decision before
+            # it consumes a saved fold in preference to executing it again.
+            if identity.get("fold_evidence_version") is not None:
+                _check_fold_convergence(fold, identity["fold_evidence_version"], None)
+                if identity["fold_evidence_version"] == 6 and "convergence_check" in fold:
+                    _check_observed_flags(fold, None, None)
+        if terminal or "valid" in candidate:
+            invalid = sum(fold["status"] != "valid" for fold in folds)
+            eligible = len(folds) == cv and invalid == 0
+            if (candidate["valid"] is not eligible or type(candidate["invalid_fold_count"]) is not int
+                    or candidate["invalid_fold_count"] != invalid):
+                raise ValueError("Candidate eligibility disagrees with its fold outcomes.")
+            mean = float(np.mean([fold["score"] for fold in folds])) if eligible else None
+            aggregates = (candidate["mean_score"], candidate["mean_" + scoring])
+            if any(value is not None if mean is None else not _number(value) or value != mean
+                   for value in aggregates):
+                raise ValueError("Candidate aggregate disagrees with its eligible fold scores.")
+    if pending is not None:
+        _check_coverage_decision(pending, ("training",))
+    for attempt in attempts:
+        known_spa = False
+        if attempt.get("status") != "fallback" and "candidate_index" in attempt:
+            index = attempt["candidate_index"]
+            if (type(index) is not int or not 0 <= index < len(candidates) or not candidates[index]["valid"]
+                    or _json_digest(attempt["parameters"]) != _json_digest(candidates[index]["parameters"])):
+                raise ValueError("Calibration refit was not attempted on a qualified CV candidate.")
+            known_spa = plain_spa[index]
+        _check_refit_coverage(attempt, known_spa)
+    start = report.get("final_fit_attempt_start_index")
+    if "final_fit_attempt_start_index" in report and (type(start) is not int or not 0 <= start <= len(attempts)):
+        raise ValueError("Invalid start of the current calibration refit pass.")
+    if state == "completed":
+        if start is None or not attempts[start:]:
+            raise ValueError("Completed calibration lacks its current refit attempts.")
+        current = attempts[start:]
+        ranked = sorted((c for c in candidates if c["valid"]), key=lambda c: (-c["mean_score"], c["index"]))
+        final = current[-1]
+        fallback = final["status"] == "fallback"
+        tried = current[:-1] if fallback else current
+        if (any(attempt["status"] not in ("failed", "nonconverged", _PROVISIONAL) for attempt in current[:-1])
+                or not fallback and final["status"] != "valid" or fallback and len(tried) != len(ranked)
+                or [attempt["candidate_index"] for attempt in tried] != [c["index"] for c in ranked[:len(tried)]]
+                or report["is_fallback"] is not fallback):
+            raise ValueError("Calibration selection disagrees with its ranked refit attempts.")
+        actual = None if fallback else candidates[final["candidate_index"]]
+        for key, field in (("selected_candidate_index", "index"), ("selected_parameters", "parameters"),
+                           ("selected_mean_score", "mean_score")):
+            if _json_digest(report[key]) != _json_digest(actual[field] if actual is not None else None):
+                raise ValueError("Selected calibration result disagrees with its qualified refit.")
+    if state == "cv_completed":
+        # A re-admitted deferred comparison can retain old final attempts.
+        # Its CV seal describes folds only.
+        check_coverage_leader({"candidates": candidates, **{key: report[key] for key in _COVERAGE_SUMMARY}})
+    elif state == "completed":
+        check_coverage_leader(report)
+    elif any(key in report for key in _COVERAGE_SUMMARY):
+        raise ValueError("An unfinished calibration contains a terminal coverage summary.")
+
+
 def _check_completed_cv_report(report, identity):
     """Check a completed CV result before returning it to a caller."""
     try:
@@ -2593,6 +3268,7 @@ def _check_completed_cv_report(report, identity):
             raise ValueError("Invalid or missing active_threadpools in completed calibration.")
         uncertain_labels = _check_archived_partition(report, identity)
         _validate_outcomes(report)
+        _check_calibration_coverage_checkpoint(report, checked_outcomes=True)
     except (KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as error:
         raise ValueError("Malformed calibration report.") from error
     if uncertain_labels:

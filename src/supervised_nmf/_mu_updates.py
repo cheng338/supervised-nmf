@@ -144,7 +144,7 @@ def _dense_admission(initial_weight, numerator, gram):
     return np.min(numerator, where=numerator > 0, initial=np.inf) >= lower
 
 
-def joint(x, h, max_iter, tol, *, rank=None, emit_warning=True):
+def joint(x, h, max_iter, tol, *, rank=None, emit_warning=True, _row_cap=None):
     """Project a batch with one initializer and a joint residual stopping test."""
     initial_weight = np.sqrt(x.mean() / (len(h) if rank is None else rank))
     if not np.isfinite(initial_weight) or initial_weight == 0:
@@ -204,6 +204,8 @@ def joint(x, h, max_iter, tol, *, rank=None, emit_warning=True):
                 break
             previous, previous_rescued = current, current_rescued
     if emit_warning and iteration == max_iter and tol > 0:
+        if _row_cap is not None:
+            _row_cap()
         warnings.warn(f"Maximum number of iterations {max_iter} reached. "
                       "Increase it to improve convergence.", ConvergenceWarning)
     return w

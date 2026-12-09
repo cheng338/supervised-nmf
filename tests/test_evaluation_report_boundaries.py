@@ -11,6 +11,7 @@ import pytest
 from sklearn import config_context
 from sklearn.compose import ColumnTransformer
 from sklearn.exceptions import ConvergenceWarning
+from sklearn.feature_selection import SelectKBest, f_classif
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GridSearchCV, RandomizedSearchCV
@@ -87,7 +88,7 @@ def test_pipeline_summary_reports_terminal_fit_after_preprocessing(data, max_ite
     assert f"| Classifier fit | {fit_state} |" in text
     assert "| Factorization | passed |" in text
     assert "| Training projection | passed |" in text
-    assert "| Latest projection | unavailable |" in text
+    assert "| Latest projection | passed |" in text
     assert "Fit convergence and rows labeled `Fit:` describe the final NMF estimator" in text
     assert "| Final fitting (evaluated model) | 4.25 |" in text
     assert "| Final fitting (all recorded attempts) | 6.5 |" in text
@@ -97,6 +98,233 @@ def test_pipeline_summary_reports_terminal_fit_after_preprocessing(data, max_ite
         assert f"Overall fit warning: {message}" in text
     assert "Ranking metrics use 1 as the positive class." in text
     assert "The fitted decision threshold is 0.4 for 0." in text
+
+
+@pytest.mark.parametrize("prefix_kind", ["selector", "custom-transform"])
+@pytest.mark.parametrize("max_iter, fit_state", [(1000, "passed"), (1, "failed")])
+def test_pipeline_summary_uses_checked_terminal_fit_after_other_preprocessing(data, prefix_kind, max_iter, fit_state):
+    train, labels, query, truth = data
+    prefix = SelectKBest(f_classif, k=4) if prefix_kind == "selector" else FunctionTransformer(np.sqrt)
+    leaf = screened_nmf(classifier="logistic", logistic_max_iter=max_iter, logistic_tol=1e-10)
+    model = Pipeline([("prefix", prefix), ("nmf", leaf)])
+    with pytest.warns(ConvergenceWarning) if max_iter == 1 else nullcontext():
+        model.fit(train, labels)
+    report = evaluate_classifier(model, query, truth)
+    assert leaf.converged_ is (fit_state == "passed")
+    assert report["status"] == ("valid" if leaf.converged_ else "provisional_nonconvergence")
+    assert f"| Overall fit | {fit_state} |" in format_evaluation_summary(report)
+    assert "selected_feature_indices" not in report["diagnostics"]
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], model.predict(query))
+    np.testing.assert_allclose(report["predictions"]["positive_class_probability"], model.predict_proba(query)[:, 1])
+
+
+def test_opaque_prefix_keeps_factorization_and_knn_fit_diagnostics_distinct(data):
+    train, labels, query, truth = data
+    leaf = NMFClassifier(solver="cd", screening="none", classifier="knn", n_components=2,
+                         max_iter=1, tol=1e-12, random_state=41)
+    model = Pipeline([("rescale", FunctionTransformer(np.sqrt)), ("nmf", leaf)])
+    with pytest.warns(ConvergenceWarning):
+        model.fit(train, labels)
+    assert leaf.converged_ is False and leaf.factorization_converged_ is False
+    assert leaf.classifier_converged_ is True and leaf.classifier_n_iter_ is None
+    # An easy held-out projection isolates the training-fit failure.
+    report = evaluate_classifier(model, np.zeros_like(query), truth)
+    assert report["status"] == "provisional_nonconvergence"
+    diagnostics = report["diagnostics"]
+    assert diagnostics["converged"] is False
+    assert diagnostics["factorization_converged"] is False
+    assert diagnostics["classifier_converged"] is True
+    assert diagnostics["classifier_n_iter"] is None
+    assert diagnostics["classifier_convergence_warnings"] == []
+    assert diagnostics["factorization_convergence_warnings"] == list(leaf.factorization_convergence_warnings_)
+    text = format_evaluation_summary(report)
+    assert "| Overall fit | failed |" in text
+    assert "| Factorization | failed |" in text
+    assert "| Classifier fit | passed |" in text
+
+
+def test_opaque_prefix_preserves_wrappers_own_aggregate_fit_flag(data):
+    train, labels, query, truth = data
+    leaf = screened_nmf()
+    model = Pipeline([("rescale", FunctionTransformer(np.sqrt)), ("nmf", leaf)]).fit(train, labels)
+    assert leaf.converged_ is True
+    model.converged_ = False
+    model.convergence_warnings_ = ("wrapper aggregate veto",)
+    model.classifier_convergence_warnings_ = ("independent wrapper classifier warning",)
+    report = evaluate_classifier(model, query, truth)
+    assert report["status"] == "provisional_nonconvergence"
+    assert report["diagnostics"]["converged"] is False
+    assert report["diagnostics"]["convergence_warnings"] == ["wrapper aggregate veto"]
+    assert report["diagnostics"]["classifier_convergence_warnings"] == []
+    assert "| Overall fit | failed |" in format_evaluation_summary(report)
+
+
+def test_opaque_prefix_reports_terminal_training_coverage_despite_wrappers_own_fit_flag(data):
+    train, labels, query, truth = data
+    leaf = screened_nmf()
+    model = Pipeline([("rescale", FunctionTransformer(np.sqrt)), ("nmf", leaf)]).fit(train, labels)
+    assert leaf.training_projection_performed_ and leaf.converged_
+    # A fitted SPA saved before the worker-coverage receipt was introduced.
+    del leaf.training_projection_worker_warning_coverage_
+    model.converged_ = True
+    report = evaluate_classifier(model, query, truth)
+    assert report["status"] == "provisional_worker_warning_coverage"
+    diagnostics = report["diagnostics"]
+    assert diagnostics["training_projection_worker_warning_coverage"] == "unknown"
+    text = format_evaluation_summary(report)
+    assert "| Training projection | no convergence warning recorded (training worker coverage unknown) |" in text
+
+
+def test_changed_terminal_between_pipeline_outputs_withdraws_single_fit(data):
+    train, labels, query, truth = data
+    first = screened_nmf(classifier="logistic", decision_threshold=0.).fit(train, labels)
+    second = screened_nmf(classifier="logistic", decision_threshold=1.).fit(train, 1 - labels)
+    outputs = []
+    def select_terminal(rows):
+        # A is stored at entry; labels come from B, then scores from restored A.
+        target = second if not outputs else first
+        model.steps[-1] = ("nmf", target)
+        outputs.append(target)
+        return rows
+    model = Pipeline([("select", FunctionTransformer(select_terminal)), ("nmf", first)])
+    report = evaluate_classifier(model, query, truth)
+    assert outputs == [second, first] and model.steps[-1][1] is first
+    expected_labels = second.predict(query)
+    assert not np.array_equal(expected_labels, first.predict(query))
+    assert not np.allclose(second.predict_proba(query)[:, 1], first.predict_proba(query)[:, 1])
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], expected_labels)
+    np.testing.assert_allclose(report["predictions"]["positive_class_probability"], first.predict_proba(query)[:, 1])
+    assert report["status"] == "provisional_estimator_changed"
+    diagnostics = report["diagnostics"]
+    assert diagnostics["prediction_estimator_changed"] is True
+    assert {"converged", "factorization_converged", "classifier_converged",
+            "final_estimator", "refitted_estimator"}.isdisjoint(diagnostics)
+    assert "| Overall fit | unavailable |" in format_evaluation_summary(report)
+
+
+def test_stable_terminal_borrowing_donor_methods_keeps_native_outputs_and_identity(data, monkeypatch):
+    train, labels, query, truth = data
+    first = screened_nmf(classifier="logistic", decision_threshold=0.)
+    model = Pipeline([("scale", MinMaxScaler(clip=True)), ("nmf", first)]).fit(train, labels)
+    scale = model.named_steps["scale"]
+    donor = screened_nmf(classifier="logistic", decision_threshold=1.).fit(scale.transform(train), 1 - labels)
+    stored_labels, stored_scores = model.predict(query), model.predict_proba(query)
+    monkeypatch.setattr(first, "predict", donor.predict)
+    monkeypatch.setattr(first, "predict_proba", donor.predict_proba)
+    labels, scores = model.predict(query), model.predict_proba(query)
+    assert not np.array_equal(stored_labels, labels) and not np.allclose(stored_scores, scores)
+    report = evaluate_classifier(model, query, truth)
+    assert model.steps[-1][1] is first and report["status"] == "valid"
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], labels)
+    np.testing.assert_allclose(report["predictions"]["positive_class_probability"], scores[:, 1])
+    assert "prediction_estimator_changed" not in report["diagnostics"]
+    assert report["diagnostics"].get("last_transform_performed") is not True
+
+
+@pytest.mark.parametrize("wrapper", ["nested-pipeline", "refitted-search"])
+@pytest.mark.parametrize("limit", [2, 2000], ids=["capped-fit", "converged-fit"])
+def test_nested_preprocessing_reports_genuine_terminal_fit(data, wrapper, limit):
+    train, labels, query, truth = data
+    leaf = NMFClassifier(solver="cd", screening="none", classifier="knn", n_components=2,
+                         max_iter=limit, tol=.01, random_state=41)
+    if wrapper == "nested-pipeline":
+        calls = []
+        def rescale(rows):
+            calls.append(len(rows))
+            return np.sqrt(rows)
+        model = Pipeline([("rescale", FunctionTransformer(rescale)),
+                          ("inner", Pipeline([("nmf", leaf)]))])
+    else:
+        model = GridSearchCV(Pipeline([("select", SelectKBest(f_classif, k=4)), ("nmf", leaf)]),
+                             {}, cv=2, scoring="accuracy", n_jobs=1, error_score="raise")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        model.fit(train, labels)
+    terminal = leaf if wrapper == "nested-pipeline" else model.best_estimator_.named_steps["nmf"]
+    assert terminal.converged_ is (limit != 2)
+    assert terminal.classifier_converged_ and terminal.classifier_n_iter_ is None
+    easy = np.zeros_like(query)
+    expected_labels, expected_scores = model.predict(easy), model.predict_proba(easy)[:, 1]
+    if wrapper == "nested-pipeline":
+        calls.clear()
+    report = evaluate_classifier(model, easy, truth)
+    if wrapper == "nested-pipeline":
+        assert calls == [len(easy), len(easy)]
+    assert report["warnings"] == []
+    assert report["status"] == ("valid" if limit != 2 else "provisional_nonconvergence")
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], expected_labels)
+    np.testing.assert_allclose(report["predictions"]["positive_class_probability"], expected_scores)
+    diagnostics = report["diagnostics"]
+    fit = diagnostics.get("refitted_estimator", diagnostics.get("final_estimator", diagnostics))
+    assert fit["converged"] is terminal.converged_
+    assert fit["factorization_converged"] is terminal.factorization_converged_
+    assert fit["classifier_converged"] is True and fit["classifier_n_iter"] is None
+    state = "passed" if terminal.converged_ else "failed"
+    summary = format_evaluation_summary(report)
+    assert f"| Overall fit | {state} |" in summary
+    assert f"| Factorization | {state} |" in summary
+    assert "| Classifier fit | passed |" in summary
+    assert "selected_feature_indices" not in diagnostics
+
+
+def test_nested_score_only_donor_returns_its_own_probabilities(data, monkeypatch):
+    train, labels, query, truth = data
+    leaf = screened_nmf(classifier="logistic", logistic_max_iter=1, logistic_tol=1e-10)
+    model = Pipeline([("rescale", FunctionTransformer(np.sqrt)), ("inner", Pipeline([("nmf", leaf)]))])
+    with pytest.warns(ConvergenceWarning):
+        model.fit(train, labels)
+    donor = screened_nmf(classifier="logistic").fit(np.sqrt(train), 1 - labels)
+    assert leaf.converged_ is False and donor.converged_ is True
+    stock_scores = model.predict_proba(query)[:, 1]
+    monkeypatch.setattr(leaf, "predict_proba", donor.predict_proba)
+    expected_labels, expected_scores = model.predict(query), model.predict_proba(query)[:, 1]
+    assert not np.allclose(stock_scores, expected_scores)
+    report = evaluate_classifier(model, query, truth)
+    np.testing.assert_array_equal(report["predictions"]["predicted_labels"], expected_labels)
+    np.testing.assert_allclose(report["predictions"]["positive_class_probability"], expected_scores)
+    diagnostics = report["diagnostics"]
+    assert report["status"] == "valid"
+    assert "converged" not in diagnostics and "factorization_converged" not in diagnostics
+    assert "| Overall fit | unavailable |" in format_evaluation_summary(report)
+    assert "prediction_estimator_changed" not in diagnostics
+    assert diagnostics.get("last_transform_performed") is not True
+
+
+@pytest.mark.parametrize("label_dtype", ["object", "StringDType"])
+@pytest.mark.parametrize("forward_transform", [False, True], ids=["stock-transform", "forwarding-transform"])
+def test_nested_string_output_preserves_terminal_fit_with_and_without_projection_evidence(
+    data, monkeypatch, label_dtype, forward_transform,
+):
+    train, labels, query, truth = data
+    if label_dtype == "StringDType" and not hasattr(np.dtypes, "StringDType"):
+        pytest.skip("StringDType requires NumPy 2")
+    dtype = object if label_dtype == "object" else np.dtypes.StringDType()
+    classes = np.array(["control", "treated"], dtype=dtype)
+    # A fitted probability threshold returns labels in the NMF's class dtype.
+    leaf = screened_nmf(classifier="logistic", logistic_max_iter=1, logistic_tol=1e-10, decision_threshold=.5)
+    model = Pipeline([("sqrt", FunctionTransformer(np.sqrt)), ("inner", Pipeline([("nmf", leaf)]))])
+    with pytest.warns(ConvergenceWarning):
+        model.fit(train, classes[labels])
+    assert leaf.classifier_converged_ is False
+    if forward_transform:
+        transform = leaf.transform
+        monkeypatch.setattr(leaf, "transform", lambda rows: transform(rows))
+    expected = model.predict(query)
+    assert expected.dtype == dtype
+    report = evaluate_classifier(model, query, classes[truth])
+    assert report["status"] == "provisional_nonconvergence"
+    assert report["predictions"]["predicted_labels"] == expected.tolist()
+    np.testing.assert_allclose(report["predictions"]["positive_class_probability"], model.predict_proba(query)[:, 1])
+    diagnostics = report["diagnostics"]
+    fit = diagnostics.get("refitted_estimator", diagnostics.get("final_estimator", diagnostics))
+    assert fit["converged"] is False and fit["classifier_converged"] is False
+    if forward_transform:
+        assert diagnostics.get("last_transform_performed") is not True
+    else:
+        assert diagnostics["last_transform_converged"] is True
+    summary = format_evaluation_summary(report)
+    assert "| Overall fit | failed |" in summary
+    assert "| Classifier fit | failed |" in summary
 
 
 def test_nested_passthrough_pipeline_and_refitted_search_share_terminal_coordinates(data):
@@ -304,7 +532,8 @@ def test_opaque_prefix_retains_public_calls_and_outer_report(data, monkeypatch, 
     diagnostics = report["diagnostics"]
     assert "selected_feature_indices" not in diagnostics
     assert "final_estimator" not in diagnostics
-    assert diagnostics.get("last_transform_performed") is not True
+    assert diagnostics["last_transform_performed"] is True
+    assert diagnostics["last_transform_converged"] is True
 
 
 def test_nested_identity_prefix_retains_raw_selection_and_current_projection(data):

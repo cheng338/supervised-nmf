@@ -1,6 +1,7 @@
 """Ownership of package-managed warning and native thread-limit scopes."""
 
 from contextlib import contextmanager, nullcontext
+from functools import wraps
 import os
 import sys
 from threading import RLock
@@ -52,6 +53,15 @@ def warning_state_guard():
     if getattr(sys.flags, "context_aware_warnings", False):
         return nullcontext()
     return _warning_guard
+
+
+def _guard_warning_state(method):
+    """Own warning state through the complete delegated method call."""
+    @wraps(method)
+    def guarded(*args, **kwargs):
+        with warning_state_guard():
+            return method(*args, **kwargs)
+    return guarded
 
 
 def native_state_guard():

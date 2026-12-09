@@ -1,14 +1,15 @@
 """An external, owner-lifetime mapping of the four native tree buffers."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
-import sys
 import tempfile
 import uuid
 import weakref
+from threading import Lock
 from types import MethodType
 
 import numpy as np
-from joblib import parallel
 from joblib._memmapping_reducer import _get_temp_dir
 from joblib.externals.loky.backend import reduction, resource_tracker
 
@@ -138,115 +139,139 @@ class _Lease:
             raise
 
 
-def _copy_state(obj):
-    clone = object.__new__(type(obj))
-    vars(clone).update(vars(obj))
-    return clone
+_LOCK = Lock()
+_ACTIVE_SUBMISSION = ContextVar("snmf_tree_submission", default=None)
 
 
-class _Query:
-    # sklearn's task wrapper copies the callable's __dict__ when present.
-    # Keep the mutable sender-only state out of that wrapper's pickle.
-    __slots__ = ("tree", "state", "snapshot", "lease", "transport_tree")
+def _after_fork():
+    global _LOCK, _SNAPSHOTS
+    _LOCK = Lock()
+    _SNAPSHOTS = weakref.WeakKeyDictionary()
+    _ACTIVE_SUBMISSION.set(None)
 
-    def __init__(self, tree, state):
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
+
+
+def owns_submission(backend):
+    active = _ACTIVE_SUBMISSION.get()
+    return active is not None and active[0] is backend and vars(backend).get("submit") is active[1]
+
+
+class _MappedTree:
+    """Keep the files referenced by submitted batches alive through the query."""
+
+    def __init__(self, tree):
         self.tree = tree
-        self.state = state
-        self.snapshot = None
-        self.lease = None
-        self.transport_tree = None
+        self.leases = {}
 
-    def __call__(self, *args, **kwargs):
-        # Joblib can resolve down to serial execution inside a nested call.
-        return self.tree.query(*args, **kwargs)
-
-    def __reduce__(self):
-        # Joblib pickles the first query slice on its sender thread while
-        # the caller is already waiting for the native results. Verify each
-        # mutable source buffer once per public call, before exposing a mapping.
-        if self.transport_tree is None:
-            global _SNAPSHOTS
-            constructor, args, state = self.state
-            snapshot = _SNAPSHOTS.get(self.tree)
-            try:
-                if snapshot is None or not snapshot.matches(state[:4]):
-                    # Free idle storage before allocating its replacement.
-                    # Concurrent calls independently own their live snapshots.
+    def query_method(self):
+        constructor, args, state = self.tree.__reduce__()
+        original = state[:4]
+        try:
+            with _LOCK:
+                snapshot = _SNAPSHOTS.get(self.tree)
+                if snapshot is None or not snapshot.matches(original):
                     _SNAPSHOTS.clear()
-                    snapshot = None
-                    snapshot = _Snapshot(state[:4])
-                    _SNAPSHOTS = weakref.WeakKeyDictionary({self.tree: snapshot})
-                private_tree = constructor(*args)
-                lease = _Lease(snapshot, state[:4]) if os.name == "posix" else None
-                views = lease.views if lease is not None else snapshot.views
-                private_tree.__setstate__((*views, *state[4:]))
-                self.snapshot = snapshot
-                self.lease = lease
-                self.transport_tree = private_tree
-            except (MemoryError, NotImplementedError, OSError, OverflowError, ValueError):
-                cache = _SNAPSHOTS
-                if snapshot is not None and cache.get(self.tree) is snapshot:
-                    cache.pop(self.tree, None)
-                self.transport_tree = self.tree
-        # Workers receive sklearn's actual bound native method, preserving
-        # the original warning wrapper and task body without a package callback.
-        return getattr, (self.transport_tree, "query")
+                    snapshot = _Snapshot(original)
+                    _SNAPSHOTS[self.tree] = snapshot
+            if snapshot not in self.leases:
+                self.leases[snapshot] = _Lease(snapshot, original) if os.name == "posix" else None
+            lease = self.leases[snapshot]
+            views = snapshot.views if lease is None else lease.views
+            tree = constructor(*args)
+            tree.__setstate__((*views, *state[4:]))
+            return tree.query
+        except (MemoryError, NotImplementedError, OSError, OverflowError, ValueError):
+            return self.tree.query
 
 
-class _Tree:
-    __slots__ = ("query",)
+def _copy_fields(obj):
+    duplicate = object.__new__(type(obj))
+    vars(duplicate).update(vars(obj))
+    return duplicate
 
-    def __init__(self, tree, state):
-        self.query = _Query(tree, state)
+
+def _mapped_batch(batch, mapped):
+    from joblib.parallel import BatchedCalls
+    from sklearn.utils.parallel import _FuncWrapper
+
+    if type(batch) is not BatchedCalls or type(vars(batch).get("items")) is not list or not batch.items:
+        return batch
+    for wrapper, _, _ in batch.items:
+        if type(wrapper) is not _FuncWrapper:
+            return batch
+        method = vars(wrapper).get("function")
+        if (type(method) is not MethodType or method.__self__ is not mapped.tree
+                or method.__name__ != "query" or vars(wrapper).get("__wrapped__") is not method):
+            return batch
+    query = mapped.query_method()
+    duplicate = _copy_fields(batch)
+    duplicate.items = []
+    for wrapper, args, kwargs in batch.items:
+        item = _copy_fields(wrapper)
+        item.function = item.__wrapped__ = query
+        duplicate.items.append((item, args, kwargs))
+    return duplicate
 
 
-def _stock_transport_reducers(tree):
+def _native_task_serialization(tree):
+    from joblib import parallel
+    from joblib.externals.loky.process_executor import _CallItem
+    from sklearn.utils.parallel import _FuncWrapper
     from ._knn_execution import _installed
     from ._neighbors import _stock_task_reducers
 
-    if type(tree.query) is not MethodType or not _stock_task_reducers((_Query,), ()):
+    classes = (parallel.BatchedCalls, _CallItem, _FuncWrapper)
+    if (type(tree.query) is not MethodType or not _stock_task_reducers(classes, ())
+            or not _installed(parallel.BatchedCalls.__reduce__, parallel, "BatchedCalls.__reduce__")):
         return False
-    # Loky's own registration takes precedence over both cloudpickle and
-    # copyreg. The native task would invoke this reducer on the fitted method.
-    reducer = vars(reduction).get("_reduce_method")
-    if (vars(reduction)["_dispatch_table"].get(MethodType) is not reducer
-            or not _installed(reducer, reduction, "_reduce_method")
+    # A caller's reducer can inspect the bound tree or its enclosing task.
+    for cls in classes:
+        if (cls.__reduce_ex__ is not object.__reduce_ex__
+                or cls is not parallel.BatchedCalls and cls.__reduce__ is not object.__reduce__
+                or cls.__getstate__ is not object.__getstate__):
+            return False
+    native = vars(reduction).get("_reduce_method")
+    if (vars(reduction)["_dispatch_table"].get(MethodType) is not native
+            or not _installed(native, reduction, "_reduce_method")
             or vars(reduction).get("getattr", getattr) is not getattr):
         return False
-    # Ordinary large arrays use numpy_pickle.load_temporary_memmap. Already
-    # mapped arrays introduce a reconstructor from joblib._memmapping_reducer.
+    import sys
     pickler = vars(reduction)["_LokyPickler"].__base__
     by_value = vars(sys.modules[pickler.__module__])["_PICKLE_BY_VALUE_MODULES"].copy()
     module = "joblib._memmapping_reducer"
     return not any(module == name or module.startswith(name + ".") for name in by_value)
 
 
-def transport_estimator(estimator, head, config):
-    """Use a reference-backed native tree only for eligible default transport."""
-    defaults = parallel.default_parallel_config
-    if any(config[k] is not defaults[k] for k in ("max_nbytes", "mmap_mode", "temp_folder")):
-        return estimator
-    if "JOBLIB_TEMP_FOLDER" in os.environ:
-        return estimator
+@contextmanager
+def tree_transport(head, backend):
+    """Map native query buffers only at submission on this call's own backend."""
     tree = vars(head)["_tree"]
-    constructor, args, state = tree.__reduce__()
-    arrays = state[:4]
-    if (not any(a.nbytes > 1 << 20 for a in arrays)
-            or any(not a.flags.c_contiguous or not a.size for a in arrays)):
-        return estimator
+    arrays = tree.__getstate__()[:4]
+    if ("JOBLIB_TEMP_FOLDER" in os.environ or not any(a.nbytes > 1 << 20 for a in arrays)
+            or any(not a.flags.c_contiguous or not a.size for a in arrays)
+            or not _native_task_serialization(tree)):
+        yield
+        return
     for a in arrays:
         while type(a) is np.ndarray:
             a = a.base
         if a is not None:
-            return estimator
-    if not _stock_transport_reducers(tree):
-        return estimator
-    copied_head = _copy_state(head)
-    private_tree = _Tree(tree, (constructor, args, state))
-    vars(copied_head)["_tree"] = private_tree
-    if estimator is head:
-        return copied_head
-    pipeline = _copy_state(estimator)
-    steps = vars(estimator)["steps"]
-    vars(pipeline)["steps"] = [*steps[:-1], (steps[-1][0], copied_head)]
-    return pipeline
+            yield
+            return
+    submit = backend.submit
+    mapped = _MappedTree(tree)
+
+    def submit_tree(batch, callback=None):
+        return submit(_mapped_batch(batch, mapped), callback=callback)
+
+    backend.submit = submit_tree
+    token = _ACTIVE_SUBMISSION.set((backend, submit_tree))
+    try:
+        yield
+    finally:
+        _ACTIVE_SUBMISSION.reset(token)
+        if vars(backend).get("submit") is submit_tree:
+            del backend.submit

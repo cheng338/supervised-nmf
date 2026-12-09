@@ -286,6 +286,83 @@ class StudyImprovementTests(unittest.TestCase):
         self.assertTrue(all(row["failure_stage"] == "rank_feasibility"
                             for row in report["representation_folds"]))
 
+    def test_nmf_rank_diagnostics_use_each_folds_training_shape(self):
+        y = np.tile([0, 1], 6)
+        X = np.repeat((1.0 + y[:, None]), 6, axis=1)
+        # Only the first column varies in the larger training fold.
+        X[4:, 1:] = 1
+        small, large = np.arange(4), np.arange(4, 12)
+        ranks = [np.int64(1), np.int64(5), -1, 1.5, False]
+        report = calibration_knn_grid(
+            NMFClassifier(score_threshold=0, n_neighbors=1, random_state=3),
+            {"n_components": ranks}, X, y, cv=2, folds=[(small, large), (large, small)],
+            checkpoint_dir=Path(self.temp.name) / "rank-bounds",
+        )
+        valid, *invalid = report["candidates"]
+        self.assertTrue(valid["valid"])
+        self.assertEqual(report["unique_representation_fits"], 2)
+        self.assertEqual(report["preflight_rejected_representation_folds"], 2 * len(invalid))
+        fold_contexts = (
+            "[1, 4] for 4 training samples and 6 selected features.",
+            "[1, 1] for 8 training samples and 1 selected feature.",
+        )
+        prefixes = (
+            "n_components=5 is outside the valid range",
+            "n_components=-1 is outside the valid range",
+            "n_components must be an integer in the range",
+            "n_components must be an integer in the range",
+        )
+        for candidate, prefix in zip(invalid, prefixes, strict=True):
+            with self.subTest(rank=candidate["parameters"]["n_components"]):
+                self.assertFalse(candidate["valid"])
+                for row, context in zip(candidate["folds"], fold_contexts, strict=True):
+                    self.assertEqual(row["failure_stage"], "rank_feasibility")
+                    self.assertEqual(row["error_type"], "ValueError")
+                    self.assertTrue(row["preflight_rejected"])
+                    self.assertEqual(row["error"], f"{prefix} {context}")
+
+    def test_nmf_rank_preflight_before_screening_identifies_input_features(self):
+        from supervised_nmf.study import _run_representation_fold
+
+        record = {"fold": 0}
+        model = NMFClassifier(score_threshold=0, n_neighbors=1, random_state=3)
+        _run_representation_fold(model, "nmf", "n_neighbors", {"n_components": 9},
+                                 [1], self.X, self.y, np.arange(12), np.arange(12, 20), record)
+        self.assertEqual(record["failure_stage"], "rank_feasibility")
+        self.assertFalse(record["representation_fit_performed"])
+        self.assertEqual(record["error"], "n_components=9 is outside the valid range "
+                         "[1, 8] for 12 training samples and 8 input features.")
+
+    def test_rank_preflight_labels_the_width_used_for_each_screening_mode(self):
+        y = np.tile([0, 0, 1, 1], 2)
+        X = np.column_stack((1 + y, np.ones(8), np.full(8, 2)))
+        first, second = np.arange(4), np.arange(4, 8)
+        for mode, limit, width in (
+            ("typo", 3, "3 input features"),
+            ("none", 3, "3 selected features"),
+            (np.str_("none"), 3, "3 selected features"),
+            ("absolute", 1, "1 selected feature"),
+        ):
+            with self.subTest(mode=mode, mode_type=type(mode).__name__):
+                report = calibration_knn_grid(
+                    NMFClassifier(screening=mode, score_threshold=0, n_neighbors=1, random_state=0),
+                    {"n_components": [1, 5]}, X, y, cv=2, folds=[(first, second), (second, first)],
+                    checkpoint_dir=Path(self.temp.name) / f"{type(mode).__name__}-{mode}",
+                )
+                feasible, oversized = report["candidates"]
+                if mode == "typo":
+                    for fold in feasible["folds"]:
+                        self.assertEqual(fold["failure_stage"], "fit")
+                        self.assertIn("screening must be", fold["error"])
+                else:
+                    self.assertTrue(feasible["valid"])
+                expected = (f"n_components=5 is outside the valid range [1, {limit}] "
+                            f"for 4 training samples and {width}.")
+                for fold in oversized["folds"]:
+                    self.assertEqual(fold["failure_stage"], "rank_feasibility")
+                    self.assertTrue(fold["preflight_rejected"])
+                    self.assertEqual(fold["error"], expected)
+
     def test_valid_predictions_match_naive_across_cutoffs_ranks_and_solvers(self):
         models = [(solver, NMFClassifier(solver=solver, random_state=3, max_iter=20000, tol=1e-3),
                    {"n_components": [2, 3], "score_threshold": [0, 1], "n_neighbors": [1, 3]})

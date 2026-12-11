@@ -11,13 +11,21 @@ from ._projection_coverage import _current_owner
 _KNN_WARNING_POLICY = "observed-knn-validation-v1"
 _PROVISIONAL = "provisional_worker_warning_coverage"
 _GAPS = ("incomplete", "unknown")
-_PHASE_STATES = ("no_handoff_observed", "incomplete", "unknown", "not_run")
+_PROJECTION_WARNING_POLICY = "observed-spa-blocks-v2"
+_PROJECTION_WARNING_POLICIES = ("observed-spa-dispatch-v1", _PROJECTION_WARNING_POLICY)
+# A gap in one block or phase outweighs a clean observation from another.
+_PHASE_STATES = ("incomplete", "unknown", "worker_observed", "no_handoff_observed", "not_run")
 
 
 def coverage_state(receipt):
     if receipt is None:
         return "not_run"
-    return "incomplete" if receipt.incomplete else "no_handoff_observed"
+    return receipt.state
+
+
+def merged_phase_state(first, second):
+    # Inputs are validated archive states or values from this invocation.
+    return min(first, second, key=_PHASE_STATES.index)
 
 
 def coverage_gap(states):

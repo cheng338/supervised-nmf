@@ -149,6 +149,8 @@ class LogisticDefaultPolicyTests(LimitedCase):
             with self.subTest(training=mode):
                 screen = BinaryScreening(screening='absolute', score_threshold=0)
                 selected = screen.fit_transform(x, y)
+                unit = float(selected.mean())
+                selected = selected / unit
                 representation = NMF(n_components=2, init='nndsvda', solver='mu', beta_loss='frobenius',
                                      max_iter=3000, tol=1e-3, random_state=7)
                 w = representation.fit_transform(selected)
@@ -158,7 +160,7 @@ class LogisticDefaultPolicyTests(LimitedCase):
                     ('logistic', LogisticRegression(C=.3, solver='lbfgs', max_iter=1000, tol=1e-4,
                                                    class_weight='balanced', random_state=7))]).fit(w, y)
                 q = x[:12] * 1.07
-                encoded = np.vstack([copy(representation).transform(row[None]) for row in screen.transform(q)])
+                encoded = np.vstack([copy(representation).transform(row[None]) for row in screen.transform(q) / unit])
                 model = self.model(training_coordinates=mode).fit(x, y)
                 actual_labels, actual_p = model.predict_with_probabilities(q)
                 np.testing.assert_allclose(model.training_coordinates_, w, rtol=5e-6, atol=1e-12)

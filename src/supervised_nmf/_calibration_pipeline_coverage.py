@@ -7,7 +7,7 @@ from weakref import WeakSet
 
 import numpy as np
 
-from ._projection_coverage import projection_warning_coverage
+from ._projection_coverage import _projection_warning_coverage
 
 
 _TRANSFORM_RECEIPT = "fit_transform_projection_worker_warning_coverage_"
@@ -53,7 +53,7 @@ def record_training_transform(owner, method, *, spa_transformer=False, custom=Fa
             return method(self, *args, **kwargs)
         state.pop(field, None)
         try:
-            with projection_warning_coverage() as receipt:
+            with _projection_warning_coverage() as receipt:
                 result = method(self, *args, **kwargs)
         except BaseException:
             # A callback can finish another transform on this same object
@@ -61,12 +61,12 @@ def record_training_transform(owner, method, *, spa_transformer=False, custom=Fa
             if not inherited or type(state.get(field)) is _InheritedReceipt:
                 state.pop(field, None)
             raise
-        record_output = custom or spa_transformer or receipt.incomplete or "training_projection_worker_warning_coverage_" in state
+        record_output = custom or spa_transformer or receipt.state != "no_handoff_observed" or "training_projection_worker_warning_coverage_" in state
         if inherited and not record_output:
             from .decomposition import FeatureSPA
             record_output = type(state.get("decomposition_")) is FeatureSPA
         if record_output:
-            value = "incomplete" if receipt.incomplete else "no_handoff_observed"
+            value = receipt.state
             if custom_path and not receipt.incomplete:
                 entry = getattr_static(self, "fit_transform", None)
                 if not custom or entry is not recorded:
@@ -202,13 +202,13 @@ def fitted_pipeline_coverage(estimator, nmf_training_coverage, *, prefixes_only=
                 owner = FeatureSPA if is_spa else NMFClassifier
                 custom_receipt = getattr_static(step, _CUSTOM_RECEIPT, None) if kind is not owner else None
                 if (type(custom_receipt) is _InheritedReceipt
-                        and custom_receipt in ("no_handoff_observed", "incomplete", "unknown")
+                        and custom_receipt in ("no_handoff_observed", "worker_observed", "incomplete", "unknown")
                         and getattr_static(kind, _CUSTOM_RECEIPT, _MISSING) is _MISSING):
                     states.add(str(custom_receipt))
                     continue
                 receipt = getattr_static(step, _TRANSFORM_RECEIPT, None)
                 receipt_type = str if kind is owner else _InheritedReceipt
-                if (type(receipt) is receipt_type and receipt in ("no_handoff_observed", "incomplete")
+                if (type(receipt) is receipt_type and receipt in ("no_handoff_observed", "worker_observed", "incomplete")
                         and getattr_static(kind, _TRANSFORM_RECEIPT, _MISSING) is _MISSING):
                     states.add(str(receipt))
                 elif (stored is not None or is_spa
@@ -220,7 +220,7 @@ def fitted_pipeline_coverage(estimator, nmf_training_coverage, *, prefixes_only=
                     # coordinates while its inherited fit_transform projected
                     # the same training rows for the downstream estimator.
                     states.add("unknown")
-    for state in ("incomplete", "unknown", "no_handoff_observed"):
+    for state in ("incomplete", "unknown", "worker_observed", "no_handoff_observed"):
         if state in states:
             return state
     return None

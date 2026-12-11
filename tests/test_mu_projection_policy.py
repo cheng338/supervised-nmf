@@ -75,7 +75,7 @@ def fitted_with_basis(h):
     latent = rng.uniform(.2, 2, (24, rank))
     x = (latent @ scaffold).astype(h.dtype)
     y = np.repeat([0, 1], 12)
-    model = estimator(n_components=rank, mu_projection="rowwise", max_iter=1,
+    model = estimator(n_components=rank, mu_projection="rowwise", nmf_input_scaling="raw", max_iter=1,
                       tol=0).fit(x, y)
     model.decomposition_ = fixed_basis(h)
     model.selected_components_ = h.copy()
@@ -110,7 +110,7 @@ def test_default_keeps_joint_fit_and_rowwise_transform(data):
     assert default.training_coordinates_mode_ == "fit_transform"
     np.testing.assert_array_equal(default.training_coordinates_, explicit.training_coordinates_)
     np.testing.assert_array_equal(default.decomposition_.components_, explicit.decomposition_.components_)
-    selected = q[:, default.selected_features_]
+    selected = q[:, default.selected_features_] / default.nmf_input_scale_
     expected = transform_mu_rowwise(deepcopy(default.decomposition_), selected)
     np.testing.assert_array_equal(default.transform(q), expected)
     np.testing.assert_array_equal(default.predict(q), explicit.predict(q))

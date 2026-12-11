@@ -49,8 +49,8 @@ from .classifier import NMFClassifier, _ProjectionCapture, _nmf_rank_error
 _STUDY_LABEL_CONVERSION = NMFClassifier._labels_from_probabilities
 from ._calibration import _validate_scoring, _score_label_values, _score_predictions, _score_fields
 from ._calibration_coverage import (
-    _KNN_WARNING_POLICY, _PROVISIONAL, coverage_state, fold_coverage_gap,
-    knn_fold_coverage, set_coverage_leader,
+    _KNN_WARNING_POLICY, _PROJECTION_WARNING_POLICY, _PROVISIONAL, coverage_state, fold_coverage_gap,
+    knn_fold_coverage, merged_phase_state, set_coverage_leader,
 )
 from ._calibration_report import _FIT_RECEIPT, _check_coverage_decision, _check_knn_fold_fields, _plain_spa_candidates
 from ._feature_names import _input_feature_names
@@ -58,12 +58,12 @@ from ._identity import configuration_identity, implementation_sources
 from ._labels import _check_labeled_data, _label_values, _validate_class_labels
 from ._knn_execution import has_fitted_knn_jobs
 from ._neighbors import _KNNQueryReuse, _has_euclidean_metric, _is_integer_index
-from ._projection_coverage import projection_warning_coverage
+from ._projection_coverage import _projection_warning_coverage
 from ._search_diagnostics import screening_grid_diagnostics, mark_inactive_refinement
 from .decomposition import FeatureSPA
 from .screening import BinaryScreening
 from .validation import (
-    _validate_cv_count, _validate_fixed_seed, _validate_threads, build_cv_folds, validate_metadata,
+    _CVDefault, _validate_cv_count, _validate_fixed_seed, _validate_threads, build_cv_folds, validate_metadata,
 )
 from .evaluation import (
     _check_transform_output,
@@ -995,24 +995,16 @@ def _unchanged_kd_coordinates(snapshot, coordinates):
         return False
 
 
-_PROJECTION_WARNING_POLICY = "observed-spa-dispatch-v1"
 _STUDY_PHASES = ("training", "validation")
-
-
-def _merged_phase_state(shared, head):
-    for state in ("incomplete", "unknown", "no_handoff_observed"):
-        if state in (shared, head):
-            return state
-    return "not_run"
 
 
 @contextmanager
 def _observe_study_phase(states, phase):
-    with projection_warning_coverage() as receipt:
+    with _projection_warning_coverage(observe_stock=True) as receipt:
         try:
             yield
         finally:
-            states[phase] = _merged_phase_state(states[phase], coverage_state(receipt))
+            states[phase] = merged_phase_state(states[phase], coverage_state(receipt))
 
 
 def _include_shared_knn_coverage(row, shared):
@@ -1030,7 +1022,7 @@ def _qualify_shared_fold(record):
     for head in record["neighbors"].values():
         states = head["projection_warning_coverage"]
         for phase in _STUDY_PHASES:
-            states[phase] = _merged_phase_state(shared[phase], states[phase])
+            states[phase] = merged_phase_state(shared[phase], states[phase])
         if head["status"] == "valid" and (fold_coverage_gap(head) or fold_coverage_gap(record)):
             head["status"] = _PROVISIONAL
 
@@ -1062,7 +1054,7 @@ def _check_shared_fold_coverage(record, plain_spa, plain_inputs, training_size, 
             _include_shared_knn_coverage(local, record)
         _check_coverage_decision(local, _STUDY_PHASES, knn_validation=entered or kind in ("nmf", "pipeline"))
         states = head["projection_warning_coverage"]
-        if any(_merged_phase_state(shared[phase], states[phase]) != states[phase] for phase in _STUDY_PHASES):
+        if any(merged_phase_state(shared[phase], states[phase]) != states[phase] for phase in _STUDY_PHASES):
             raise ValueError("Saved neighbor coverage omits shared representation work.")
 
 
@@ -1318,13 +1310,15 @@ def _run_representation_fold(estimator, kind, neighbor_parameter, representation
     _qualify_shared_fold(record)
 
 
-def calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=1,
+def calibration_knn_grid(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, seed=0, threads=1,
                          checkpoint_dir, groups=None, folds=None, data_ids=None,
                          scoring="accuracy", execution_order="representation",
                          screening_statistics_recovery="off"):
     """Evaluate an explicit grid, sharing fold-local screening and representations.
 
-    Defaults are five folds, seed zero and one native numerical thread.
+    By default, generate five folds using seed zero and one native numerical
+    thread. Supplied folds determine the count unless an explicit ``cv`` is
+    given, in which case it must match.
     Fold/group loops are serial: ``threads`` limits supported native pools,
     not CV workers. Separate SPA projection controls can override that limit
     or launch processes, so it is not a global concurrency ceiling. ``seed``
@@ -1464,7 +1458,7 @@ def _calibrate_worker_cache(make_estimator, param_grid, feature_file, label_file
                                  _owned_snapshot=snapshot, _started_at=started, _frozen_report=_frozen_report)
 
 
-def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=1,
+def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, seed=0, threads=1,
                          checkpoint_dir, groups=None, folds=None, data_ids=None,
                          scoring="accuracy", execution_order="representation", _reuse_only=False, _reuse_environment=None,
                          _screening_statistics_recovery="off", _owned_snapshot=None, _started_at=None, _frozen_report=None,
@@ -1487,14 +1481,14 @@ def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=
     threads = _validate_threads(threads)
     seed = _validate_fixed_seed(seed)
     scoring = _validate_scoring(scoring)
-    cv = _validate_cv_count(cv)
+    cv = _validate_cv_count(cv, folds)
     raw_y = y
     if _feature_names is None:
         _feature_names = _input_feature_names(X)
     X, y, original_y = _check_labeled_data(X, y)
     classes, counts = np.unique(y, return_counts=True)
     _validate_class_labels(raw_y, y, classes=classes)
-    if len(classes) != 2 or counts.min() < cv:
+    if len(classes) != 2 or (cv is not _CVDefault.OMITTED and counts.min() < cv):
         raise ValueError("Both binary classes must contain at least cv observations.")
     candidates = list(ParameterGrid(param_grid))
     if not candidates:
@@ -1581,6 +1575,7 @@ def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=5, seed=0, threads=
     groups = validate_metadata(groups, len(y), name="groups")
     data_ids = validate_metadata(data_ids, len(y), name="data_ids", unique=True)
     folds = build_cv_folds(X, y, cv=cv, seed=seed, groups=groups, folds=folds)
+    cv = len(folds)
     runtime = _runtime_identity(estimator, threads, candidates, _environment=_reuse_environment)
     identity = _jsonable({"schema_version": 4, "method": "explicit_grid_shared_knn_representation",
                          "projection_warning_policy": _PROJECTION_WARNING_POLICY,

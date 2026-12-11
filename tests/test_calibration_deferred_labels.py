@@ -14,6 +14,7 @@ from sklearn.neighbors import KNeighborsClassifier
 from supervised_nmf import FeatureSPA, evaluation, projection_warning_coverage
 from supervised_nmf import _calibration
 from supervised_nmf._knn_execution import call_nmf_knn_head
+from test_worker_warning_reporting_regression import unobserved_projection_blocks
 
 
 class _ProjectedLabels:
@@ -61,6 +62,7 @@ def problem():
 
 
 @pytest.mark.parametrize("scoring, expected", [("accuracy", .75), ("balanced_accuracy", (2/3 + 1)/2)])
+@unobserved_projection_blocks()
 def test_deferred_labels_match_eager_handoffs_scores_and_selection(problem, tmp_path, monkeypatch, scoring, expected):
     X, y, folds = problem
     path = tmp_path / "cv.json"
@@ -104,6 +106,7 @@ def test_deferred_labels_match_eager_handoffs_scores_and_selection(problem, tmp_
     assert len(conversions) == 8
 
 
+@unobserved_projection_blocks()
 def test_failed_materialization_keeps_the_handoff_without_publishing_a_score(problem, tmp_path):
     X, y, folds = problem
     path = tmp_path / "failed.json"
@@ -118,6 +121,7 @@ def test_failed_materialization_keeps_the_handoff_without_publishing_a_score(pro
     assert evaluation.load_calibration_report(path) == report
 
 
+@unobserved_projection_blocks()
 def test_scorer_handoff_is_separate_and_deferred_conversion_keeps_its_timing_boundary(problem, monkeypatch):
     X, y, folds = problem
     scorer_projector = FeatureSPA(n_components=1, projection_workers=2, projection_solver="scipy",

@@ -19,6 +19,7 @@ from sklearn.preprocessing import FunctionTransformer
 from supervised_nmf import FeatureSPA, NMFClassifier
 from supervised_nmf._projection_coverage import projection_warning_coverage
 from supervised_nmf.evaluation import CalibrationFallbackWarning, calibration_search, evaluate_classifier
+from test_worker_warning_reporting_regression import unobserved_projection_blocks
 
 
 PROVISIONAL = "provisional_worker_warning_coverage"
@@ -96,6 +97,7 @@ def folds(n, cv):
 
 @pytest.mark.parametrize("kind", ["spa", "nmf", "inherited_spa", "inherited_nmf",
                                   "delegating_spa", "explicit_projection_spa", "delegating_nmf"])
+@unobserved_projection_blocks()
 def test_warm_and_cold_candidates_share_the_actual_training_receipt(tmp_path, kind):
     # Every fit transforms 512 rows; each validation processes only 256.
     X, y = problem(768)

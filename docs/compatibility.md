@@ -154,6 +154,26 @@ See the [class-label domain](api.md#class-label-domain) for API scope and encodi
 
 ## CD/MU numerical reproducibility
 
+Fresh CD/MU classifiers now fit screened inputs divided by one mean learned
+from the training fold. This changes their default NNDSVDa start and can
+change iterations, coordinates and predictions even in the original units
+of an existing data set. To use the v0.6.6 input convention, select
+`nmf_input_scaling="raw"`. To use the new convention in an existing study,
+rerun training-only calibration and final fitting, preserving the original
+records separately. Use a new checkpoint directory for the new source and
+configuration. Loads of earlier fitted states that otherwise succeed retain
+the raw policy for prediction and refit. General cross-release pickle
+compatibility remains outside the supported persistence contract.
+
+Classifier methods still consume the original features and expose bases and
+reconstruction errors in the corresponding input units. The fitted sklearn
+`decomposition_` works in solver units. Under `"training_mean"`, divide screened
+observations by `nmf_input_scale_` before calling its `transform`. Its
+`inverse_transform` takes the component coordinates directly. Multiply the
+returned reconstruction by `nmf_input_scale_` to recover the original feature
+units. Its components and reconstruction error also use solver units.
+See [CD and MU input units](api.md#cd-and-mu-input-units).
+
 A fixed `random_state` controls initialization randomness; it does not promise
 identical CD/MU factors or predictions across numerical environments. Record
 dependency versions and binary builds, loaded BLAS/LAPACK libraries, thread
@@ -168,15 +188,21 @@ factor discrepancy need not determine the final model. Similar reconstruction
 errors, identical iteration counts or warning-free fits do not establish
 identical classification behavior.
 
-CD/MU retain accepted float32 factorization inputs; the package does not silently
-promote them to float64. Supplying float64 consistently for training and
+CD/MU retain ordinary float32 factorization precision. Unit conversion uses
+float64 when the scale falls outside the normal float32 range, or when
+float32 arithmetic overflows or rounds a positive entry to zero or a subnormal
+value. For subnormal float64 unit conversions and stored training means,
+the estimator also checks relative precision against an exponent-rescaled
+reference. The allowed discrepancy is eight times float64 machine epsilon.
+Supplying float64 consistently for training and
 prediction can improve agreement across environments, with workload-dependent
 execution and memory costs. It does not guarantee identical results or higher
 classification accuracy. Solver defaults, initialization, tolerances and input
 precision remain explicit parts of the study configuration.
 
 Mixed float32/float64 queries and fitted bases use float64 projection without
-narrowing either array. Matching dtypes keep their original calculation. See
+narrowing either array. Matching dtypes keep their precision when the unit
+conversion fits. See
 [prediction dtype](api.md#prediction-dtype) for output precision and costs.
 
 The fixed-basis MU numerical fallback uses float64 logarithms for extreme-range

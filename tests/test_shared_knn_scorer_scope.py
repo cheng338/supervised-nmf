@@ -11,6 +11,7 @@ from sklearn.neighbors import KNeighborsClassifier
 from supervised_nmf import FeatureSPA, NMFClassifier, evaluation, projection_warning_coverage
 from supervised_nmf.evaluation import calibration_search
 from supervised_nmf.study import calibration_knn_grid
+from test_worker_warning_reporting_regression import unobserved_projection_blocks
 
 
 def test_shared_knn_scorer_projection_keeps_qualified_winner(tmp_path):
@@ -88,6 +89,7 @@ def _project_distance_weights(distances):
     return 1. / (1. + coordinates.reshape(distances.shape))
 
 
+@unobserved_projection_blocks()
 def test_shared_knn_prediction_keeps_real_handoff_and_warning(tmp_path):
     X = np.tile([[1.], [2.]], (512, 1))
     y = np.tile([0, 1], 512)
@@ -113,6 +115,7 @@ def test_shared_knn_prediction_keeps_real_handoff_and_warning(tmp_path):
 
 
 @pytest.mark.parametrize("conversion", ["direct", "failed", "saved_context"])
+@unobserved_projection_blocks()
 def test_shared_knn_deferred_label_conversion(tmp_path, monkeypatch, conversion):
     X = np.tile([[1.], [2.]], (8, 1))
     y = np.tile([0, 1], 8)
@@ -163,6 +166,7 @@ def test_shared_knn_deferred_label_conversion(tmp_path, monkeypatch, conversion)
 
 @pytest.mark.parametrize("field", ["decision_threshold_", "positive_class_index_"])
 @pytest.mark.parametrize("fail", [False, True])
+@unobserved_projection_blocks()
 def test_full_neighbor_decision_getter_runs_inside_its_head(tmp_path, monkeypatch, field, fail):
     X = np.random.default_rng(451).uniform(.2, 2., (16, 4))
     y = np.tile([0, 1], 8)

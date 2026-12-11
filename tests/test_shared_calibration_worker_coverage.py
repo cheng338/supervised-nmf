@@ -9,10 +9,11 @@ from sklearn.pipeline import Pipeline
 from supervised_nmf import FeatureSPA, NMFClassifier, projection_warning_coverage
 from supervised_nmf import study
 from supervised_nmf.search import calibration_rank_search
+from test_worker_warning_reporting_regression import unobserved_projection_blocks
 
 
 PROVISIONAL = "provisional_worker_warning_coverage"
-POLICY = "observed-spa-dispatch-v1"
+POLICY = "observed-spa-blocks-v2"
 
 
 @pytest.fixture
@@ -29,6 +30,7 @@ def model():
 
 
 @pytest.mark.parametrize("layout", ["nmf", "pipeline"])
+@unobserved_projection_blocks()
 def test_shared_scores_survive_each_phase_and_resume(problem, tmp_path, layout):
     X, y, folds = problem
     estimator = model()
@@ -76,6 +78,7 @@ def test_shared_scores_survive_each_phase_and_resume(problem, tmp_path, layout):
         study.calibration_knn_grid(estimator, grid, X, y, **args)
 
 
+@unobserved_projection_blocks()
 def test_rank_search_uses_only_qualified_parameter_sets(problem, tmp_path):
     X, y, folds = problem
     settings = dict(cv=2, folds=folds, max_expansions=1)
@@ -97,6 +100,7 @@ def test_rank_search_uses_only_qualified_parameter_sets(problem, tmp_path):
     assert mixed["stages"][1]["candidates"][0]["parameters"]["projection_workers"] == 1
 
 
+@unobserved_projection_blocks()
 def test_stock_shared_spa_requires_the_recorded_training_receipt(problem, tmp_path):
     X, y, _ = problem
     args = dict(cv=3, checkpoint_dir=tmp_path)
@@ -122,6 +126,7 @@ def test_stock_shared_spa_requires_the_recorded_training_receipt(problem, tmp_pa
         study.calibration_knn_grid(estimator, grid, X, y, **args)
 
 
+@unobserved_projection_blocks()
 def test_cached_training_projection_keeps_shared_heads_and_staged_ranks_provisional(problem, tmp_path):
     X, y, _ = problem
     pipeline = Pipeline([

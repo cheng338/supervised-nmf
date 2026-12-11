@@ -69,6 +69,7 @@ def reference_coordinates(model, query):
     reference = deepcopy(model.decomposition_)
     reference.components_ = reference.components_.astype(np.float64)
     selected = np.asarray(query, dtype=np.float64)[:, model.selected_features_]
+    selected = selected / model.nmf_input_scale_
     if model.mu_projection_ == "rowwise":
         return transform_mu_rowwise(reference, selected)
     return reference.transform(selected)
@@ -126,7 +127,7 @@ def controlled_model(solver, basis):
     # This fit only supplies a real fitted head and metadata. Use a fixed
     # iteration count so unrelated joint-fit stopping does not qualify the
     # independently specified projection problem below.
-    model = NMFClassifier(solver=solver, screening="none", n_components=rank,
+    model = NMFClassifier(solver=solver, screening="none", n_components=rank, nmf_input_scaling="raw",
                           n_neighbors=1, max_iter=1, tol=0, random_state=10).fit(
                               training, np.array([0, 0, 0, 1, 1, 1]))
     model.decomposition_.components_ = basis.copy()

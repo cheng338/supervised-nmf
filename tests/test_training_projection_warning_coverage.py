@@ -12,6 +12,7 @@ from supervised_nmf.evaluation import (
     load_calibration_report,
 )
 from test_worker_warning_reporting_regression import _SAMPLES, _issuer_pids, _warning_solver
+from test_worker_warning_reporting_regression import unobserved_projection_blocks
 
 
 def _model(workers):
@@ -114,6 +115,7 @@ def test_training_worker_warning_is_qualified_after_serial_query_and_pickle(tmp_
 
 
 @pytest.mark.parametrize("final_only", [False, True], ids=["asymmetric-folds", "full-refit-only"])
+@unobserved_projection_blocks()
 def test_selection_requires_phase_evidence_and_preserves_scored_provisional_leader(tmp_path, final_only):
     X, y = _data()
     cut = 384 if final_only else 256

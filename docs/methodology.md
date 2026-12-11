@@ -9,7 +9,9 @@ Rows are observations; columns are nonnegative features. Binary labels supervise
 univariate pooled-variance screening. Retained columns keep their original
 nonnegative values. The historical estimator uses Frobenius NMF, coordinate
 descent, NNDSVDa initialization, and Euclidean KNN on the returned coefficients.
-The historical path leaves coefficients and basis vectors unnormalized. The fitted
+The historical path fits the selected features in raw units and leaves coefficients
+and basis vectors unnormalized. Use `nmf_input_scaling="raw"` with the recorded
+solver, screening, coordinate and head settings for that input convention. The fitted
 feature mask and basis are reused for new observations. The historical simulation
 generator preserves the original random draw order with a local RandomState.
 
@@ -20,10 +22,11 @@ generator preserves the original random draw order with a local RandomState.
 | Reusable sklearn-style estimators | Extract the script pipeline without coupling training to plotting, console output, or dataset paths. |
 | SPA with absolute-score screening as the default | The revised CelebA selection policy prioritizes absolute screening among accuracy-qualified methods, then measured cost. The completed [four-solver comparison](../research/nmf-solver-comparison.md#development-results) also selects SPA under its declared rule; its status remains `selected_for_audit`. The original time-first decision and revised policy are recorded in the [results](../research/celeba-default-results.md). CD and historical percentile screening remain available. |
 | MU solver alongside SPA and CD | `NMFClassifier(solver="mu")` uses the same unregularized Frobenius objective and NNDSVDa initialization as the MU comparison. Screening, KNN, and the SPA default are unchanged. ANLS-BPP remains experimental. Adding MU to the API does not provide additional benchmark evidence or establish theoretical superiority. |
+| One training-derived input scale for CD and MU | Fresh fits divide the screened inputs by their mean and save it for projection. This makes the solver inputs dimensionless and preserves relative feature weights. See [CD and MU input units](api.md#cd-and-mu-input-units). |
 | Optional logistic final classifier | `classifier="logistic"` replaces KNN with training-coordinate standardization and L2-regularized logistic regression. This is an explicit extension of the original classification stage. KNN remains the default; the factorization and screening definitions are unchanged. Matched logistic versions of NMF, PCA, screening-only and raw-feature comparisons support assessment of Wang's R7/R14 concerns. Their inclusion does not establish comparative performance. |
 | Numerical cap increased to 20,000, tolerance unchanged at 1e-4 | Six formerly limited CD folds converged above 10,000 iterations. The classifier and comparison convenience defaults now match the qualified study allowance. This changes permitted work, not equations or stopping tolerance; previously truncated outputs need not be identical. |
 | Absolute pooled-t cutoff alongside percentile selection | Supports threshold-based screening with an inclusive boundary. Historical percentile screening remains a separate option. |
-| Stable float64 screening statistics | Per-feature rescaling prevents overflow/underflow without changing the pooled-t statistic mathematically. The returned feature values and float32 CD input retain their original scale and dtype. Finite-precision differences from f_classif remain possible. |
+| Stable float64 screening statistics | Per-feature rescaling prevents overflow/underflow without changing the pooled-t statistic mathematically. The selector returns the features in their supplied units. CD/MU apply their input-unit policy after screening. Finite-precision differences from f_classif remain possible. |
 | Explicit globally constant and classwise-constant feature handling | Globally constant features provide no class information; classwise constants at different values have infinite separation scores. No variance floor silently changes the statistic. Near-zero denominators remain visible through score diagnostics. |
 | Empty selections and infeasible ranks are reported as failed fits | Prevent invalid NNDSVDa configurations or silent feature additions. A CV candidate with a failed required fold cannot be ranked using only its successes. |
 | Consistent NMF settings within tuning and final fit | Removes the original simulation's 300-versus-400 iteration mismatch. Iteration caps do not certify convergence. |
@@ -63,6 +66,28 @@ data do not thereby inherit a separable-recovery guarantee.
 
 Reference: Gillis and Vavasis, *Fast and Robust Recursive Algorithms for Separable
 Nonnegative Matrix Factorization*, https://arxiv.org/abs/1208.1237.
+
+## CD and MU input units
+
+Let $X$ be the screened training matrix and $s$ its arithmetic mean across
+all entries. CD and MU by default fit $X/s$ and return coordinates $W$ and
+a solver basis $H$. The classifier exposes $sH$ for reconstructing the
+selected inputs. The squared Frobenius objective in the original units is
+$s^2$ times the solver objective. Each classifier head consumes $W$.
+
+For a common positive multiplier $c$, the screened mean of $cX$ is $cs$.
+With the same screen and initialization, the solver therefore sees the same
+input in exact arithmetic. This matters for finite CD/MU fits because NNDSVDa
+fills zeros with the input mean while its SVD factors scale with the square
+root of the multiplier. In raw units a change of units can shift the start,
+stopping iteration and predictions. Screening and finite-precision arithmetic
+can still change outcomes. Independently rescaling individual features also changes
+their relative contribution to the objective.
+
+Each cross-validation fold estimates its own mean after screening. Query
+observations reuse the fitted mean. A refit in the new coordinate system may
+change a tuned head, including the effective regularization of a linear SVM.
+Recalibrate the configuration using training data when changing the unit policy.
 
 ## MU procedure and scope
 

@@ -23,7 +23,8 @@ with parallel_config(backend="loky", n_jobs=2):
 ```
 
 With `knn_n_jobs=None`, setting only Joblib's worker count can select threads
-for a tree query and raise `ConcurrentOperationError` on Python 3.12. For a
+for a tree query. When Python warning filters are shared across threads, the
+package can then raise `ConcurrentOperationError` before dispatch. For a
 caller-supplied scikit-learn KNN, configure its own `n_jobs` parameter.
 
 If you load an older `NMFClassifier` that lacks `knn_n_jobs`, the fitted KNN
@@ -33,15 +34,23 @@ new default. Cross-release model loading is unsupported. To reproduce an
 older model, use the package and dependencies that created it.
 [Model persistence](https://github.com/cheng338/supervised-nmf/blob/v0.6.6/docs/api.md#model-persistence)
 
-## Concurrent prediction and cross-validation on Python 3.12
+<a name="concurrent-prediction-and-cross-validation-on-python-312"></a>
 
-Python 3.12 shares warning filters across threads, and numerical libraries
-can share native thread limits. Even with one worker per prediction and
-separate estimators, competing package calls can raise
-`ConcurrentOperationError`. Protection now includes prediction method lookup
-and output conversion. An independent callback or scikit-learn's threaded CV can still
-capture or suppress another thread's warnings. A search can return finite
-scores and select a different model from serial CV.
+## Concurrent prediction and cross-validation
+
+When `sys.flags.context_aware_warnings` is absent or false, Python warning
+filters are shared across threads. A package call that needs the warning guard
+raises `ConcurrentOperationError` if another thread owns it. The guard now
+covers prediction method lookup and output conversion. An independent callback
+or scikit-learn's threaded CV can still capture or suppress another thread's
+warnings. A search can return finite scores and select a different model from
+serial CV.
+
+With context-aware warnings enabled, warning capture is local to the calling
+context. In either mode, numerical libraries can share native thread limits.
+A call that needs the package's native thread-limit guard can therefore raise
+`ConcurrentOperationError` while another thread owns it, even with separate
+estimators and one worker per prediction.
 
 For independent requests in one process, use one application lock around
 each entire operation, including installation and restoration of its warning

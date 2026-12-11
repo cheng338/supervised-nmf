@@ -1,8 +1,10 @@
 # API reference
 
-This page describes version 0.6.6, including its solver-aware MU projection default. Per-observation MU
-projection was added as an option in 0.4.0; newly fitted MU models now select it
-through `mu_projection="auto"`. Version 0.3.3 introduced optional QR
+This reference describes version 0.6.7. See the [release notes](releases/release-0.6.7.md)
+for guidance on upgrading from 0.6.6.
+
+Per-observation MU projection was added as an option in 0.4.0. Newly fitted MU
+models select it through `mu_projection="auto"`. Version 0.3.3 introduced optional QR
 projection and MU numerical recovery. Optional KNN SD
 scaling and the linear-SVM head were introduced in 0.3.0. Historical release
 and validation records retain their original scope.
@@ -121,6 +123,7 @@ classifier = NMFClassifier(
     random_state=42,
     training_coordinates="auto",  # SPA: transform; CD/MU: fit_transform
     mu_projection="auto",       # MU: "rowwise"; SPA/CD: None; explicit "batch" available
+    nmf_input_scaling="training_mean",  # CD/MU default; "raw" for earlier input units
     projection_solver="auto",   # SPA only: "auto", "scipy", "batched", or "qr"
     projection_workers=1,        # maximum process count for large queries
     projection_batch_size=256,
@@ -159,13 +162,71 @@ factorization inputs. Tune rank and classifier settings for the unscreened
 representation independently; a screened model's selected settings need not
 transfer. See [screening details](#screening-and-anchor-details).
 
+### CD and MU input units
+
 Choose multiplicative updates with `NMFClassifier(solver="mu", random_state=42)`.
 Both MU and CD use scikit-learn NMF with NNDSVDa initialization, unregularized
 Frobenius loss, and the existing `max_iter`, `tol`, and `random_state` parameters.
 NNDSVDa fills initialization zeros with the data mean, avoiding the zero-locking
-initialization of plain NNDSVD under MU. Features and factors retain their
-original scales during factorization. The fitted screening mask and basis are
-reused for prediction.
+initialization of plain NNDSVD under MU.
+
+New CD and MU fits default to `nmf_input_scaling="training_mean"` and divide all selected
+features by one positive arithmetic mean over the screened training matrix.
+Screening precedes this calculation in each fit, including each CV fold.
+Every query uses the saved `nmf_input_scale_`. In exact arithmetic a common
+positive unit change then gives the same solver inputs and coordinates when
+the same columns are selected and solver initialization uses the same random state. Rounding in screening, factorization and
+finite-tolerance projection can still affect results. Changing one feature's
+relative weight changes the objective. SPA resolves either setting to raw.
+`nmf_input_scaling_` records the fitted policy and the raw divisor is one.
+Set `nmf_input_scaling="raw"` to fit in the supplied units, as in v0.6.6.
+In that mode a common change of units can change the relative NNDSVDa start,
+the finite-iteration solution and predictions. Switching a previously tuned
+CD/MU analysis to the new default can change its selected rank, head settings
+and predictions. Repeat training-only calibration before fitting the final model.
+With the same training data, solver settings and random seed, training-mean
+scaling can change the number of iterations. Additional iterations can make
+fitting slower than in the original input units.
+
+All heads receive the coordinates in `training_coordinates_`, including
+the unstandardized linear SVM. The classifier's `selected_components_`,
+`components_`, `reconstruction_err_` and `factorization_reconstruction_err_`
+are expressed in the original input units. For example,
+`model.transform(X) @ model.selected_components_` reconstructs the retained columns of `X`.
+The nested sklearn estimator `model.decomposition_` retains the units in
+which it was fitted, including its basis, error and inverse transform.
+Under `"training_mean"`, let `s = model.nmf_input_scale_`. Call
+`model.decomposition_.transform(X_selected / s)` for screened observations.
+For component coordinates `W`, `s * model.decomposition_.inverse_transform(W)`
+returns the reconstructed screened features in their original units.
+Transform overrides on that decomposition receive the converted observations.
+The classifier's public methods take the original features.
+
+In evaluation and calibration reports, `diagnostics.decomposition.reconstruction_err`
+is the nested solver's factorization error. The same record gives the fitted
+`nmf_input_scaling` and `nmf_input_scale`. Multiply the recorded error by that
+scale to obtain the factorization error in input units. This is the joint fit's
+error, including when the classifier later projects its training rows again.
+
+An ordinary float32 conversion keeps float32 solver inputs. Conversion uses
+float64 if the divisor is below the normal float32 range or above its finite
+maximum. It retries in float64 if a converted value overflows or a positive
+entry rounds to zero or a subnormal float32 value. The same range checks
+apply when restoring the public basis.
+A conversion or reported original-unit residual outside the finite float64
+range raises `FloatingPointError`. A subnormal float64 result can also incur
+a large relative error while staying positive. The estimator checks the
+stored training mean, converted inputs, restored basis and restored errors
+against a reference computed with normal float64 values after extracting
+powers of two. It accepts a relative discrepancy of up to eight times
+float64 machine epsilon (approximately $1.78 \times 10^{-15}$) and raises
+`FloatingPointError` above that limit. Exact subnormal results pass.
+The existing all-zero training guard and
+fixed-basis MU projection rules apply in the solver's working units.
+Changing the constructor option takes effect on refit. See
+[model persistence](#model-persistence) for earlier fitted models.
+
+### Classifier heads
 
 `classifier="knn"` with `knn_normalization="none"` preserves Euclidean KNN on
 unscaled NMF coordinates. Optional `knn_normalization="sd"` fits
@@ -396,7 +457,7 @@ next projection's iteration allowance. Changing `NMFClassifier.max_iter`
 requires refitting, even for SPA. Neither operation requalifies or modifies
 an existing fitted basis by itself.
 
-For resolved decisions, inspect `training_coordinates_mode_`, `mu_projection_`,
+For resolved decisions, inspect `nmf_input_scaling_`, `nmf_input_scale_`, `training_coordinates_mode_`, `mu_projection_`,
 `knn_normalization_`, `decision_threshold_` and `positive_label_`, together with
 the fitted decomposition, feature mask and `classifier_`. `get_params()` may
 describe settings queued for a future fit. Saving/loading with the same
@@ -416,13 +477,18 @@ estimator with the saved constructor settings.
 Cross-release serialized-model compatibility is unsupported. When a saved
 `NMFClassifier` lacks the constructor parameter `knn_n_jobs`, loading sets
 it to `None` for cloning and refitting. The fitted KNN keeps its saved worker
-setting. For an older model, use the implementation and dependencies that
+setting. A model saved before the CD/MU input-unit option loads with
+`nmf_input_scaling="raw"` for prediction, cloning and refitting if its state
+otherwise loads successfully. To adopt training-mean units, set the option
+and fit the model again. For an older model, use the implementation and dependencies that
 created it, or refit from the original training data after upgrading.
 
 ### Prediction dtype
 
-CD and MU preserve float32 training inputs and fitted bases. At prediction,
-matching query and basis dtypes retain that output dtype. CD and explicit MU
+CD and MU preserve float32 training precision when the input-unit conversion
+fits float32. At prediction, matching query and basis dtypes ordinarily retain
+that output dtype. An out-of-range float32 unit conversion widens the query and
+any float32 working basis to float64 for this call. CD and explicit MU
 batch projection retain their respective calculations. MU's default rowwise
 policy uses float64 working arithmetic with guarded numerical recovery, then
 returns the projection dtype.
@@ -592,8 +658,15 @@ Standalone `FeatureSPA.nnls_max_iter` does affect its next transform. See
 After a successful SPA training projection, the fitted classifier stores
 `training_projection_worker_warning_coverage_`. The value
 `"no_handoff_observed"` means the recorder saw no package projection leave
-the caller. The value `"incomplete"` means a projection block was handed off
-and the caller could have missed a worker warning. Evaluation reports show
+the caller. Calibration can also record `"worker_observed"` when every
+remote block of the training projection returned a clean convergence-warning
+observation. A callback can issue a warning that Python suppresses before
+it reaches the worker observer. This can change which model calibration
+deploys. See [Selection objective and report fields](#selection-objective-and-report-fields).
+Calibration records `"incomplete"` if a worker observer saw a
+convergence warning or a dispatched block lacked a usable observation.
+Outside calibration, a process handoff leaves the caller's coverage
+incomplete. Evaluation reports show
 `"unknown"` for an identifiable older fitted SPA training projection with no
 saved receipt. Changing the current worker count cannot recover that history.
 Training coverage and the current held-out call's coverage are independent.
@@ -943,10 +1016,12 @@ diagnostic assignments it observes.
 
 ### Concurrent prediction
 
-On Python 3.12, simultaneous predictions can conflict even when neither
-caller changes the fitted model. Python warning filters are shared across
-threads, and numerical libraries can share native thread limits. The
-`knn_n_jobs` and `projection_workers` settings control workers inside a
+Simultaneous predictions can conflict even when neither caller changes the
+fitted model. When `sys.flags.context_aware_warnings` is absent or false,
+Python warning capture uses filters shared across threads. This includes
+CPython 3.11 through 3.13. With the flag enabled, warning capture is local
+to the calling context. Native thread limits can be shared in either mode.
+The `knn_n_jobs` and `projection_workers` settings control workers inside a
 single prediction. Two application threads can contend even with both set to one.
 
 When a call needs to capture process-wide Python warnings or set native thread
@@ -1067,10 +1142,8 @@ threaded CV workers set up warning scopes before they call the estimator.
 For independent folds, use serial execution or the Loky example in
 [Cross-validation with scikit-learn](#cross-validation-with-scikit-learn).
 
-Brute-force KNN queries also
-delegate native thread control to scikit-learn. Same-thread nesting is
-allowed. On interpreters running with context-aware warning capture, warning
-capture alone does not require exclusive ownership.
+Brute-force KNN queries also delegate native thread control to scikit-learn.
+The package allows the same thread to enter its guards more than once.
 
 After the owning call returns, the other caller can retry. Use separate
 processes with a per-worker numerical-thread budget when concurrent requests
@@ -1092,13 +1165,18 @@ If a pipeline exposes its fitted steps only through a custom accessor, this
 check can also reject a serial call before identifying the final estimator.
 Use an ordinary pipeline with inspectable fitted steps in that case.
 
-A newly fitted `NMFClassifier` uses one KNN worker by default
+A newly fitted `NMFClassifier` with `classifier="knn"` uses one KNN worker by default
 (`knn_n_jobs=1`), including when an outer Joblib context requests several
 workers. Cross-validation can parallelize its folds independently. SPA
 projection and native numerical thread limits have their own controls.
 
-The KNN worker count accepts a nonzero Python or NumPy integer or
-`None`. For two-worker prediction on an eligible stock Euclidean tree, fit
+`NMFClassifier.fit` validates `knn_n_jobs` only for the KNN head. It accepts
+`None` or a nonzero Python or NumPy integer and rejects booleans. The logistic
+regression and linear SVM heads ignore this setting. If you switch a fitted
+model to KNN with `set_params(classifier="knn")`, the next fit checks the
+stored value.
+
+For two-worker prediction on an eligible stock Euclidean tree, fit
 with `knn_n_jobs=2`. With ordinary Joblib settings, the package selects Loky
 for the query. Both uniform weighting (including `weights=None`) and
 distance weighting support this route. The first query can incur process startup and data
@@ -1521,6 +1599,13 @@ For many small in-memory blocks, Joblib can send several blocks to a worker
 in one submission. The solver still processes each block separately and returns
 the coordinates in input row order.
 
+During calibration each eligible process block also checks its warning
+environment and returns an observation to the caller. Very small values of
+`projection_batch_size` repeat that work more often and can make calibration
+slower. For caller-side observation across calibration and final refitting,
+use `projection_workers=1` on each SPA candidate. See
+[selection objective and report fields](#selection-objective-and-report-fields).
+
 SPA workers execute in separate Python processes with their own warning
 filters. A callback in a worker can issue a convergence warning that the
 caller never receives. A warning can also arise when a worker reconstructs
@@ -1845,11 +1930,11 @@ screening or SPA coordinates on the full dataset before splitting into folds.
 ## Calibration and reporting
 
 `calibration_search`, `calibration_knn_grid` and `calibration_rank_search`
-default to `cv=5`, `seed=0` and `threads=1`. The examples below explicitly
-override the seed. Use supplied `groups` for subject-disjoint folds or `folds`
-for an exact declared split; the seed governs generated folds, not every
-estimator's random state. Fix the estimator's `random_state` separately when
-reproducible initialization is needed.
+generate five folds by default. To reuse an ordered partition, pass it as
+`folds` and omit `cv`. Pass `groups` to keep each subject together during
+fold generation or to check subject separation in supplied folds.
+The defaults are `seed=0` for fold generation and `threads=1`. Fix the
+estimator's `random_state` separately for reproducible initialization.
 
 `threads` limits supported native numerical thread pools; it does not launch
 parallel CV candidates or folds. Those loops execute serially in these helpers.
@@ -2561,7 +2646,68 @@ done when the returned labels are converted to an array. The call and the
 conversion each have their own observation scope. A context saved during
 `predict` expires at return, and a separate task can have its own scope.
 The prediction timer ends when `predict` returns. The scoring metric runs
-after the conversion scope closes. An otherwise valid scored fold with incomplete or unknown applicable SPA
+after the conversion scope closes.
+
+For ordinary SPA projections, calibration can qualify a fold or full-data
+refit while using the requested worker processes. Each eligible numerical
+block returns its own convergence-warning observation with its coordinates.
+For ordinary NumPy file mappings, eligible calibration work sends the values
+visible in each projection block to the workers. This also works with NumPy
+integer byte offsets and mappings for which NumPy records no filename, such
+as those opened from a bytes path or a temporary file. It preserves copy-on-write
+changes and the logical order of strided rows, including overlapping NumPy
+sliding windows. Sliding windows over ordinary arrays and arrays built with
+`np.ndarray` or `np.frombuffer` over a standard-library `mmap` use Joblib's
+ordinary array transport. Calibration leaves the caller's data and write
+permissions intact. If it cannot verify the worker queue's serialization
+rules, the projection runs with the configured transport and its warning
+coverage remains incomplete. This includes a batch whose custom serializer
+can issue a warning while rebuilding Joblib’s nested backend, before the
+numerical block starts. A reducer registered for an unused backend leaves
+the batch eligible. Calibration checks the selected serializer while Joblib
+writes the batch. Keep cloudpickle’s module-by-value registrations stable
+until serialization finishes, since cloudpickle consults them again as it
+writes individual classes.
+
+Calibration records `worker_observed` when every dispatched block returns
+a clean observation. A `ConvergenceWarning` delivered to the observer makes
+that block incomplete. Other warning categories retain their worker-side
+behavior. A block also remains incomplete when a custom projection control
+can run application code, tracing or the warning configuration at block entry
+prevents observation, or the observer finds evidence of a prior convergence
+warning in the registries it checks. An occupied CPython monitoring tool ID or
+an enabled global event also leaves the block provisional, including when
+a tool subscribes only to local events under its own ID.
+
+On CPython 3.12 and 3.13, a monitoring tool can release its ID while
+leaving a callback active on a particular function. Calibration checks the
+SPA block, its projection and solver entry points, and SciPy's NNLS function
+and its Python wrappers. A callback on another dependency function can
+escape those checks. Clearing the tool's events and callbacks in each worker
+before releasing its ID prevents this leftover state. CPython 3.14 and later
+perform that cleanup when the tool releases its ID.
+
+Monitoring can also start and finish during projection, after the entry
+checks. This can happen even in a freshly started worker. If a callback
+repeats a convergence warning from its own registry, Python's worker-side
+warning policy can suppress it before delivery. The worker can then report
+`worker_observed` while serial calibration records the warning and rejects
+the refit. The two searches can deploy different classifiers even when their
+fold scores and training coordinates are identical. To capture SPA projection
+warnings in the process running calibration, set `projection_workers=1` for
+every SPA candidate, including during the final refit. This setting controls
+only SPA projection.
+
+An application can register its own numerical library controller with
+`threadpoolctl`. Its callbacks can keep a private warning history or filter
+warnings while setting thread limits. Calibration leaves a block provisional
+when it may run an unrecognized controller or NumPy's floating-point error
+handling can call an application callback or logger. The block still runs
+with its requested limits, and the callback keeps its usual warning behavior. A gap
+in any required block takes precedence over clean observations from other
+blocks.
+
+An otherwise valid scored fold with incomplete or unknown applicable SPA
 coverage retains its individual score and receives the status
 `provisional_worker_warning_coverage`. It cannot qualify the candidate for
 selection. An otherwise successful full-data refit with this status advances
@@ -2590,7 +2736,8 @@ all its required folds produced scores. The mean uses the same fold weights
 and declaration-order tie rule as the qualified ranking. If coverage leaves
 the search without a winner, `coverage_selection_reason` records whether the
 gap affected CV, full-data refitting, or occurred alongside other exclusions.
-A process-only grid can score perfectly on every fold and still return the
+A grid whose process jobs leave warning coverage incomplete can score
+perfectly on every fold and still return the
 training-majority fallback. With `refit=False` it can return no selection.
 The report preserves those scores so the reader can assess that consequence.
 Checkpoints keep the qualification rules and selections recorded by their
@@ -2726,11 +2873,17 @@ remain incompatible and are not migrated by this change.
 
 ### Groups, folds and sample identifiers
 
-`calibration_search`, `calibration_knn_grid`, and `calibration_rank_search`
-accept `groups`, `folds`, and `data_ids`. In all three, `cv` is an integer
-fold count of at least two. With `groups`, generated folds keep rows from
-each subject together. To use a scikit-learn splitter, pass its training and
-validation indices through `folds`.
+`calibration_search`, `calibration_knn_grid` and `calibration_rank_search`
+accept `groups`, `folds` and `data_ids`. All three use the same fold-count
+rules as `supervised_nmf.validation.build_cv_folds`. When you omit `cv`,
+the helpers generate five folds if `folds` is absent or `None`, or infer
+the count from the supplied splits. Supply at least two splits. An explicit
+`cv` must be an integer of at least two and must match the number of supplied
+splits. For example, three supplied splits with `cv=5` raise `ValueError`.
+Passing `cv=None` also raises `ValueError`.
+
+To use a scikit-learn splitter, pass its training and validation indices
+through `folds`.
 
 ```python
 from sklearn.model_selection import GroupKFold
@@ -2740,7 +2893,7 @@ splitter = GroupKFold(n_splits=3)
 folds = list(splitter.split(X_train, y_train, groups_train))
 result = calibration_search(
     estimator, param_grid, X_train, y_train,
-    cv=len(folds), folds=folds, groups=groups_train, refit=False,
+    folds=folds, groups=groups_train, refit=False,
 )
 ```
 
@@ -2751,7 +2904,7 @@ warning guard before consuming a supplied iterator. If another thread owns
 the guard at that point, the call raises `ConcurrentOperationError` and you
 can retry with the same untouched iterator after that thread finishes. Passing
 `groups_train` to calibration lets it check subject separation independently.
-Each of the `cv` splits may be a training/validation index pair or a dictionary
+Each split may be a training/validation index pair or a dictionary
 with `training_indices` and `validation_indices`. Each row must appear in
 validation exactly once, with the remaining rows used for training. Every
 validation fold must contain both classes, and every training fold needs at
@@ -3198,7 +3351,11 @@ explicit grid. Tune unscreened NMF independently, and use the same saved folds
 for paired method comparisons. `comparison_models()` includes independently
 tuned `screened_mu_absolute` and `screened_mu_percentile` alongside the existing
 CD, SPA, PCA and screening-only comparisons. The raw KNN, majority-class and
-historical unscreened-CD baselines remain available. CD, SPA and MU, and
+unscreened-CD baselines remain available. New CD/MU comparison estimators use
+training-mean units, including `unscreened_cd_nmf`. To compare the earlier
+input convention, set `nmf_input_scaling="raw"` on the corresponding estimators
+before tuning. Reproducing a frozen study also requires its archived source,
+split and configuration. CD, SPA and MU, and
 percentile and absolute screening, remain separate alternatives.
 `comparison_models(classifier="logistic")` substitutes scaled logistic
 regression for KNN in each representation path, including raw features, and

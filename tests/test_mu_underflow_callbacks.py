@@ -24,7 +24,7 @@ def fitted_classifier(basis):
     rank, features = basis.shape
     training = np.random.default_rng(338).uniform(.1, 1., (36, features)).astype(basis.dtype)
     model = NMFClassifier(
-        solver="mu", mu_projection="batch", n_components=rank, screening="none",
+        solver="mu", mu_projection="batch", n_components=rank, screening="none", nmf_input_scaling="raw",
         random_state=17, n_neighbors=1, max_iter=1, tol=0.,
     ).fit(training, np.arange(len(training)) % 2)
     model.decomposition_.components_ = basis

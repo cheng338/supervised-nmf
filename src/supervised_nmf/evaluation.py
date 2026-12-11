@@ -71,7 +71,8 @@ from .classifier import (NMFClassifier, _ProjectionCapture, _PublicProjectionRec
 from . import decomposition as _decomposition, screening as _screening
 from .decomposition import FeatureSPA
 from ._calibration import _score_fields, _score_label_values, _score_predictions, _validate_scoring
-from ._calibration_coverage import (_KNN_WARNING_POLICY, coverage_gap, coverage_state, fold_coverage_gap,
+from ._calibration_coverage import (_KNN_WARNING_POLICY, _PROJECTION_WARNING_POLICY, _PROJECTION_WARNING_POLICIES,
+                                    coverage_gap, coverage_state, fold_coverage_gap, merged_phase_state,
                                     knn_fold_coverage, set_coverage_leader)
 from ._calibration_pipeline_coverage import fitted_pipeline_coverage, supports_fitted_pipeline_coverage
 from ._calibration_report import (
@@ -92,11 +93,11 @@ from ._identity import (
 from ._labels import _check_labeled_data, _label_values, _validate_class_label, _validate_class_labels
 from ._neighbors import (_head_query_input, _installed_query_code, _is_integer_index, _knn_needs_original,
                          _native_knn_prediction_methods)
-from ._projection_coverage import projection_warning_coverage
+from ._projection_coverage import _projection_warning_coverage, projection_warning_coverage
 from ._search_diagnostics import mark_inactive_refinement, screening_grid_diagnostics
 from .screening import BinaryScreening, _clear_fitted_attributes
 from .validation import (
-    _NATIVE_ID_TYPES, _exact_metadata_promotion, _native_float_key_set, _metadata_keys, _metadata_overlap,
+    _CVDefault, _NATIVE_ID_TYPES, _exact_metadata_promotion, _native_float_key_set, _metadata_keys, _metadata_overlap,
     _rank_count, _validate_metadata_snapshot, _validated_unique_metadata,
     _validate_refit, _validate_threads, build_cv_folds, validate_metadata,
 )
@@ -730,11 +731,11 @@ def _stored_training_coverage(estimator):
         basis = getattr_static(estimator, "decomposition_", None)
         if type(estimator) is not NMFClassifier and type(basis) is FeatureSPA:
             inherited = vars(basis).get("_classifier_training_warning_coverage")
-            if type(inherited) is str and inherited in ("no_handoff_observed", "incomplete"):
+            if type(inherited) is str and inherited in ("no_handoff_observed", "worker_observed", "incomplete"):
                 return inherited
         if type(estimator) is NMFClassifier:
             receipt = getattr_static(estimator, "training_projection_worker_warning_coverage_", None)
-            if type(receipt) is str and receipt in ("no_handoff_observed", "incomplete"):
+            if type(receipt) is str and receipt in ("no_handoff_observed", "worker_observed", "incomplete"):
                 return receipt
         if (type(basis) is FeatureSPA
                 and getattr_static(estimator, "classifier_", None) is not None
@@ -753,13 +754,12 @@ def _record_entry_training_coverage(diagnostics, entry):
 
 @contextmanager
 def _calibration_phase(row, phase):
-    with projection_warning_coverage() as receipt:
+    with _projection_warning_coverage(observe_stock=True) as receipt:
         try:
             yield
         finally:
             phases = row["projection_warning_coverage"]
-            if phases[phase] != "incomplete":
-                phases[phase] = coverage_state(receipt)
+            phases[phase] = merged_phase_state(phases[phase], coverage_state(receipt))
 
 
 def _record_fitted_coverage(row, estimator):
@@ -769,8 +769,7 @@ def _record_fitted_coverage(row, estimator):
     if stored is not None:
         row["fitted_training_projection_worker_warning_coverage"] = stored
         phases = row["projection_warning_coverage"]
-        if phases["training"] == "no_handoff_observed" and stored in ("incomplete", "unknown"):
-            phases["training"] = stored
+        phases["training"] = merged_phase_state(phases["training"], stored)
 
 
 def _add_terminal_fit_phases(result, terminal):
@@ -871,6 +870,13 @@ def _diagnostics(estimator, projection=None, *, input_width=_READ_INPUT_WIDTH, c
                               "anchor_condition_", "original_anchor_condition_", "basis_condition_")
             if hasattr(decomposition, attribute)
         }
+        # The nested NMF residual uses the units supplied to the solver.
+        # Capture its fitted conversion even when a refit option is pending.
+        if isinstance(estimator, NMFClassifier):
+            policy = getattr_static(estimator, "nmf_input_scaling_", None)
+            scale = getattr_static(estimator, "nmf_input_scale_", None)
+            if type(policy) is str and type(scale) is float:
+                result["decomposition"].update(nmf_input_scaling=policy, nmf_input_scale=scale)
     return result
 
 
@@ -1049,7 +1055,7 @@ def _search_identity(estimator, candidates, X, y, cv, seed, threads, refit=True,
             "implementation_source": implementation_sources(estimator, candidates, _observation=_observation,
                                                              _nonstandard_text=nonstandard_text, _split_seed=seed),
             "cv": cv, "seed": seed, "threads": threads, "refit": refit,
-            "projection_warning_policy": "observed-spa-dispatch-v1",
+            "projection_warning_policy": _PROJECTION_WARNING_POLICY,
             "knn_warning_policy": _KNN_WARNING_POLICY,
             "sklearn_skip_parameter_validation": get_config()["skip_parameter_validation"],
             "sklearn_transform_output": transform_output,
@@ -1253,7 +1259,7 @@ def _cv_pin(report):
     pinned = {key: report.get(key) for key in (
         "fingerprint", "folds", "candidates", "cv_timing", "tuning_seconds", "tuning_seconds_complete",
         "active_threadpools", "global_rng_prefix_changed", "resume_eligible")}
-    if report["identity"].get("projection_warning_policy") == "observed-spa-dispatch-v1":
+    if report["identity"].get("projection_warning_policy") in _PROJECTION_WARNING_POLICIES:
         # A final attempt can change the deployed winner and coverage reason.
         # The CV seal records only what the folds established before any refit.
         set_coverage_leader(pinned)
@@ -1415,13 +1421,15 @@ def _serial_comparison_fit(model, X, y, attempt):
                 finish()
 
 
-def calibration_search(estimator, param_grid, X, y, *, cv=5, seed=0,
+def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, seed=0,
                        threads=1, checkpoint_path=None, refit=True,
                        groups=None, folds=None, data_ids=None, scoring="accuracy",
                        _comparison_recovery=None):
     """Calibrate on training data with complete, resumable per-fold records.
 
-    Defaults are five folds, seed zero and one native numerical thread.
+    By default, generate five folds using seed zero and one native numerical
+    thread. Supplied folds determine the count unless an explicit ``cv`` is
+    given, in which case it must match.
     Candidate/fold loops are serial: ``threads`` limits supported native pools,
     not CV workers. Separate SPA projection controls can override that limit
     or launch processes, so it is not a global concurrency ceiling. ``seed``

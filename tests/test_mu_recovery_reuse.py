@@ -457,8 +457,10 @@ def test_cache_revalidates_basis_identity_content_and_layout():
 
 def public_model(basis, cap=9, tol=0.):
     model = NMFClassifier(solver="mu", screening="none", n_components=len(basis),
-                          mu_projection="rowwise", n_neighbors=1, max_iter=cap, tol=tol)
+                          mu_projection="rowwise", nmf_input_scaling="raw", n_neighbors=1, max_iter=cap, tol=tol)
     model.decomposition_ = fitted(basis, cap, tol)
+    model.nmf_input_scaling_ = "raw"
+    model.nmf_input_scale_ = 1.0
     model.mu_projection_ = "rowwise"
     model.selected_features_ = np.arange(basis.shape[1])
     model.n_features_in_ = model.n_features_selected_ = basis.shape[1]
@@ -533,7 +535,7 @@ def test_actual_fit_projection_and_persistence_use_recovery_reuse(first_cap):
             self.reconstruction_err_ = 0.
             injected.append(True)
             return np.full((33, 2), .25)
-        model = NMFClassifier(solver="mu", screening="none", n_components=2,
+        model = NMFClassifier(solver="mu", screening="none", n_components=2, nmf_input_scaling="raw",
             training_coordinates="transform", mu_projection="rowwise", classifier="knn",
             n_neighbors=1, weights="uniform", knn_normalization="none", max_iter=20,
             tol=1e-8, random_state=0)

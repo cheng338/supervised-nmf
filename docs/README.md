@@ -4,6 +4,7 @@
 
 - [Install the package](../README.md#installation) and [fit your first classifier](../README.md#quick-start).
 - [Choose a solver and classifier](../README.md#solvers-and-classifiers) or look up [estimator settings](api.md#classifier).
+- [Choose input units for CD or MU](api.md#cd-and-mu-input-units) and [upgrade an existing analysis to 0.6.7](releases/release-0.6.7.md).
 - [Coordinate prediction across threads](api.md#concurrent-prediction) or [run cross-validation in separate processes](api.md#cross-validation-with-scikit-learn).
 - [Tune on training data](api.md#calibration-and-reporting), [resume a calibration search](api.md#resuming-a-calibration-search) and [interpret evaluation results](api.md#evaluation-outputs).
 - [Save and load fitted models](api.md#model-persistence) and check [runtime compatibility](compatibility.md).

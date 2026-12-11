@@ -10,6 +10,7 @@ import pytest
 from supervised_nmf import NMFClassifier
 from supervised_nmf import evaluation
 from supervised_nmf._calibration_report import _check_calibration_coverage_checkpoint
+from test_worker_warning_reporting_regression import unobserved_projection_blocks
 
 
 PROVISIONAL = "provisional_worker_warning_coverage"
@@ -27,6 +28,7 @@ def model():
 
 
 @pytest.fixture(scope="module")
+@unobserved_projection_blocks()
 def archive(tmp_path_factory):
     path = tmp_path_factory.mktemp("coverage-archive") / "cv.json"
     X, y = data(768)
@@ -145,6 +147,7 @@ def test_later_callback_diagnostics_leave_the_original_fit_receipt_intact(tmp_pa
     assert evaluation.load_calibration_report(path) == report
 
 
+@unobserved_projection_blocks()
 def test_refit_gap_preserves_evidence_through_retries(tmp_path):
     # Each fold fits and predicts on 256 rows in the caller. Only the
     # full-training fit crosses the 512-row SPA process-dispatch threshold.

@@ -52,17 +52,18 @@ class LogisticClassifierTests(unittest.TestCase):
                                        logistic_class_weight="balanced").fit(self.X, labels)
                     screen = BinaryScreening(screening="absolute", score_threshold=0)
                     selected = screen.fit_transform(self.X, labels)
+                    unit = 1.0 if solver == "spa" else float(selected.mean(dtype=np.float64))
                     representation = (FeatureSPA(n_components=2, nnls_max_iter=3000) if solver == "spa"
                         else NMF(n_components=2, init="nndsvda", solver=solver, beta_loss="frobenius",
                                  max_iter=3000, tol=1e-3, random_state=7))
-                    W = representation.fit_transform(selected)
+                    W = representation.fit_transform(selected / unit)
                     if coordinates == "transform":
-                        W = representation.transform(selected)
+                        W = representation.transform(selected / unit)
                     classifier = Pipeline([("scale", StandardScaler()),
                         ("logistic", LogisticRegression(C=.3, solver="lbfgs", max_iter=1000,
                             tol=1e-4, class_weight="balanced", random_state=7))]).fit(W, labels)
                     incoming = self.X[:12] * 1.07
-                    projected = representation.transform(screen.transform(incoming))
+                    projected = representation.transform(screen.transform(incoming) / unit)
                     predicted, probabilities = model.predict_with_probabilities(incoming)
                     np.testing.assert_array_equal(predicted, classifier.predict(projected))
                     np.testing.assert_allclose(probabilities, classifier.predict_proba(projected), rtol=1e-6, atol=1e-7)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import Enum
 from fractions import Fraction
 import operator
 import sys
@@ -102,12 +103,20 @@ def _validate_fixed_seed(value):
     return value
 
 
-def _validate_cv_count(cv):
-    """Return an integer fold count before checking the available class support."""
+# Previously imported search functions keep their default argument on reload.
+if "_CVDefault" not in globals():
+    class _CVDefault(Enum):
+        OMITTED = "omitted"
+
+
+def _validate_cv_count(cv, folds=None):
+    """Return the requested count, or defer it until custom folds are available."""
+    if cv is _CVDefault.OMITTED:
+        return 5 if folds is None else cv
     if (isinstance(cv, (bool, np.bool_, np.timedelta64, np.datetime64))
             or not isinstance(cv, Integral)):
         raise ValueError(
-            "cv must be an integer fold count. For custom splits, pass cv=k and "
+            "cv must be an integer fold count. For custom splits, pass "
             "folds=pairs or folds=splitter.split(...)."
         )
     cv = int(cv)
@@ -452,13 +461,14 @@ def _indices(values, n_samples, role):
     return array.astype(np.intp, copy=True)
 
 
-def build_cv_folds(X, y, *, cv=5, seed=0, groups=None, folds=None, _validation_class_counts=None):
+def build_cv_folds(X, y, *, cv=_CVDefault.OMITTED, seed=0, groups=None, folds=None, _validation_class_counts=None):
     """Build or validate an exhaustive binary-classification CV partition.
 
     Without ``groups``, use shuffled stratified folds. With one subject ID per
-    row, use shuffled stratified group folds and reject subject overlap. Custom
-    ``folds`` must contain exactly ``cv`` pairs of training/validation indices,
-    or dictionaries with ``training_indices`` and ``validation_indices``.
+    row, use shuffled stratified group folds and reject subject overlap.
+    Generate five folds by default. Custom ``folds`` determine the count when
+    ``cv`` is omitted. An explicit count must match. Supply at least two pairs
+    of indices or dictionaries with ``training_indices`` and ``validation_indices``.
     Each validation row must occur once, each training fold must be its
     complement, and both classes must occur in every validation fold. At least
     two rows per class are required in each training fold for screening.
@@ -474,12 +484,13 @@ def build_cv_folds(X, y, *, cv=5, seed=0, groups=None, folds=None, _validation_c
     _validate_class_labels(raw_y, y, classes=classes)
     if len(classes) != 2:
         raise ValueError("Calibration currently requires exactly two classes.")
-    cv = _validate_cv_count(cv)
-    if counts.min() < cv:
+    cv = _validate_cv_count(cv, folds)
+    if cv is not _CVDefault.OMITTED and counts.min() < cv:
         raise ValueError("Every class must have at least cv samples.")
     groups = validate_metadata(groups, len(y), name="groups")
     group_keys = None if groups is None else _metadata_keys(groups)
-    if group_keys is not None and len(set(group_keys.tolist())) < cv:
+    group_count = None if group_keys is None else len(set(group_keys.tolist()))
+    if cv is not _CVDefault.OMITTED and group_count is not None and group_count < cv:
         raise ValueError("At least cv distinct groups are required.")
     if folds is None:
         splitter = (StratifiedKFold(n_splits=cv, shuffle=True, random_state=seed)
@@ -495,7 +506,13 @@ def build_cv_folds(X, y, *, cv=5, seed=0, groups=None, folds=None, _validation_c
         # splits. Acquire ownership before invoking any of its iteration hooks.
         with warning_state_guard():
             folds = list(folds)
-    if len(folds) != cv:
+    if cv is _CVDefault.OMITTED:
+        cv = _validate_cv_count(len(folds))
+        if counts.min() < cv:
+            raise ValueError("Every class must have at least cv samples.")
+        if group_count is not None and group_count < cv:
+            raise ValueError("At least cv distinct groups are required.")
+    elif len(folds) != cv:
         raise ValueError("Explicit folds must contain exactly cv splits.")
     normalized = []
     validation_counts = np.zeros(len(y), dtype=np.intp)

@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import os
+import sys
 import tempfile
 import uuid
 import weakref
@@ -224,7 +225,9 @@ def _native_task_serialization(tree):
     from ._neighbors import _stock_task_reducers
 
     classes = (parallel.BatchedCalls, _CallItem, _FuncWrapper)
-    if (type(tree.query) is not MethodType or not _stock_task_reducers(classes, ())
+    if (type(tree.query) is not MethodType
+            or sys.modules.get("joblib.externals.loky.backend.reduction") is not reduction
+            or not _stock_task_reducers(classes, ())
             or not _installed(parallel.BatchedCalls.__reduce__, parallel, "BatchedCalls.__reduce__")):
         return False
     # A caller's reducer can inspect the bound tree or its enclosing task.
@@ -238,7 +241,6 @@ def _native_task_serialization(tree):
             or not _installed(native, reduction, "_reduce_method")
             or vars(reduction).get("getattr", getattr) is not getattr):
         return False
-    import sys
     pickler = vars(reduction)["_LokyPickler"].__base__
     by_value = vars(sys.modules[pickler.__module__])["_PICKLE_BY_VALUE_MODULES"].copy()
     module = "joblib._memmapping_reducer"

@@ -1491,7 +1491,8 @@ def test_opaque_negative_width_preserves_observed_process_activity(inputs, tmp_p
     assert UNKNOWN_MESSAGE in format_evaluation_summary(report)
 
 
-def _exercise_negative_width_hook(train, labels, query, truth, directory, kind):
+def _exercise_negative_width_hook(train, labels, query, truth, directory, *, audit_role=None):
+    from contextlib import nullcontext
     import joblib
     import sys
     import warnings
@@ -1501,115 +1502,116 @@ def _exercise_negative_width_hook(train, labels, query, truth, directory, kind):
     parent = os.getpid()
     head = _knn(directory).fit(train, labels)
     tree = head._tree
-    events = []
-    phase = None
-    counts = {"native": [], "evaluation": []}
+    paths = []
+    resolver_calls = 0
 
     def resolver():
-        if phase is not None:
-            counts[phase].append(True)
+        nonlocal resolver_calls
+        resolver_calls += 1
         return 1
 
     def audit(event, args):
-        if (phase is not None and event == "open" and type(args[0]) is str
+        if (event == "open" and type(args[0]) is str
                 and args[0].startswith("/sys/fs/cgroup/cpu")):
-            events.append((phase, args[0]))
+            paths.append(args[0])
 
-    if kind == "audit":
-        # Only install in the single-use subprocess dedicated to this witness.
+    if audit_role is not None:
+        # Only installed in a fresh interpreter dedicated to this audit.
         sys.addaudithook(audit)
     cpus = joblib.cpu_count()
-    head.n_jobs = -1 if kind == "resolver" or cpus == 1 else 1 - cpus
+    control_paths = paths.copy()
+    head.n_jobs = -1 if audit_role is None or cpus == 1 else 1 - cpus
     votes = []
     def vote(distances):
         # Make the local tree counter grow in either execution history.
         tree.query(np.asarray(head._fit_X[:1]), k=1)
         batch = Parallel(n_jobs=2)
         pids = batch(delayed(os.getpid)() for _ in range(2))
-        votes.append((phase, pids, backend.parallel is batch, batch.n_dispatched_tasks))
+        votes.append((pids, backend.parallel is batch, batch.n_dispatched_tasks))
         return np.ones_like(distances)
     head.weights = vote
 
-    def operation(label):
-        nonlocal backend, phase
+    (directory / "armed").touch()
+    roles = ("native", "evaluation") if audit_role is None else (audit_role, audit_role)
+    calls = []
+    for role in roles:
+        # The distance callback warns on the first use of its marker per process.
+        for marker in directory.glob("distance-*"):
+            marker.unlink()
         tree.reset_n_calls()
-        with parallel_config(backend="loky", n_jobs=2, inner_max_num_threads=1) as config:
+        votes.clear()
+        resolver_calls = 0
+        context = patch.object(backends, "cpu_count", resolver) if audit_role is None else nullcontext()
+        with context, parallel_config(backend="loky", n_jobs=2, inner_max_num_threads=1) as config:
             backend = config["backend"]
-            phase = label
-            try:
-                if label == "evaluation":
-                    return evaluate_classifier(head, query, truth)
+            paths.clear()
+            if role == "evaluation":
+                report = evaluate_classifier(head, query, truth)
+                labels_out = report["predictions"]["predicted_labels"]
+                probabilities = report["predictions"]["positive_class_probability"]
+                messages = report["warnings"]
+                if audit_role is None:
+                    assert report["diagnostics"].get(ATTRIBUTION) == "unverified"
+                    assert FIELD not in report["diagnostics"]
+            else:
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
-                    predicted = head.predict(query)
-                    scores = head.predict_proba(query)
-                return predicted, scores[:, 1], [{"category": row.category.__name__, "message": str(row.message)}
-                                                for row in caught]
-            finally:
-                phase = None
-
-    from contextlib import nullcontext
-    backend = None
-    (directory / "armed").touch()
-    context = patch.object(backends, "cpu_count", resolver) if kind == "resolver" else nullcontext()
-    with context:
-        baseline = operation("native")
-        for path in directory.glob("distance-*"):
-            path.unlink()
-        report = operation("evaluation")
-    pids = {int(path.name.split("-")[1]) for path in directory.glob("distance-*")}
-    # The PID-recording distance warns once per process. Both public calls
-    # perform the same local tree query in voting, even with worker distances.
-    checks = {
-        "metrics": np.array_equal(report["predictions"]["predicted_labels"], baseline[0])
-                   and np.array_equal(report["predictions"]["positive_class_probability"], baseline[1])
-                   and report["warnings"] == baseline[2],
-        "votes": len(votes) == 4 and all(len(pids) == 2 and parent not in pids and same and tasks == 2
-                                        for _, pids, same, tasks in votes),
-    }
-    if kind == "resolver":
-        checks.update(
-            cpu_calls=bool(counts["native"]) and len(counts["native"]) == len(counts["evaluation"]),
-            distance=pids == {parent}, attribution=report["diagnostics"].get(ATTRIBUTION) == "unverified",
-            coverage=FIELD not in report["diagnostics"],
-        )
-    else:
-        native_paths = [path for phase, path in events if phase == "native"]
-        evaluation_paths = [path for phase, path in events if phase == "evaluation"]
-        checks["audit_events"] = native_paths == evaluation_paths
-        checks["distance"] = parent in pids and bool(pids - {parent}) == (cpus >= 2)
-    return {"checks": {key: bool(value) for key, value in checks.items()}, "events": events,
-            "cpu_calls": {label: len(calls) for label, calls in counts.items()}, "distance_pids": sorted(pids),
-            "status": report["status"], "diagnostics": report["diagnostics"]}
+                    labels_out = head.predict(query).tolist()
+                    probabilities = head.predict_proba(query)[:, 1].tolist()
+                messages = [{"category": row.category.__name__, "message": str(row.message)} for row in caught]
+            calls.append(dict(paths=paths.copy(), labels=labels_out, probabilities=probabilities,
+                              warnings=messages, resolver_calls=resolver_calls))
+        pids = {int(marker.name.split("-")[1]) for marker in directory.glob("distance-*")}
+        assert parent in pids and bool(pids - {parent}) == (audit_role is not None and cpus >= 2)
+        assert len(votes) == 2
+        assert all(len(workers) == 2 and parent not in workers and same and tasks == 2
+                   for workers, same, tasks in votes)
+    return {"control_paths": control_paths, "calls": calls}
 
 
 def test_negative_width_resolver_preserves_native_calls(inputs, tmp_path):
-    result = _exercise_negative_width_hook(*inputs, tmp_path, "resolver")
-    assert all(result["checks"].values()), result
+    direct, evaluated = _exercise_negative_width_hook(*inputs, tmp_path)["calls"]
+    assert direct["resolver_calls"] > 0
+    assert direct == evaluated
 
 
-def test_linux_negative_width_preserves_kernel_open_audit_events(inputs, tmp_path, monkeypatch):
+def test_linux_negative_width_preserves_kernel_open_audit_events(tmp_path, monkeypatch):
     import json
+    from pathlib import Path
     import subprocess
     import sys
 
     if sys.platform != "linux":
         pytest.skip("Linux-specific kernel CPU quota observation")
-    # CPython audit hooks have no removal API. Use a fresh interpreter that
-    # imports this test module by file path, retaining the normal source path.
+    source = Path(evaluate_classifier.__code__.co_filename).resolve()
+    # Loky may read the CPU quota while creating its reusable executor. Give
+    # each route a fresh interpreter and compare first use and reuse separately.
     code = '''
 import importlib.util, json, pathlib, sys
 spec = importlib.util.spec_from_file_location("width_audit_witness", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 root = pathlib.Path(sys.argv[2])
-result = module._exercise_negative_width_hook(*module.inputs.__wrapped__(), root, "audit")
-(root / "audit.json").write_text(json.dumps(result), encoding="utf-8")
+assert pathlib.Path(module.evaluate_classifier.__code__.co_filename).resolve() == pathlib.Path(sys.argv[4])
+result = module._exercise_negative_width_hook(*module.inputs.__wrapped__(), root, audit_role=sys.argv[3])
+(root / "observations.json").write_text(json.dumps(result), encoding="utf-8")
 '''
     monkeypatch.delenv("LOKY_MAX_CPU_COUNT", raising=False)
-    subprocess.run([sys.executable, "-B", "-c", code, __file__, str(tmp_path)], check=True, timeout=120)
-    result = json.loads((tmp_path / "audit.json").read_text(encoding="utf-8"))
-    assert all(result["checks"].values()), result
+    # pytest's source-checkout import path is local to the parent interpreter.
+    monkeypatch.setenv("PYTHONPATH", str(source.parents[1]), prepend=os.pathsep)
+    observations = {}
+    for role in ("native", "evaluation"):
+        directory = tmp_path / role
+        directory.mkdir()
+        subprocess.run([sys.executable, "-B", "-c", code, __file__, str(directory), role, str(source)],
+                       check=True, timeout=120)
+        observations[role] = json.loads((directory / "observations.json").read_text(encoding="utf-8"))
+    native, evaluated = observations["native"], observations["evaluation"]
+    assert native["control_paths"] == evaluated["control_paths"]
+    for state, direct, evaluation in zip(("cold", "warm"), native["calls"], evaluated["calls"], strict=True):
+        assert set(native["control_paths"]).issubset(direct["paths"]), (state, direct["paths"])
+        assert direct["paths"] == evaluation["paths"], f"{state} quota reads: {direct['paths']} vs {evaluation['paths']}"
+        assert direct == evaluation, state
 
 
 @pytest.mark.parametrize("tail", ["numeric", "identity"])

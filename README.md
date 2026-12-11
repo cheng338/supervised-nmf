@@ -33,9 +33,10 @@ the original work has yet to be selected. See [LICENSE](LICENSE) and the
 
 # Installation
 
-Use Python 3.11 or later. To install this 0.6.6 candidate from source, run
-the following command in its checkout or unpacked source distribution.
-Both include the examples, tests and study scripts.
+Use Python 3.11 or later. To install from source, run the following command
+in the checkout or unpacked source distribution you want to use.
+Both include the examples, tests and study scripts. Use the [API reference](docs/api.md)
+bundled with that source.
 
 ```sh
 python -m pip install .
@@ -44,12 +45,12 @@ python -m pip install .
 Use `python -m pip install ".[examples]"` from the source directory for image
 examples. The `study` extra also installs Matplotlib.
 
-Install a wheel by passing its filename to pip in the download directory.
-For the 0.6.6 wheel, use the command below. Published wheels are available
-on the [releases page](https://github.com/cheng338/supervised-nmf/releases).
+To install the 0.6.7 wheel, run this command in the directory containing
+the downloaded file. Published releases are listed on the
+[releases page](https://github.com/cheng338/supervised-nmf/releases).
 
 ```sh
-python -m pip install ./supervised_nmf-0.6.6-py3-none-any.whl
+python -m pip install ./supervised_nmf-0.6.7-py3-none-any.whl
 ```
 
 # Quick start
@@ -164,6 +165,12 @@ model on the same training folds before scoring either on the reserved test set.
 | `"mu"` | Fits NMF by multiplicative updates. By default, it projects each new observation with its own initialization and stopping decision. |
 | `"cd"` | Fits NMF by coordinate descent. Like MU, it uses the coordinates from the joint fit for training by default. |
 
+In 0.6.7, CD and MU divide the screened features by a single mean learned
+from the training rows and reuse that mean for prediction. If you switch an
+existing analysis to this default, recalibrate its settings on the training
+data. Set `nmf_input_scaling="raw"` to fit in the units used by 0.6.6.
+SPA uses raw inputs. See [CD and MU input units](docs/api.md#cd-and-mu-input-units).
+
 The default classifier is KNN with uniform votes and unscaled coordinates.
 Choose `classifier="logistic"` for logistic regression with training-fitted
 standardization, or `classifier="linear_svm"` for a linear SVM on unscaled
@@ -223,5 +230,6 @@ python -I scripts/check_wheel.py
 
 # Changelog
 
-See the [0.6.6 release notes](docs/releases/release-0.6.6.md) for upgrade guidance
-and the [changelog](CHANGELOG.md) for release history.
+The [0.6.7 release notes](docs/releases/release-0.6.7.md) cover CD and MU
+input units, SPA calibration warnings and supplied cross-validation folds.
+See the [changelog](CHANGELOG.md) for earlier versions.

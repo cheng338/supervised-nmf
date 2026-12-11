@@ -28,7 +28,7 @@ from .study import (
     _PROJECTION_WARNING_POLICY, _calibration_knn_grid, _check_captured_folds, _checkpoint_lock, _rank_axis_kind,
     _read_receipt, _runtime_identity, _write_receipt, calibration_knn_grid,
 )
-from .validation import _rank_count, _validate_fixed_seed, _validate_threads, build_cv_folds, validate_metadata
+from .validation import _CVDefault, _rank_count, _validate_fixed_seed, _validate_threads, build_cv_folds, validate_metadata
 
 
 def _positive_integer(value, name, *, minimum=1):
@@ -96,7 +96,7 @@ def _physical_limit(estimator, parameters, parameter, candidate, X, folds):
 
 
 def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
-                            cv=5, seed=0, threads=1, checkpoint_dir,
+                            cv=_CVDefault.OMITTED, seed=0, threads=1, checkpoint_dir,
                             max_expansions=2, max_rank=None, groups=None,
                             folds=None, data_ids=None, scoring="accuracy", _require_completed=False):
     """Extend an upper-boundary rank winner using frozen training folds only.
@@ -118,6 +118,8 @@ def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
     ``max_expansions`` counts additional one-candidate stages, not the initial
     grid. Explicit initial candidates are never silently removed or clamped.
     Every stage uses the same validated folds, groups and sample identifiers.
+    With ``cv`` omitted, use all supplied folds or generate five. An explicit
+    count must match the supplied partition.
     Class labels must not end in a NUL codepoint; groups and data IDs retain
     their separate metadata validation rules.
     Immutable identities bind checkpoints to all data, settings, package code

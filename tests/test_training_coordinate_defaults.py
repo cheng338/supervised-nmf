@@ -134,14 +134,15 @@ class TrainingCoordinateDefaultTests(unittest.TestCase):
         np.testing.assert_array_equal(automatic.training_coordinates_, explicit.training_coordinates_)
         np.testing.assert_array_equal(automatic.predict_proba(self.query), explicit.predict_proba(self.query))
 
-    def test_cd_and_mu_auto_keep_historical_sklearn_training_coordinates(self):
+    def test_raw_cd_and_mu_keep_historical_sklearn_training_coordinates(self):
         for solver in ("cd", "mu"):
             with self.subTest(solver=solver):
                 reference = NMF(n_components=3, init="nndsvda", solver=solver,
                                 beta_loss="frobenius", max_iter=10000, tol=1e-4, random_state=13)
                 expected = reference.fit_transform(self.X)
                 for mode in ("auto", "fit_transform"):
-                    model = self.model(solver=solver, training_coordinates=mode).fit(self.X, self.y)
+                    model = self.model(solver=solver, training_coordinates=mode,
+                                       nmf_input_scaling="raw").fit(self.X, self.y)
                     self.assertEqual(model.training_coordinates_mode_, "fit_transform")
                     self.assertFalse(model.training_projection_performed_)
                     self.assertIsNone(model.training_projection_converged_)
@@ -162,9 +163,10 @@ class TrainingCoordinateDefaultTests(unittest.TestCase):
                 model = self.model(solver=solver, training_coordinates="transform").fit(self.X, self.y)
                 self.assertEqual(model.training_coordinates_mode_, "transform")
                 self.assertTrue(model.training_projection_performed_)
-                expected = (transform_mu_rowwise(model.decomposition_, self.X)
+                canonical = self.X / model.nmf_input_scale_
+                expected = (transform_mu_rowwise(model.decomposition_, canonical)
                             if model.mu_projection_ == "rowwise"
-                            else model.decomposition_.transform(self.X))
+                            else model.decomposition_.transform(canonical))
                 np.testing.assert_array_equal(model.training_coordinates_, expected)
 
     def test_clone_and_solver_refit_resolve_auto_without_mutating_constructor(self):

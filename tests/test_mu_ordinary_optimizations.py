@@ -292,7 +292,7 @@ def test_public_prediction_uses_fitted_policy_and_preserves_head(monkeypatch, fi
                                                                rows, expected_route):
     model = deepcopy(fitted_policy)
     x, _ = operands(rows, 512, 3)
-    selected = x[:, model.selected_features_]
+    selected = x[:, model.selected_features_] / model.nmf_input_scale_
     before = x.copy(), model.decomposition_.components_.copy(), model.training_coordinates_.copy()
     policy = model.mu_projection_
     model.set_params(mu_projection="batch" if policy == "rowwise" else "auto")

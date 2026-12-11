@@ -7,13 +7,15 @@ retain a pool or stale numerical state. No threading backend is used.
 
 from contextvars import ContextVar
 from functools import wraps
+from mmap import mmap
 from numbers import Integral
 import operator
 import os
+from pathlib import PosixPath, PurePath, WindowsPath
 import threading
 import weakref
 import sys as _sys
-from types import GetSetDescriptorType, MethodType, ModuleType as _ModuleType
+from types import GetSetDescriptorType, MemberDescriptorType, MethodType, ModuleType as _ModuleType
 
 from joblib import Parallel, delayed, parallel_config
 import numpy as np
@@ -571,6 +573,243 @@ def _project_block(design, rows, solver, maxiter, batch_size, native_threads):
 
 
 _QR_STANDARD_BLOCK = _project_block
+_STANDARD_SHARED_BLOCK = _project_shared_block
+_STANDARD_PROJECT_NNLS = project_nnls
+_STANDARD_SCIPY_NNLS = _scipy.optimize.nnls
+_STANDARD_INTEGERS = (int, np.int8, np.int16, np.int32, np.int64, np.uint8,
+                      np.uint16, np.uint32, np.uint64, np.longlong, np.ulonglong)
+_MAPPED_OFFSET_SCALARS = (np.bool_,) + tuple(np.dtype(code).type for code in np.typecodes["AllInteger"])
+_PATH_REDUCE = PurePath.__reduce__
+_UNKNOWN_BASE = object()
+
+
+def _window_base(owner):
+    """Read NumPy's stride-view holder without running replacement lookup hooks."""
+    cls = type(owner)
+    for name in ("numpy.lib._stride_tricks_impl", "numpy.lib.stride_tricks"):
+        module = _sys.modules.get(name)
+        if type(module) is _ModuleType and vars(module).get("DummyArray") is cls:
+            break
+    else:
+        return _UNKNOWN_BASE
+    if type(cls) is not type or len(cls.__bases__) != 1 or cls.__bases__[0] is not object:
+        return _UNKNOWN_BASE
+    fields = vars(cls)
+    if any(name in fields for name in ("base", "__class__", "__getattr__", "__getattribute__")):
+        return _UNKNOWN_BASE
+    descriptor = fields.get("__dict__")
+    if (type(descriptor) is not GetSetDescriptorType or descriptor.__objclass__ is not cls
+            or descriptor.__name__ != "__dict__"):
+        return _UNKNOWN_BASE
+    state = descriptor.__get__(owner)
+    if type(state) is not dict or any(type(key) is not str for key in state):
+        return _UNKNOWN_BASE
+    return state.get("base", _UNKNOWN_BASE)
+
+
+def _mapped_offset_types(displacement, offset):
+    """Identify the scalar Joblib would pickle without adding the real offset."""
+    # In legacy NumPy, promotion of a Python int can depend on its value.
+    # The view can begin beyond 2 GiB even if the root offset fits in 32 bits.
+    # Using a zero scalar of the same class also preserves C integer aliases.
+    try:
+        scalar = displacement + type(offset)(0)
+    except OverflowError:
+        # NumPy cannot convert the displacement to this narrow scalar type.
+        # The original addition would fail before it could pass a scalar to pickle.
+        return ()
+    return type(scalar), type(scalar.dtype)
+
+
+def _low_byte_address(array):
+    """Locate the lowest-addressed element of this exact ndarray."""
+    return array.ctypes.data + sum((size - 1) * stride for size, stride in zip(array.shape, array.strides)
+                                  if stride < 0)
+
+
+def _mapped_transport_types(array, owner):
+    """Identify the stock types whose serialization a block value copy would bypass."""
+    metadata = vars(np.memmap)["__dict__"].__get__(owner)
+    if type(metadata) is not dict or any(type(key) is not str for key in metadata):
+        return None
+    if "filename" not in metadata:
+        return None
+    offset = metadata.get("offset")
+    offset_kind = type(offset)
+    mode_kind = type(metadata.get("mode"))
+    if offset_kind is int or offset_kind is bool:
+        offset_types = ()
+    elif any(offset_kind is cls for cls in _MAPPED_OFFSET_SCALARS):
+        # Match Joblib's low byte bounds even when the view or its mapped
+        # root has negative strides, without inspecting structured dtype fields.
+        displacement = _low_byte_address(array) - _low_byte_address(np.asarray(owner))
+        offset_types = _mapped_offset_types(displacement, offset)
+    else:
+        return None
+    if mode_kind is str:
+        mode_types = ()
+    elif mode_kind is np.str_:
+        mode_types = (np.str_, type(np.dtype(np.str_)))
+    else:
+        return None
+    filename = metadata.get("filename")
+    kind = type(filename)
+    transport_types = (kind,) + offset_types + mode_types
+    # NumPy stores None for some byte paths and file descriptors. The live
+    # block still owns accessible values and does not need a reopenable name.
+    if filename is None or kind is str or kind is bytes:
+        return transport_types
+    if (kind is not PosixPath and kind is not WindowsPath
+            or _qr_raw_class_attribute(kind, "__reduce__") is not _PATH_REDUCE
+            or _qr_raw_class_attribute(kind, "__reduce_ex__") is not object.__reduce_ex__):
+        return None
+    # Even an exact Path may retain a str subclass supplied at construction.
+    # Ordinary Joblib dispatch must keep its parsing and reduction callbacks.
+    storage = vars(PurePath)
+    slot = storage.get("_raw_paths", storage.get("_parts"))
+    if type(slot) is not MemberDescriptorType:
+        return None
+    try:
+        parts = slot.__get__(filename)
+    except AttributeError:
+        return None
+    return transport_types if type(parts) in (list, tuple) and all(type(part) is str for part in parts) else None
+
+
+def _projection_storage(array):
+    """Return the memmap Joblib would reopen, None for value transport, or an unknown base."""
+    owner = array
+    holders = None
+    while True:
+        kind = type(owner)
+        if kind is np.ndarray:
+            owner = owner.base
+        elif kind is np.memmap:
+            fields = vars(kind)
+            descriptor = fields.get("__dict__")
+            if (any(name in fields for name in ("__getattribute__", "__getattr__", "__class__", "base",
+                                                "filename", "offset", "mode", "ndim", "size", "flags",
+                                                "__array_interface__"))
+                    or type(descriptor) is not GetSetDescriptorType or descriptor.__objclass__ is not kind
+                    or descriptor.__name__ != "__dict__"):
+                return _UNKNOWN_BASE
+            base = np.ndarray.base.__get__(owner)
+            if type(base) is mmap:
+                return owner
+            owner = base
+        elif owner is None or kind is bytes or kind is bytearray or kind is mmap or kind is memoryview:
+            # Joblib follows .base, not memoryview.obj. With no NumPy memmap
+            # immediately above a real mmap it serializes the ndarray's values.
+            return None
+        else:
+            base = _window_base(owner)
+            if base is _UNKNOWN_BASE:
+                return _UNKNOWN_BASE
+            if holders is None:
+                holders = set()
+            if id(owner) in holders:
+                return _UNKNOWN_BASE
+            holders.add(id(owner))
+            owner = base
+
+
+def _observable_projection_job(block, args, kwargs, *, in_worker):
+    """Return eligible numerical arguments, or False when transport is unverified."""
+    if (not (block is _QR_STANDARD_BLOCK or block is _STANDARD_SHARED_BLOCK)
+            or project_nnls is not _STANDARD_PROJECT_NNLS or kwargs
+            or len(args) != (6 if block is _QR_STANDARD_BLOCK else 7)):
+        return False
+    design, rows, solver, maxiter, batch_size, native_threads = args[:6]
+    # NumPy may invoke an application callback or logger on a floating-point
+    # condition inside an otherwise ordinary numerical block. It can maintain
+    # warning history outside the worker's standard registries.
+    if in_worker and any(mode in ("call", "log") for mode in np.geterr().values()):
+        return False
+    from . import _nnls
+    if (_nnls.nnls is not _STANDARD_SCIPY_NNLS or _native_controller is not _QR_NATIVE_CONTROLLER
+            or ThreadpoolController is not _QR_CONTROLLER):
+        return False
+    if (type(solver) is not str and type(solver) is not np.str_
+            or (maxiter is not None and not any(type(maxiter) is kind for kind in _STANDARD_INTEGERS))
+            or type(batch_size) is not int or type(native_threads) is not int):
+        return False
+    mapped = []
+    for index, array in enumerate((design, rows)):
+        if (type(array) is not np.ndarray and not (in_worker and type(array) is np.memmap)
+                or array.dtype != np.float64 or array.dtype.metadata is not None):
+            return False
+        if not in_worker:
+            owner = _projection_storage(array)
+            if owner is _UNKNOWN_BASE:
+                return False
+            if owner is not None:
+                # Joblib reopens external mappings by filename. This can lose
+                # private writes or reconstruct a strided view in a different
+                # order. Send the values of this block when transport is stock.
+                transport_types = _mapped_transport_types(array, owner)
+                if transport_types is None:
+                    return False
+                mapped.append((index, transport_types))
+    # Shared QR uses a package-built tuple of immutable factors or byte views.
+    # Unsupported custom payloads do not contribute a worker observation.
+    if len(args) == 7:
+        payload = args[6]
+        if type(payload) is not tuple or len(payload) != 6:
+            return False
+        shape, basis, q, r, order, state = payload
+        if (type(shape) is not tuple or not all(type(n) is int for n in shape)
+                or type(order) is not str or type(state) is not tuple):
+            return False
+        for buffer in (basis, q, r):
+            if type(buffer) is bytes:
+                continue
+            if (type(buffer) is not np.ndarray and not (in_worker and type(buffer) is np.memmap)
+                    or buffer.dtype != np.uint8 or buffer.dtype.metadata is not None
+                    or not in_worker and type(buffer.base) is not bytes):
+                return False
+        for library in state:
+            if type(library) is not tuple:
+                return False
+            for pair in library:
+                if (type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not str
+                        or type(pair[1]) not in (type(None), int, str, bool, float)):
+                    return False
+    if not in_worker:
+        from ._projection_coverage import _DispatchedBlock
+        # These Joblib implementation types qualify observation only. Inspect
+        # loaded modules directly so a missing name never invokes a provider hook.
+        parallel = _sys.modules.get("joblib.parallel")
+        executor = _sys.modules.get("joblib.externals.loky.process_executor")
+        backend = _sys.modules.get("joblib.externals.loky.backend")
+        if (type(parallel) is not _ModuleType or type(executor) is not _ModuleType
+                or type(backend) is not _ModuleType or type(vars(backend).get("reduction")) is not _ModuleType):
+            return False
+        batch_type = vars(parallel).get("BatchedCalls")
+        call_type = vars(executor).get("_CallItem")
+        if type(batch_type) is not type or type(call_type) is not type:
+            return False
+        # Small arrays may use the stdlib reducer inside Joblib's memmapping
+        # reducer. Unpickling a replacement can execute provider code before
+        # the numerical worker's warning observer has started.
+        classes = (_DispatchedBlock, call_type, batch_type, type(solver), type(maxiter))
+        if mapped:
+            classes += (np.memmap, *(cls for _, types in mapped for cls in types))
+        dtypes = (design.dtype, rows.dtype)
+        if len(args) == 7:
+            dtypes += (np.dtype(np.uint8),)
+        try:
+            from ._neighbors import _stock_task_reducers
+            if not _stock_task_reducers(classes, dtypes):
+                return False
+        except (ImportError, AttributeError):
+            # The shared probe also relies on private serializer bindings.
+            return False
+    if mapped:
+        prepared = list(args)
+        for index, _ in mapped:
+            prepared[index] = args[index].copy(order="K")
+        return tuple(prepared)
+    return args
 
 
 def _dispatch_batch_size(design, rows, solver, maxiter, block_size, n_blocks, workers):

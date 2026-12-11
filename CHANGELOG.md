@@ -7,14 +7,39 @@ records retain their original scope.
 
 Release dates are GitHub publication dates in America/Indianapolis time.
 
+## 0.6.7 — Unreleased
+
+See the [release notes](docs/releases/release-0.6.7.md) for upgrade guidance.
+
+- New CD/MU fits use one mean learned from the screened training matrix for
+  factorization and projection. Use `nmf_input_scaling="raw"` for the earlier
+  unit convention or repeat training-only calibration when switching to
+  the new default. SPA continues to use raw inputs. Classifier bases and
+  reconstruction errors are reported in input units. See [CD and MU input units](docs/api.md#cd-and-mu-input-units).
+- SPA calibration can qualify a fold or full-data refit that uses process workers
+  when every dispatched SPA projection block returns a clean convergence-warning
+  observation and the other selection criteria pass. Calibration records this
+  coverage as `worker_observed`. An otherwise valid fold or successful
+  refit remains provisional if required
+  warning coverage is incomplete or unknown. Python can suppress a warning
+  before the worker observes it. Checking many small projection blocks can
+  slow calibration. See [Selection objective and report fields](docs/api.md#selection-objective-and-report-fields).
+- When `cv` is omitted, `build_cv_folds`, `calibration_search`,
+  `calibration_knn_grid` and `calibration_rank_search` infer the count from
+  the splits supplied in `folds`. Supply at least two splits. With both `cv` and `folds`
+  omitted, the default is five. An explicit `cv` must be an integer of at
+  least two and match the count when splits are supplied. See
+  [Groups, folds and sample identifiers](docs/api.md#groups-folds-and-sample-identifiers).
+
 ## 0.6.6 — Unreleased
 
 - Newly fitted `NMFClassifier` KNN heads use one worker by default. Set
   `knn_n_jobs` when fitting to select a different count or to inherit a
   Joblib setting. Previously fitted heads keep their saved worker count.
 - Extend warning protection through prediction method lookup and output
-  conversion. On Python 3.12, overlapping requests can still interfere with
-  warning delivery. The [release notes](docs/releases/release-0.6.6.md)
+  conversion. When Python warning filters are shared across threads,
+  overlapping requests can still interfere with warning delivery.
+  The [release notes](docs/releases/release-0.6.6.md)
   explain how to serialize requests or run independent CV folds with Loky.
 - Report when workers may have issued warnings during SPA projection or a
   recognized BallTree query with a Python distance function. Calibration

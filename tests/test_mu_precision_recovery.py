@@ -269,7 +269,7 @@ def test_explicit_training_projection_recovers_precision_before_fitting_head(mon
 
     monkeypatch.setattr(NMF, "fit_transform", controlled_fit)
     monkeypatch.setattr(mu, "_project_log_mu", forbid_log)
-    model = NMFClassifier(solver="mu", screening="none", n_components=2,
+    model = NMFClassifier(solver="mu", screening="none", n_components=2, nmf_input_scaling="raw",
                           training_coordinates="transform", classifier="knn",
                           n_neighbors=1, weights="uniform", max_iter=100, tol=1e-4,
                           random_state=0, projection_native_threads=1)

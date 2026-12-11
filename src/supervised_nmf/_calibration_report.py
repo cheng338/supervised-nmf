@@ -16,7 +16,8 @@ from pathlib import Path
 import numpy as np
 
 from ._calibration import _validate_scoring
-from ._calibration_coverage import _KNN_WARNING_POLICY, _PROVISIONAL, check_coverage_leader, check_phase_coverage
+from ._calibration_coverage import (_KNN_WARNING_POLICY, _PROJECTION_WARNING_POLICY, _PROJECTION_WARNING_POLICIES,
+                                    _PROVISIONAL, check_coverage_leader, check_phase_coverage, merged_phase_state)
 from ._calibration_parameters import (
     _check_display, _complex_coordinate, _exact_numpy_text, _extended_display, _matches_infinity, _numpy_bool,
     _refinement_key, _string_items,
@@ -1104,7 +1105,7 @@ def _fold_target_evidence(fold, identity):
 def _validate_fold(fold, scoring, other_scoring, validation_size, identity, settings, plain):
     status = fold["status"]
     if status not in ("valid", "nonconverged", "failed") and not (
-            status == _PROVISIONAL and identity.get("projection_warning_policy") == "observed-spa-dispatch-v1"):
+            status == _PROVISIONAL and identity.get("projection_warning_policy") in _PROJECTION_WARNING_POLICIES):
         raise ValueError("Invalid calibration fold status.")
     if other_scoring in fold:
         raise ValueError("Fold contains a score for a different objective.")
@@ -2681,7 +2682,6 @@ def _check_archived_partition(report, identity):
     return uncertain_labels
 
 
-_COVERAGE_POLICY = "observed-spa-dispatch-v1"
 _COVERAGE_SUMMARY = ("provisional_score_leader", "coverage_selection_reason")
 _FIT_COVERAGE = "training_projection_worker_warning_coverage"
 _FIT_RECEIPT = "fitted_training_projection_worker_warning_coverage"
@@ -2723,12 +2723,11 @@ def _check_coverage_decision(row, phases, *, plain_spa=False, stable_diagnostics
     states = row["projection_warning_coverage"]
     owner = row.get(_FIT_RECEIPT)
     if _FIT_RECEIPT in row:
-        if (owner not in ("no_handoff_observed", "unknown", "incomplete")
+        if (owner not in ("no_handoff_observed", "worker_observed", "unknown", "incomplete")
                 or states["training"] == "not_run"
-                or owner == "incomplete" and states["training"] != "incomplete"
-                or owner == "unknown" and states["training"] not in ("incomplete", "unknown")):
+                or merged_phase_state(states["training"], owner) != states["training"]):
             raise ValueError("Training coverage disagrees with the fitted estimator's observed receipt.")
-    # A validation scope always publishes a Boolean handoff observation. Only
+    # A validation scope always publishes an execution observation. Only
     # the fitted-owner snapshot or recovery of an interrupted fit can supply
     # an unknown training receipt.
     if (states.get("validation") == "unknown" or states["training"] == "unknown"
@@ -2739,7 +2738,7 @@ def _check_coverage_decision(row, phases, *, plain_spa=False, stable_diagnostics
     if plain_spa and completed_fit:
         # A fresh stock SPA fit publishes this exact instance attribute before
         # returning. The evaluator snapshots it before predicting or scoring.
-        if owner not in ("incomplete", "no_handoff_observed"):
+        if owner not in ("incomplete", "worker_observed", "no_handoff_observed"):
             raise ValueError("A completed stock SPA fit lacks its fitted warning coverage receipt.")
         if stable_diagnostics and row["diagnostics"].get(_FIT_COVERAGE) != owner:
             raise ValueError("Stock SPA fit diagnostics disagree with its fitted warning coverage receipt.")
@@ -3122,14 +3121,22 @@ def _check_coverage_checkpoint_contents(report, *, checked_outcomes=False):
         if (any(key in report for key in (*_COVERAGE_SUMMARY, "final_fit_attempt_start_index"))
                 or any(not _MU_FOLD_OBSERVATIONS.isdisjoint(row)
                        or "projection_warning_coverage" in row or _FIT_RECEIPT in row
+                       or row.get("diagnostics", {}).get(_FIT_COVERAGE) == "worker_observed"
                        or _KNN_COVERAGE in row or _KNN_ATTRIBUTION in row
                        or identity["estimator"] == _NMF_CLASSIFIER and not _MU_CAP_FIELDS.isdisjoint(row.get("diagnostics", {}))
                        or row.get("status") == _PROVISIONAL
                        for row in chain(phase_rows, attempts, () if pending is None else (pending,)))):
             raise ValueError("Calibration coverage evidence lacks its recorded policy.")
         return
-    if identity["projection_warning_policy"] != _COVERAGE_POLICY:
+    if identity["projection_warning_policy"] not in _PROJECTION_WARNING_POLICIES:
         raise ValueError("Unsupported calibration projection warning policy.")
+    if identity["projection_warning_policy"] != _PROJECTION_WARNING_POLICY:
+        folds = (fold for candidate in candidates for fold in candidate["folds"])
+        for row in chain(folds, attempts, () if pending is None else (pending,)):
+            if ("worker_observed" in row.get("projection_warning_coverage", {}).values()
+                    or row.get(_FIT_RECEIPT) == "worker_observed"
+                    or row.get("diagnostics", {}).get(_FIT_COVERAGE) == "worker_observed"):
+                raise ValueError("Worker observations require the SPA block observation policy.")
     state = report["state"]
     terminal = state in ("completed", "cv_completed")
     cv = len(report["folds"])

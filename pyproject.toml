@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "supervised-nmf"
-version = "0.6.6"
+version = "0.6.7"
 description = "Supervised nonnegative matrix factorization for binary classification"
 readme = {text = """
 Supervised NMF for binary classification combines training-only feature
@@ -15,7 +15,7 @@ prediction, and calibration within training folds.
 Install the downloaded wheel with Python 3.11 or later:
 
 ```sh
-python -m pip install ./supervised_nmf-0.6.6-py3-none-any.whl
+python -m pip install ./supervised_nmf-0.6.7-py3-none-any.whl
 ```
 
 For finite, nonnegative feature matrices and two training classes:
@@ -31,7 +31,7 @@ Tune screening, rank and classifier settings within training folds before
 evaluating the fitted procedure on held-out observations. The constructor
 defaults are starting values.
 
-The README and API guide in the 0.6.6 source distribution give worked
+The README and API guide in the 0.6.7 source distribution give worked
 examples and tuning guidance. Published versions are available on the
 [releases page](https://github.com/cheng338/supervised-nmf/releases).
 

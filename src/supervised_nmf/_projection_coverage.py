@@ -1,15 +1,25 @@
 """Call-scoped evidence about SPA projection blocks sent to worker processes."""
 
+from abc import ABCMeta
 from contextlib import contextmanager
 from contextvars import ContextVar
-from os import getpid
+from functools import partial
+from inspect import getattr_static
+from os import getpid, urandom
+from _pickle import Pickler
 import sys
+import _thread
+import _warnings
+import re
 from threading import get_ident
-from types import BuiltinFunctionType, FunctionType, ModuleType
+from types import BuiltinFunctionType, FunctionType, GetSetDescriptorType, MemberDescriptorType, ModuleType
+import warnings
+from weakref import ref
 
 
 _scopes = ContextVar("supervised_nmf_projection_warning_coverage", default=())
 _UNKNOWN_TASK = object()
+_PARALLEL_CLASS_CACHE = {}
 
 
 def _asyncio_builtin(module, name):
@@ -107,11 +117,20 @@ def _includes_owner(origin, current):
 
 
 class _Coverage:
-    __slots__ = ("_owner", "_incomplete")
+    __slots__ = ("_owner", "_incomplete", "_observe_stock", "_worker_observed")
 
-    def __init__(self):
+    def __init__(self, observe_stock):
         self._owner = _current_owner()
         self._incomplete = False
+        self._observe_stock = observe_stock
+        self._worker_observed = False
+
+    @property
+    def state(self):
+        """Outcome of the projection blocks observed by this invocation."""
+        if self._incomplete:
+            return "incomplete"
+        return "worker_observed" if self._worker_observed else "no_handoff_observed"
 
     @property
     def incomplete(self):
@@ -119,7 +138,6 @@ class _Coverage:
         return self._incomplete
 
 
-@contextmanager
 def projection_warning_coverage():
     """Track warning coverage for SPA projection work called in this scope.
 
@@ -141,8 +159,15 @@ def projection_warning_coverage():
     The flag accumulates across calls until the scope exits. Wrap one call to
     obtain its individual result. The object remains readable after exit.
     """
-    receipt = _Coverage()
+    return _projection_warning_coverage(observe_stock=False)
+
+
+@contextmanager
+def _projection_warning_coverage(*, observe_stock=None):
+    receipt = _Coverage(observe_stock)
     parents = tuple(scope for scope in _scopes.get() if _includes_owner(scope._owner, receipt._owner))
+    if observe_stock is None:
+        receipt._observe_stock = any(scope._observe_stock for scope in parents)
     token = _scopes.set((*parents, receipt))
     try:
         yield receipt
@@ -156,6 +181,184 @@ def _original_block(block):
     return block
 
 
+def _marked_worker_result(marker, block, *args, **kwargs):
+    value, clean = _worker_result(block, *args, **kwargs)
+    return marker, value, clean
+
+
+def _previous_convergence(criterion):
+    # At the default action Python can suppress a second warning without
+    # calling the dispatcher. Read existing registry keys without creating,
+    # clearing, or refreshing any registry; a stale entry is conservative.
+    def has_convergence(registry):
+        if registry is None:
+            return False
+        if type(registry) is not dict:
+            return True
+        for key in registry:
+            if type(key) is str and key == "version":
+                continue
+            if type(key) is not tuple or len(key) < 2 or type(key[1]) is not type:
+                return True
+            if issubclass(key[1], criterion):
+                return True
+        return False
+
+    try:
+        if has_convergence(warnings.onceregistry):
+            return True
+        # Read the underlying namespace directly, including on module subclasses.
+        module_namespace = ModuleType.__dict__["__dict__"].__get__
+        for module in sys.modules.copy().values():
+            module_type = type(module)
+            if module_type is ModuleType or issubclass(module_type, ModuleType):
+                registry = module_namespace(module).get("__warningregistry__")
+                if registry is not None and has_convergence(registry):
+                    return True
+    except (RuntimeError, TypeError):
+        return True
+    return False
+
+
+def _unmonitored_projection(block):
+    # 3.11 predates interpreter monitoring. From 3.14, freeing a tool ID
+    # clears its callbacks and events, including code-local subscriptions.
+    if sys.version_info < (3, 12):
+        return True
+    from . import _nnls
+    monitoring = vars(sys).get("monitoring")
+    if type(monitoring) is not ModuleType:
+        return False
+    try:
+        queries = []
+        for name in ("get_tool", "get_events", "get_local_events"):
+            query = vars(monitoring).get(name)
+            if (type(query) is not BuiltinFunctionType or query.__name__ != name
+                    or query.__self__ is not monitoring):
+                return False
+            queries.append(query)
+        get_tool, get_events, get_local_events = queries
+        tools = range(6)  # Public tool IDs reserved by CPython.
+        if any(get_tool(i) is not None or get_events(i) for i in tools):
+            return False
+        if sys.version_info >= (3, 14):
+            return True
+        # Older runtimes retain local events after a tool releases its ID.
+        # Check the dispatched block and named solver entries, including any
+        # Python decorators on SciPy nnls. Other dependency code can retain
+        # a detached callback outside this bounded, read-only observation.
+        seen = set()
+        for function in (block, _nnls.project_nnls, _nnls._project_unscaled, _nnls._project_qr,
+                         _nnls._batched_block, _nnls._scipy_rows, _nnls.nnls):
+            while type(function) is FunctionType and function not in seen:
+                seen.add(function)
+                code = function.__code__
+                if any(get_local_events(i, code) for i in tools):
+                    return False
+                function = vars(function).get("__wrapped__")
+            if function is not None and type(function) not in (FunctionType, BuiltinFunctionType):
+                return False
+        return True
+    except Exception:
+        # A denied inspection cannot supply positive evidence.
+        return False
+
+
+def _worker_warning_policy(criterion, block):
+    """Find the active, standard warning dispatch before observing its deliveries."""
+    if (sys.implementation.name != "cpython" or sys.getprofile() is not None
+            or sys.gettrace() is not None or getattr(_thread, "_count", lambda: 1)() != 0
+            or getattr(sys.flags, "context_aware_warnings", False)
+            or warnings.warn is not getattr(_warnings, "warn", None)
+            or warnings.warn_explicit is not getattr(_warnings, "warn_explicit", None)
+            or warnings.showwarning is not getattr(warnings, "_showwarning_orig", None)
+            or warnings.formatwarning is not getattr(warnings, "_formatwarning_orig", None)
+            or sys.stderr is None or sys.stderr is not sys.__stderr__
+            or type(warnings.defaultaction) is not str or warnings.defaultaction != "default"):
+        return None
+    if not _unmonitored_projection(block):
+        return None
+    hook = getattr(warnings, "_showwarnmsg", None)
+    if type(hook) is not FunctionType:
+        return None
+    namespace = hook.__globals__
+    if namespace is not vars(warnings):
+        private = sys.modules.get("_py_warnings")
+        if type(private) is not ModuleType or namespace is not vars(private):
+            return None
+    for name in ("_showwarnmsg", "_showwarnmsg_impl", "_formatwarnmsg_impl"):
+        method = namespace.get(name)
+        if (type(method) is not FunctionType or method.__globals__ is not namespace
+                or method.__name__ != name):
+            return None
+    filters = warnings.filters
+    if type(filters) is not list:
+        return None
+    for entry in filters:
+        if type(entry) is not tuple or len(entry) != 5:
+            return None
+        action, message, category, module, line = entry
+        if (type(action) is not str or type(category) is not type or type(line) is not int
+                or message is not None and type(message) is not re.Pattern
+                or module is not None and type(module) not in (str, re.Pattern)):
+            return None
+        # Library import-time filters for binary-compatibility and matrix
+        # warnings are disjoint from the stock NMF convergence diagnostic.
+        # Arbitrary suppressors, even when restricted by message, module or
+        # line, could hide a convergence warning on a custom numerical route.
+        if action != "always" and (issubclass(category, criterion) or issubclass(criterion, category)):
+            if not (category is Warning and action == "ignore" and module is None and line == 0
+                    and message is not None and message.flags == (re.IGNORECASE | re.UNICODE)
+                    and message.pattern in ("numpy.dtype size changed", "numpy.ufunc size changed",
+                                            "numpy.ndarray size changed",
+                                            "the matrix subclass is not the recommended way")):
+                return None
+    if _previous_convergence(criterion):
+        return None
+    try:
+        # Include live Python threads started outside threading or _thread.
+        return namespace if len(sys._current_frames()) == 1 else None
+    except Exception:
+        return None
+
+
+def _worker_result(block, *args, **kwargs):
+    """Run a plainly numerical block with convergence warnings observable locally."""
+    from sklearn.exceptions import ConvergenceWarning
+    from . import _projection
+    from ._projection_providers import observable_native_providers
+    if (not _projection._observable_projection_job(block, args, kwargs, in_worker=True)
+            or not observable_native_providers(_projection._controller, _projection._controller_pid)):
+        return block(*args, **kwargs), False
+    namespace = _worker_warning_policy(ConvergenceWarning, block)
+    if namespace is None:
+        return block(*args, **kwargs), False
+    clean = True
+    sink = namespace["_showwarnmsg"]
+
+    def display(message):
+        nonlocal clean
+        if issubclass(message.category, ConvergenceWarning):
+            clean = False
+        return sink(message)
+
+    # No filter mutation: even entering catch_warnings would invalidate
+    # unrelated once/default warning history in this reusable interpreter.
+    filters = warnings.filters
+    installed = tuple(filters)
+    warnings._showwarnmsg = display
+    try:
+        result = block(*args, **kwargs)
+        unchanged = (warnings._showwarnmsg is display and warnings.filters is filters
+                     and len(filters) == len(installed)
+                     and all(a is b for a, b in zip(filters, installed)))
+    finally:
+        if warnings._showwarnmsg is display:
+            warnings._showwarnmsg = sink
+    return result, (clean and unchanged and _thread._count() == 0
+                    and observable_native_providers(_projection._controller, _projection._controller_pid))
+
+
 class _DispatchedBlock:
     """An inline callable which reduces to the original block for loky."""
 
@@ -167,29 +370,510 @@ class _DispatchedBlock:
         # Joblib can downgrade a requested process pool to sequential execution.
         if not _includes_owner(self.dispatch.owner, _current_owner()):
             self.dispatch.incomplete = True
-        return self.block(*args, **kwargs)
+        value = self.block(*args, **kwargs)
+        return (self.dispatch.marker, value, None) if self.dispatch.observe else value
 
     def __reduce__(self):
-        # Loky's feeder serializes the task before execution. Its numerical
-        # callable, control objects, return value and exceptions cross the
-        # process boundary normally. No diagnostic state enters the worker.
+        # The feeder records the handoff before execution. The calibration
+        # wrapper returns a boolean alongside each original result. The
+        # general path transfers only the original numerical callable.
         self.dispatch.incomplete = True
+        if self.dispatch.observe:
+            return partial, (_marked_worker_result, self.dispatch.marker, self.block)
         return _original_block, (self.block,)
 
 
-class _Dispatch:
-    def __init__(self, owner):
-        self.owner = owner
-        self.incomplete = False
+def _joblib_class(module_name, name):
+    module = sys.modules.get(module_name)
+    return vars(module).get(name) if type(module) is ModuleType else None
 
-    def jobs(self, jobs):
-        dispatched = None
+
+def _nested_projection_backend(backend):
+    """Qualify the backend already stored in this batch, without invoking its hooks."""
+    from ._knn_execution import _installed
+
+    module = sys.modules.get("joblib._parallel_backends")
+    if type(module) is not ModuleType:
+        return None
+    fields = vars(module)
+    base = fields.get("ParallelBackendBase")
+    nested = type(backend)
+    if (type(base) is not ABCMeta or type(nested) is not ABCMeta or type(nested.__qualname__) is not str
+            or not any(nested is fields.get(name) and nested is _joblib_class("joblib.parallel", name)
+                       and nested.__qualname__ == name for name in ("ThreadingBackend", "SequentialBackend"))
+            or type(nested.__module__) is not str or nested.__module__ != "joblib._parallel_backends"):
+        return None
+    init = getattr_static(nested, "__init__", None)
+    if (init is not vars(base).get("__init__") or not _installed(init, module, "ParallelBackendBase.__init__")
+            or type(init.__defaults__) is not tuple or len(init.__defaults__) != 2
+            or any(value is not None for value in init.__defaults__) or fields.get("super", super) is not super):
+        return None
+    # Ordinary instances carry just the integer level, None and an empty
+    # options dict. A replaced constructor, descriptor or pickle hook can
+    # put application code before the numerical worker's warning observer.
+    for hook in ("__new__", "__class__", "__getattribute__", "__getattr__", "__setattr__", "__getstate__",
+                 "__setstate__", "__getnewargs__", "__getnewargs_ex__", "__reduce__", "__reduce_ex__", "__slots__"):
+        if getattr_static(nested, hook, _UNKNOWN_TASK) is not vars(object).get(hook, _UNKNOWN_TASK):
+            return None
+    dictionary = getattr_static(nested, "__dict__", None)
+    slots = vars(nested).get("__slotnames__")
+    if (type(dictionary) is not GetSetDescriptorType or dictionary.__name__ != "__dict__"
+            or slots is not None and (type(slots) is not list or len(slots) != 0)):
+        return None
+    state = dictionary.__get__(backend, nested)
+    if (type(state) is not dict or any(type(k) is not str for k in state)
+            or state.keys() != {"nesting_level", "inner_max_num_threads", "backend_kwargs"}
+            or type(state["nesting_level"]) is not int or state["inner_max_num_threads"] is not None
+            or type(state["backend_kwargs"]) is not dict or state["backend_kwargs"]):
+        return None
+    return nested
+
+
+def _installed_method(instance, name, module_name, qualified_name):
+    from ._knn_execution import _installed
+
+    module = sys.modules.get(module_name)
+    method = getattr_static(instance, name, None)
+    return type(module) is ModuleType and _installed(method, module, qualified_name)
+
+
+def _stock_batch_callback(parallel, batch, workers):
+    from ._knn_execution import _installed
+
+    module = sys.modules.get("joblib.parallel")
+    callback = getattr_static(batch, "_reducer_callback", None)
+    if (type(module) is not ModuleType or callback is not getattr_static(parallel, "_reducer_callback", None)
+            or not _installed(callback, module, "Parallel.__call__.<locals>._batched_calls_reducer_callback")
+            or callback.__code__.co_freevars != ("self",) or callback.__closure__[0].cell_contents is not parallel):
+        return False
+    # The installed callback activates an already registered context. A custom
+    # manager, method or context lookup would run in the feeder before observation.
+    manager = getattr_static(workers, "_temp_folder_manager", None)
+    source = "joblib._memmapping_reducer"
+    folders = getattr_static(manager, "_cached_temp_folders", None)
+    context = vars(parallel).get("_id")
+    return (type(manager) is _joblib_class(source, "TemporaryResourcesManager")
+            and getattr_static(type(manager), "__getattribute__") is object.__getattribute__
+            and getattr_static(type(manager), "__setattr__") is object.__setattr__
+            and getattr_static(type(manager), "_current_context_id", _UNKNOWN_TASK) is _UNKNOWN_TASK
+            and type(context) is str and type(folders) is dict
+            and all(type(key) is str for key in folders) and context in folders
+            and all(_installed_method(manager, name, source, "TemporaryResourcesManager." + name)
+                    for name in ("set_current_context", "register_new_context")))
+
+
+def _stock_projection_batch(parallel, batch):
+    """Inspect the actual task envelope immediately before native dispatch."""
+    import numpy as np
+    from ._neighbors import _stock_task_reducers
+
+    batch_type = _joblib_class("joblib.parallel", "BatchedCalls")
+    call = _joblib_class("joblib.externals.loky.process_executor", "_CallItem")
+    if (type(batch_type) is not type or type(batch) is not batch_type or type(call) is not type
+            or getattr_static(batch_type, "__getattribute__") is not object.__getattribute__
+            or getattr_static(batch_type, "__new__") is not object.__new__
+            or getattr_static(batch_type, "__setattr__") is not object.__setattr__
+            or not all(_installed_method(batch, name, "joblib.parallel", "BatchedCalls." + name)
+                       for name in ("__init__", "__reduce__", "__call__", "__len__"))
+            or getattr_static(batch_type, "__reduce_ex__") is not object.__reduce_ex__):
+        return False
+    if (not all(_installed_method(call, name, "joblib.externals.loky.process_executor", "_CallItem." + name)
+                for name in ("__init__", "__call__"))
+            or any(getattr_static(call, name, None) is not vars(object).get(name)
+                   for name in ("__new__", "__reduce__", "__reduce_ex__", "__getstate__", "__setstate__"))):
+        return False
+    backend = getattr_static(parallel, "_backend", None)
+    backend_module = "joblib._parallel_backends"
+    if (type(backend) is not _joblib_class(backend_module, "LokyBackend")
+            or not _installed_method(backend, "get_nested_backend", backend_module,
+                                     "ParallelBackendBase.get_nested_backend")
+            or not all(_installed_method(backend, name, backend_module, "LokyBackend." + name)
+                       for name in ("submit", "retrieve_result_callback"))):
+        return False
+    options = getattr_static(backend, "backend_kwargs", None)
+    if type(options) is not dict or any(type(k) is not str or k != "idle_worker_timeout" for k in options):
+        return False
+    timeout = options.get("idle_worker_timeout")
+    if timeout is not None and type(timeout) is not int and type(timeout) is not float:
+        return False
+    workers = getattr_static(backend, "_workers", None)
+    if type(workers) is not _joblib_class("joblib.executor", "MemmappingExecutor"):
+        return False
+    queue = getattr_static(workers, "_call_queue", None)
+    if type(queue) is not _joblib_class("joblib.externals.loky.process_executor", "_SafeQueue"):
+        return False
+    reducers = getattr_static(queue, "_reducers", None)
+    if type(reducers) is not dict:
+        return False
+    # Snapshot the two stock entries. Identity checks avoid hashing or
+    # comparing application-defined keys in an unfamiliar reducer table.
+    entries = reducers.copy()
+    reducer_class = _joblib_class("joblib._memmapping_reducer", "ArrayMemmapForwardReducer")
+    if (len(entries) != 2 or any(key is not np.ndarray and key is not np.memmap for key in entries)
+            or type(entries[np.ndarray]) is not reducer_class or entries[np.ndarray] is not entries[np.memmap]):
+        return False
+    reusable = sys.modules.get("joblib.externals.loky.reusable_executor")
+    executor_module = "joblib.externals.loky.process_executor"
+    process_pool = _joblib_class(executor_module, "ProcessPoolExecutor")
+    if (type(reusable) is not ModuleType or vars(reusable).get("_executor") is not workers
+            or type(process_pool) is not type or not _installed_method(process_pool, "submit", executor_module,
+                                                                        "ProcessPoolExecutor.submit")
+            or not _installed_method(workers, "submit", "joblib.externals.loky.reusable_executor",
+                                     "_ReusablePoolExecutor.submit")):
+        return False
+    nested = _nested_projection_backend(getattr_static(batch, "_backend", None))
+    items = getattr_static(batch, "items", None)
+    cache = getattr_static(batch, "_pickle_cache", None)
+    if (nested is None or getattr_static(batch, "_n_jobs", _UNKNOWN_TASK) is not None
+            or type(items) is not list or not items or type(cache) is not dict or cache
+            or not _stock_batch_callback(parallel, batch, workers)):
+        return False
+    watched = (_DispatchedBlock, batch_type, call, nested, type(nested), _ProjectionBatchItems)
+    if _stock_task_reducers(watched, (), queue=queue):
+        return queue, watched, entries[np.ndarray]
+    return False
+
+
+def _active_batch_table(frame, batch, queue, watched, array_reducer):
+    """Read the concrete C pickler's reducer snapshot on this queue's feeder."""
+    import numpy as np
+    from ._neighbors import _stock_task_reducers
+
+    # Both the original batch and its prepared items must be reduced directly
+    # by the actual pickler. Explicit delegation has an intervening caller.
+    reduction = sys.modules.get("joblib.externals.loky.backend.reduction")
+    if type(reduction) is not ModuleType:
+        return None
+    cls = vars(reduction).get("_LokyPickler")
+    if type(cls) is not type:
+        return None
+    dump = getattr_static(cls.__base__, "dump", None)
+    if type(dump) is not FunctionType or frame.f_code is not dump.__code__:
+        return None
+    instance = frame.f_locals.get("self")
+    task = frame.f_locals.get("obj")
+    if type(instance) is not cls or type(task) is not watched[2] or getattr_static(task, "fn", None) is not batch:
+        return None
+    # Loky's dump/dumps delegate directly to the selected pickler. Verify the
+    # actual feeder's buffer and reducer dict, even when an executor was rotated.
+    for name in ("dump", "dumps"):
+        frame = frame.f_back
+        fn = vars(reduction).get(name)
+        if type(fn) is not FunctionType or frame.f_code is not fn.__code__:
+            return None
+    if (frame.f_locals.get("obj") is not task
+            or frame.f_locals.get("reducers") is not getattr_static(queue, "_reducers", None)):
+        return None
+    # CPython 3.11/3.12 snapshot f_locals. Reading the persistent feeder's
+    # locals would retain its last batch and mapped inputs after "del obj".
+    # Its Thread owns the buffer and reducers for the life of the feeder.
+    thread = getattr_static(queue, "_thread", None)
+    ident = getattr_static(thread, "_ident", None)
+    args = getattr_static(thread, "_args", None)
+    feeder = getattr_static(type(queue), "_feed", None)
+    if (type(feeder) is not staticmethod or type(feeder.__func__) is not FunctionType
+            or frame.f_back.f_code is not feeder.__func__.__code__ or type(ident) is not int or ident != get_ident()
+            or getattr_static(thread, "_target", None) is not feeder.__func__ or type(args) is not tuple
+            or len(args) != 9 or args[0] is not getattr_static(queue, "_buffer", None)
+            or args[5] is not getattr_static(queue, "_reducers", None)):
+        return None
+    slot = vars(Pickler).get("dispatch_table")
+    if type(slot) is not MemberDescriptorType:
+        return None
+    table = slot.__get__(instance, cls)
+    if type(table) is not dict:
+        return None
+    entries = tuple(table.items())
+    if any(type(key) is not type and type(key) is not ABCMeta and type(key) is not FunctionType
+           for key, _ in entries):
+        return None
+    ids = {id(k): value for k, value in entries}
+    if (any(id(key) in ids for key in watched) or ids.get(id(np.ndarray)) is not array_reducer
+            or ids.get(id(np.memmap)) is not array_reducer or not _stock_task_reducers(watched, (), queue=queue)):
+        return None
+    return ids
+
+
+def _active_projection_arguments(args, table):
+    """Account for argument reducers in Loky's already frozen table."""
+    import numpy as np
+    from . import _projection
+
+    if _argument_reducers_allow(args, table, np, _projection):
+        return np, _projection
+    return None
+
+
+def _argument_reducers_allow(args, table, np, projection):
+    if type(args) is not tuple or len(args) not in (6, 7):
+        return False
+    watched = [type(args[2]), type(args[3])]
+    if len(args) == 7:
+        watched.append(type(np.dtype(np.uint8)))
+    for array in args[:2]:
+        if type(array) is not np.ndarray:
+            return False
+        watched.append(type(array.dtype))
+        owner = projection._projection_storage(array)
+        if owner is projection._UNKNOWN_BASE:
+            return False
+        if owner is not None:
+            kinds = projection._mapped_transport_types(array, owner)
+            if kinds is None:
+                return False
+            watched.extend(kinds)
+    return all(id(kind) not in table for kind in watched)
+
+
+def _same_batch_fields(fields, original_items, nested):
+    cache = fields.get("_pickle_cache")
+    return (fields.get("items") is original_items and type(fields.get("_size")) is int
+            and fields["_size"] == len(original_items) and fields.get("_n_jobs", _UNKNOWN_TASK) is None
+            and type(cache) is dict and not cache and _nested_projection_backend(fields.get("_backend")) is nested)
+
+
+class _ProjectionBatchItems:
+    """Resolve Joblib's items after its native reducer callback has finished."""
+
+    def __init__(self, batch, storage, dispatch, index, transport):
+        self.batch = ref(batch)
+        self.storage = storage
+        self.dispatch = dispatch
+        self.index = index
+        self.transport = transport
+        self.original = storage.__get__(batch)["items"]
+
+    def restore(self):
+        batch = self.batch()
+        if batch is not None:
+            fields = self.storage.__get__(batch)
+            if fields.get("items") is self:
+                fields["items"] = self.original
+                return fields
+        return None
+
+    def __reduce__(self):
+        from ._projection import _observable_projection_job
+
+        # The native reduction tuple now holds this object. Restore the actual
+        # batch immediately, preserving any replacement made by the provider.
+        fields = self.restore()
+        try:
+            queue, watched, array_reducer = self.transport
+            if fields is not None and _same_batch_fields(fields, self.original, watched[3]):
+                frame = vars(sys).get("_getframe")
+                if type(frame) is not BuiltinFunctionType or frame.__self__ is not sys or frame.__name__ != "_getframe":
+                    return _original_block, (self.original,)
+                table = _active_batch_table(frame(1), self.batch(), queue, watched, array_reducer)
+                if table is not None:
+                    prepared = []
+                    wrapped = None
+                    jobs = []
+                    for job in self.original:
+                        if type(job) is not tuple or len(job) != 3:
+                            break
+                        block, args, kwargs = job
+                        if type(kwargs) is not dict or kwargs:
+                            break
+                        modules = _active_projection_arguments(args, table)
+                        if modules is None:
+                            break
+                        values = _observable_projection_job(block, args, kwargs, in_worker=False)
+                        if values is False:
+                            break
+                        if wrapped is None or wrapped.block is not block:
+                            wrapped = _DispatchedBlock(block, self.dispatch)
+                        jobs.append(job)
+                        prepared.append((wrapped, values, kwargs))
+                    else:
+                        # Preparing a later block can change a previously visited job.
+                        # Check the originals against this pickler before substituting copies.
+                        if (not jobs or len(jobs) != len(self.original)
+                                or any(current is not job or job[2]
+                                       or not _argument_reducers_allow(job[1], table, *modules)
+                                       for current, job in zip(self.original, jobs))):
+                            return _original_block, (self.original,)
+                        self.dispatch.admitted[self.index] = True
+                        return _original_block, (prepared,)
+        except Exception:
+            pass
+        return _original_block, (self.original,)
+
+
+def _observing_parallel_class(base):
+    """Share one class for the verified Joblib base without retaining any call."""
+    cached = _PARALLEL_CLASS_CACHE.get("class")
+    if cached is None:
+        class ObservedParallel(base):
+            __slots__ = ()
+
+            @property
+            def _id(instance):
+                fields = vars(instance)
+                key = fields["_id"]
+                try:
+                    hook = fields.get("_dispatch")
+                    reference = vars(hook).get("_snmf_observer") if type(hook) is FunctionType else None
+                    observer = reference() if type(reference) is ref else None
+                    frame = vars(sys).get("_getframe")
+                    if (type(observer) is _Dispatch and observer.hook is hook and type(frame) is BuiltinFunctionType
+                            and frame.__self__ is sys and frame.__name__ == "_getframe"):
+                        observer.reading_id(instance, frame(1))
+                except Exception:
+                    pass
+                return key
+
+            @_id.setter
+            def _id(instance, value):
+                vars(instance)["_id"] = value
+
+            @_id.deleter
+            def _id(instance):
+                del vars(instance)["_id"]
+
+        # Joblib includes the class name in its ordinary progress messages.
+        ObservedParallel.__name__ = base.__name__
+        cached = _PARALLEL_CLASS_CACHE.setdefault("class", ObservedParallel)
+    return cached if cached.__base__ is base else None
+
+
+class _Dispatch:
+    def __init__(self, owner, observe=False):
+        self.owner = owner
+        self.observe = observe
+        self.count = 0
+        self.incomplete = False
+        self.gap = False
+        self.admitted = []
+        self.pending = {}
+        self.replacements = []
+        self.marker = None
+        self.hook = None
+        self.base = None
+        self.observing_class = None
+
+    def record_batch(self, parallel, batch):
+        transport = _stock_projection_batch(parallel, batch)
+        if not transport:
+            return False
+        cls = type(batch)
+        storage = getattr_static(cls, "__dict__", None)
+        if type(storage) is not GetSetDescriptorType or storage.__objclass__ is not cls:
+            return False
+        fields = storage.__get__(batch)
+        if "__reduce_ex__" in fields or "__reduce__" in fields:
+            return False
+        if type(parallel) is self.base:
+            object.__setattr__(parallel, "__class__", self.observing_class)
+        if type(parallel) is not self.observing_class:
+            return False
+        if self.marker is None:
+            self.marker = urandom(16)
+        index = len(self.admitted)
+        self.admitted.append(False)
+        self.pending[id(batch)] = ref(batch), index, storage, id(fields["items"]), transport
+        return True
+
+    def reading_id(self, parallel, caller):
+        # This property returns the original string unchanged on every path.
+        # The native callback is also callable from an arbitrary reducer. Only
+        # the direct stock batch reduction on its real C pickler can qualify.
+        from ._knn_execution import _installed
+
+        callback = getattr_static(parallel, "_reducer_callback", None)
+        module = sys.modules.get("joblib.parallel")
+        if (type(module) is not ModuleType or type(callback) is not FunctionType or caller.f_code is not callback.__code__
+                or not _installed(callback, module, "Parallel.__call__.<locals>._batched_calls_reducer_callback")):
+            return
+        reduction_frame = caller.f_back
+        reduce = getattr_static(vars(module).get("BatchedCalls"), "__reduce__", None)
+        if (type(reduce) is not FunctionType or reduction_frame.f_code is not reduce.__code__
+                or not _installed(reduce, module, "BatchedCalls.__reduce__")):
+            return
+        batch = reduction_frame.f_locals.get("self")
+        pending = self.pending.get(id(batch))
+        if caller.f_locals.get("self") is not parallel or pending is None or pending[0]() is not batch:
+            return
+        _, index, storage, items_id, transport = pending
+        queue, watched, array_reducer = transport
+        fields = storage.__get__(batch)
+        items = fields.get("items")
+        if (type(items) is not list or id(items) != items_id or fields.get("_reducer_callback") is not callback
+                or not _same_batch_fields(fields, items, watched[3])
+                or _active_batch_table(reduction_frame.f_back, batch, queue, watched, array_reducer) is None):
+            return
+        # Check the temp-folder manager again at the point the callback has
+        # resolved its method and is about to pass the ID to it.
+        backend = getattr_static(parallel, "_backend", None)
+        workers = getattr_static(backend, "_workers", None)
+        if not _stock_batch_callback(parallel, batch, workers):
+            return
+        replacement = _ProjectionBatchItems(batch, storage, self, index, transport)
+        self.replacements.append(ref(replacement))
+        fields["items"] = replacement
+
+    def install_batch_observer(self, parallel):
+        base = _joblib_class("joblib.parallel", "Parallel")
+        if (type(parallel) is not base or type(base) is not type or base is not _joblib_class("joblib", "Parallel")
+                or type(base.__module__) is not str or base.__module__ != "joblib.parallel"
+                or type(base.__qualname__) is not str or base.__qualname__ != "Parallel"
+                or getattr_static(base, "_id", _UNKNOWN_TASK) is not _UNKNOWN_TASK
+                or getattr_static(base, "__getattribute__") is not object.__getattribute__
+                or getattr_static(base, "__setattr__") is not object.__setattr__
+                or type(vars(parallel).get("_id")) is not str
+                or getattr_static(parallel, "return_generator", None) is not False
+                or getattr_static(parallel, "return_ordered", None) is not True
+                or "_dispatch" in vars(parallel)
+                or not all(_installed_method(parallel, name, "joblib.parallel", "Parallel." + name)
+                           for name in ("_dispatch", "dispatch_one_batch", "_register_new_job"))):
+            return
+        observing_class = _observing_parallel_class(base)
+        if observing_class is None:
+            return
+        native = parallel._dispatch
+        reference = ref(self)
+
+        def dispatch(batch):
+            observer = reference()
+            if observer is not None and observer.owner is not None:
+                try:
+                    eligible = observer.record_batch(parallel, batch)
+                except Exception:
+                    eligible = False
+                observer.incomplete = True
+                if not eligible:
+                    observer.gap = True
+            return native(batch)
+
+        dispatch._snmf_observer = reference
+        self.base = base
+        self.observing_class = observing_class
+        self.hook = dispatch
+        vars(parallel)["_dispatch"] = dispatch
+
+    def jobs(self, jobs, parallel):
+        if self.observe:
+            # Joblib has already configured its backend when iteration starts.
+            inline = (type(parallel) is _joblib_class("joblib.parallel", "Parallel")
+                      and getattr_static(parallel, "_original_iterator", None) is self.submitted
+                      and getattr_static(parallel, "_iterating", None) is True
+                      and getattr_static(parallel, "_calling", False) is False)
+            if not inline:
+                try:
+                    self.install_batch_observer(parallel)
+                except Exception:
+                    pass
+            for job in jobs:
+                self.count += 1
+                if not inline and self.hook is None:
+                    self.incomplete = self.gap = True
+                yield job
+            return
+        wrapped = None
         for block, args, kwargs in jobs:
-            # Joblib can pickle several numerical blocks together. Preserve
-            # the shared callable reference and its usual pickle memoization.
-            if dispatched is None or dispatched.block is not block:
-                dispatched = _DispatchedBlock(block, self)
-            yield dispatched, args, kwargs
+            if wrapped is None or wrapped.block is not block:
+                wrapped = _DispatchedBlock(block, self)
+            yield wrapped, args, kwargs
 
 
 def _run_projection_jobs(parallel, jobs):
@@ -197,15 +881,54 @@ def _run_projection_jobs(parallel, jobs):
     if not scopes:
         return parallel(jobs)
     owner = _current_owner()
-    active = tuple(scope for scope in scopes if _includes_owner(scope._owner, owner) and not scope.incomplete)
+    entered = tuple(scope for scope in scopes if _includes_owner(scope._owner, owner))
+    active = tuple(scope for scope in entered if not scope.incomplete)
     if not active:
         return parallel(jobs)
-    dispatch = _Dispatch(owner)
+    observe = any(scope._observe_stock for scope in active)
+    dispatch = _Dispatch(owner, observe)
+    observed = False
     try:
-        return parallel(dispatch.jobs(jobs))
+        dispatch.submitted = dispatch.jobs(jobs, parallel)
+        results = parallel(dispatch.submitted)
+        if not observe or dispatch.marker is None:
+            return results
+        # A custom reducer on a different batch can return arbitrary tuples or
+        # a different number of results. Only unwrap this invocation's marker.
+        clean_count = 0
+        for index, result in enumerate(results):
+            if (type(result) is tuple and len(result) == 3 and type(result[0]) is bytes
+                    and result[0] == dispatch.marker):
+                _, results[index], clean = result
+                clean_count += clean is True
+        observed = (not dispatch.gap and all(dispatch.admitted)
+                    and 0 < clean_count == dispatch.count == len(results))
+        return results
     finally:
+        # A provider can retain a submitted callable after the operation. Its
+        # diagnostic state must stop owning the caller's asyncio task now.
+        dispatch.owner = None
+        for target in dispatch.replacements:
+            replacement = target()
+            if replacement is not None:
+                try:
+                    replacement.restore()
+                except TypeError:
+                    pass  # A provider can replace a retained batch's class.
+        dispatch.pending.clear()
+        if dispatch.observing_class is not None and type(parallel) is dispatch.observing_class:
+            object.__setattr__(parallel, "__class__", dispatch.base)
+        dispatch.observing_class = None
+        if dispatch.hook is not None:
+            if vars(parallel).get("_dispatch") is dispatch.hook:
+                del vars(parallel)["_dispatch"]
+            dispatch.hook = None
+        dispatch.submitted = None
         # Publish on the caller even if a later block fails. A feeder thread
         # cannot mutate a receipt after its invoking call has unwound.
         if dispatch.incomplete:
             for scope in active:
-                scope._incomplete = True
+                if observed and scope._observe_stock:
+                    scope._worker_observed = True
+                else:
+                    scope._incomplete = True

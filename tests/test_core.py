@@ -328,7 +328,7 @@ class ClassifierTests(CoreTestCase):
                 ])
                 reference = Pipeline(steps).fit(X, self.y)
                 model = self.model(solver="mu", screening=screening, weights="distance",
-                                   mu_projection="batch").fit(X, self.y)
+                                   mu_projection="batch", nmf_input_scaling="raw").fit(X, self.y)
                 expected_coordinates = reference.named_steps["knn"]._fit_X
                 np.testing.assert_array_equal(model.training_coordinates_, expected_coordinates)
                 np.testing.assert_array_equal(model.selected_components_, reference.named_steps["nmf"].components_)
@@ -351,7 +351,7 @@ class ClassifierTests(CoreTestCase):
                                n_neighbors=1).fit(training, labels)
             fitted_basis = model.decomposition_.components_.copy()
             fitted_coordinates = model.training_coordinates_.copy()
-            h = fitted_basis.astype(np.float64)
+            h = model.selected_components_.astype(np.float64)
             squared_norm = float((h @ h.T)[0, 0])
             self.assertTrue(np.isfinite(squared_norm) and squared_norm > 0)
             query = np.array([[0, 0, 0, 0], [1e-8, 2e-8, 0, 4e-8],
@@ -378,7 +378,7 @@ class ClassifierTests(CoreTestCase):
 
     def test_original_float32_cd_computations_preserved(self):
         X = self.X.astype(np.float32)
-        model = self.model().fit(X, self.y)
+        model = self.model(nmf_input_scaling="raw").fit(X, self.y)
         screened = model.selector_.transform(X)
         self.assertEqual(screened.dtype, np.float32)
         self.assertEqual(model.training_coordinates_.dtype, np.float32)

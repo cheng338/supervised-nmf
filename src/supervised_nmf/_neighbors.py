@@ -16,7 +16,7 @@ from importlib.machinery import ModuleSpec, SourceFileLoader
 from inspect import getattr_static
 from numbers import Integral, Real
 from pathlib import Path
-from types import BuiltinFunctionType, CodeType, FunctionType, GetSetDescriptorType
+from types import BuiltinFunctionType, CodeType, FunctionType, GetSetDescriptorType, ModuleType
 
 import numpy as np
 from sklearn.neighbors import KNeighborsClassifier, KDTree, BallTree, _classification
@@ -70,6 +70,7 @@ _FULL_MEMBERSHIP_TREES = {
 # Inspect only native configuration and class dictionaries: do not resolve a
 # backend by calling get_active_backend(), a factory, or a user descriptor.
 from joblib import __version__ as _JOBLIB_CALLBACK_VERSION
+from joblib import _parallel_backends as _callback_backends
 from joblib import parallel as _callback_parallel
 from sklearn.neighbors import _base as _callback_neighbors_base
 from sklearn.utils import parallel as _tree_parallel
@@ -719,31 +720,103 @@ def _native_query_bindings(state, shared_state, *, unused_method=None):
             and _unchanged_query_bindings(slots, functions))
 
 
-def _stock_task_reducers(classes, dtypes):
-    """Check both Loky's task serializer and the stdlib serializer used on small arrays."""
-    from joblib.externals.loky.backend import reduction
+def _queue_dumps(queues, queue):
+    """Read the serializer through the feeder selected by the process executor."""
+    executor = vars(_callback_backends).get("process_executor")
+    safe_queue = vars(executor).get("_SafeQueue") if type(executor) is ModuleType else None
+    if type(safe_queue) is not type or type(queues) is not ModuleType:
+        return None
+    base = safe_queue.__base__
+    if base is not vars(queues).get("Queue"):
+        return None
+    feeder = vars(base).get("_feed")
+    if type(feeder) is not staticmethod:
+        return None
+    feed = feeder.__func__
+    if type(feed) is not FunctionType or feed.__globals__ is not vars(queues):
+        return None
+    if queue is not None:
+        if type(queue) is not safe_queue:
+            return None
+        thread = vars(queue).get("_thread")
+        if thread is not None:
+            # Loky captures the reducer dict when it starts the feeder. A
+            # later replacement on the queue does not change the live thread.
+            args = getattr_static(thread, "_args", None)
+            if (getattr_static(thread, "_target", None) is not feed
+                    or type(args) is not tuple or len(args) != 9
+                    or args[5] is not vars(queue).get("_reducers")):
+                return None
+    return feed.__globals__.get("dumps")
 
+
+def _stock_task_reducers(classes, dtypes, *, queue=None):
+    """Check both Loky's task serializer and the stdlib serializer used on small arrays."""
+    # A warm queue already holds its serializer. Missing inspection metadata
+    # can prevent warning observation even when the queue can still run jobs.
+    backend = sys.modules.get("joblib.externals.loky.backend")
+    reduction = sys.modules.get("joblib.externals.loky.backend.reduction")
+    if (type(backend) is not ModuleType or type(reduction) is not ModuleType
+            or vars(backend).get("reduction") is not reduction):
+        return False
     module = vars(reduction)
-    tables = [copyreg.dispatch_table, module.get("_dispatch_table")]
+    queues = sys.modules.get("joblib.externals.loky.backend.queues")
+    dumps = _queue_dumps(queues, queue)
+    if type(dumps) is not FunctionType or module.get("dumps") is not dumps or dumps.__globals__ is not module:
+        return False
+    dump = module.get("dump")
+    if type(dump) is not FunctionType or dump.__globals__ is not module or type(copyreg) is not ModuleType:
+        return False
+    tables = [vars(copyreg).get("dispatch_table"), module.get("_dispatch_table")]
     pickler = module.get("_LokyPickler")
-    if type(pickler) is not type or module.get("_loky_pickler_name") != "cloudpickle":
+    name = module.get("_loky_pickler_name")
+    if type(pickler) is not type or type(name) is not str or name != "cloudpickle":
         return False
     parent = pickler.__base__
-    source = sys.modules.get(parent.__module__)
-    if (source is None or parent.__module__ not in ("cloudpickle.cloudpickle", "joblib.externals.cloudpickle.cloudpickle")
-            or parent is not vars(source).get("Pickler") or parent.__base__ is not pickle.Pickler):
+    if len(pickler.__bases__) != 1 or type(parent) is not type or parent.__base__ is not pickle.Pickler:
         return False
-    table = vars(parent).get("dispatch_table")
-    if type(table) is not ChainMap or type(table.maps) is not list:
+    # Loky's constructor copies the table visible on its instance and then
+    # merges its own module's reducers. Only inspect that verified layout.
+    concrete = vars(pickler)
+    init = concrete.get("__init__")
+    if ("dispatch_table" in concrete or concrete.get("_loky_pickler_cls") is not parent
+            or type(init) is not FunctionType or init.__globals__ is not module):
         return False
-    tables.extend(table.maps)
-    classes = {*classes, np.ndarray, *(type(dt) for dt in dtypes)}
+    namespace = vars(parent)
+    origin = namespace.get("__module__")
+    if type(origin) is not str or origin not in ("cloudpickle.cloudpickle", "joblib.externals.cloudpickle.cloudpickle"):
+        return False
+    source = sys.modules.get(origin)
+    dump = namespace.get("dump")
+    if (type(source) is not ModuleType or vars(source).get("Pickler") is not parent
+            or type(dump) is not FunctionType or dump.__globals__ is not vars(source)):
+        return False
+    table = namespace.get("dispatch_table")
+    maps = vars(table).get("maps") if type(table) is ChainMap else None
+    if type(maps) is not list:
+        return False
+    tables.extend(maps)
+    classes = (*classes, np.ndarray, *(type(dt) for dt in dtypes))
     by_value = vars(source).get("_PICKLE_BY_VALUE_MODULES")
-    if (type(by_value) is not set or any(type(name) is not str for name in by_value)
-            or any(cls.__module__ == name or cls.__module__.startswith(name + ".")
-                   for cls in classes for name in by_value)):
+    if type(by_value) is not set or any(type(name) is not str for name in by_value):
         return False
-    return all(type(table) is dict and all(cls not in table for cls in classes) for table in tables)
+    if by_value:
+        for cls in classes:
+            origin = cls.__module__
+            if type(origin) is not str or any(origin == name or origin.startswith(name + ".") for name in by_value):
+                return False
+    watched_ids = {id(cls) for cls in classes}
+    for table in tables:
+        if type(table) is not dict:
+            return False
+        # A keyed lookup can call an unrelated reducer key's equality method
+        # on a hash collision. Inspect identities and decline unfamiliar keys.
+        for key in tuple(table):
+            kind = type(key)
+            if (id(key) in watched_ids
+                    or kind is not type and kind is not ABCMeta and kind is not FunctionType):
+                return False
+    return True
 
 
 def _process_tree_storage(tree, method, count_type, query_dtype):

@@ -30,6 +30,7 @@ from sklearn.utils.validation import _generate_get_feature_names_out, check_cons
 from .decomposition import FeatureSPA, _SPA_FIT
 from ._concurrency import _guard_warning_state, shared_state_guard, warning_state_guard
 from ._feature_names import _check_input_features
+from ._input_units import convert_units, original_error, training_mean
 from ._knn_coverage import _observe, run_knn_query
 from ._knn_execution import call_nmf_knn_head, check_knn_query, knn_may_set_native_limits
 from ._labels import _label_values, _validate_class_label, _validate_class_labels
@@ -43,7 +44,7 @@ from ._projection import (
 from ._calibration_pipeline_coverage import (
     declared_training_transform, observe_subclass_training_transform, record_training_transform,
 )
-from ._projection_coverage import _current_owner, _UNKNOWN_TASK, projection_warning_coverage
+from ._projection_coverage import _current_owner, _UNKNOWN_TASK, _projection_warning_coverage
 from ._residual import reconstruction_error
 from ._set_output import _OutputOwnership
 from .screening import BinaryScreening, _binary_data, _clear_fitted_attributes, _nonnegative_array
@@ -51,6 +52,7 @@ from .screening import BinaryScreening, _binary_data, _clear_fitted_attributes, 
 
 _projection_record = ContextVar("supervised_nmf_projection_record", default=None)
 _NO_COMPLETED_PROJECTION = object()
+_NMF_UNIT_FIELDS = frozenset(("nmf_input_scaling", "nmf_input_scaling_", "nmf_input_scale_"))
 _PUBLIC_PROJECTION_FIELDS = frozenset((
     "last_transform_converged_", "last_transform_warnings_", "last_transform_seconds_", "last_transform_error_",
 ))
@@ -1017,18 +1019,34 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
     unscreened representation independently using training data.
     Coordinate descent uses sklearn NMF with NNDSVDa initialization and Frobenius
     loss, matching the original scripts. Multiplicative updates use the same
-    initialization and loss with sklearn's MU solver. Raw nonnegative feature
-    values and Euclidean KNN coordinates are not automatically scaled.
+    initialization and loss with sklearn's MU solver. New CD/MU fits default
+    to ``nmf_input_scaling='training_mean'``. Fitting learns one mean from all
+    entries of the screened training matrix, then fitting and projection divide
+    their screened inputs by this mean. A common positive change in input units
+    gives the same dimensionless solver inputs in exact arithmetic when the
+    screen selects the same columns. All heads use the resulting coordinates.
+    The classifier reports its basis and errors in the original feature units.
+    Its nested sklearn ``decomposition_`` uses the fitted solver units, including
+    its components, reconstruction error and direct transform/inverse transform.
+    Set ``nmf_input_scaling='raw'`` for the earlier input convention. SPA uses
+    raw units with either setting.
     A fixed ``random_state`` does not guarantee identical CD/MU factors or
     predictions across numerical-library builds, backends or thread settings.
-    For CD/MU, accepted float32 factorization inputs remain float32. Using float64
+    CD/MU keep float32 for ordinary float32 training data. Their unit conversion
+    uses float64 for a scale outside the normal float32 range and retries in
+    float64 if conversion overflows or rounds a positive value to zero or a
+    subnormal float32 value. Subnormal float64 results are checked against a
+    reference computed in normal float64 units. A discrepancy above eight
+    times float64 machine epsilon relative to the reference raises
+    ``FloatingPointError``. This check covers the training mean, converted
+    solver inputs, restored classifier basis and reconstruction errors. Using float64
     for both training and prediction can improve agreement at additional cost, without
     guaranteeing identical results or better classification accuracy.
     When query and fitted-basis dtypes differ, projection uses float64 without
     narrowing either array. A temporary estimator holds any widened basis;
     the fitted basis and training coordinates retain their original values and
-    dtypes. Matching dtypes retain their output dtype; CD and batch MU keep
-    their existing calculation. Mixed-dtype
+    dtypes. Matching dtypes retain their output dtype when the unit conversion
+    fits that precision. Mixed-dtype
     coordinates can differ from those obtained by explicitly downcasting a query.
 
     ``classifier='knn'`` retains the original final classifier.
@@ -1194,7 +1212,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
     def __init__(self, n_components=2, *, solver="spa", screening="absolute", percentile=10.0,
                  score_threshold=2.0, n_neighbors=5, weights="uniform", max_iter=20000,
                  tol=1e-4, random_state=None, training_coordinates="auto",
-                 mu_projection="auto",
+                 mu_projection="auto", nmf_input_scaling="training_mean",
                  classifier="knn", knn_normalization="none", knn_n_jobs=1,
                  logistic_C=1.0, logistic_max_iter=1000,
                  logistic_tol=1e-4, logistic_class_weight=None,
@@ -1217,6 +1235,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         self.random_state = random_state
         self.training_coordinates = training_coordinates
         self.mu_projection = mu_projection
+        self.nmf_input_scaling = nmf_input_scaling
         self.classifier = classifier
         self.knn_normalization = knn_normalization
         self.knn_n_jobs = knn_n_jobs
@@ -1288,6 +1307,12 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         # that setting on clone/refit and leave any edited fitted head intact.
         if isinstance(state, dict) and "knn_n_jobs" not in state:
             state = {**state, "knn_n_jobs": None}
+        # States written before the unit policy fitted every CD/MU in raw
+        # units. Preserve both that fit and the historical choice on refit.
+        if isinstance(state, dict) and _NMF_UNIT_FIELDS.isdisjoint(state):
+            state = {**state, "nmf_input_scaling": "raw"}
+            if "classifier_" in state:
+                state.update(nmf_input_scaling_="raw", nmf_input_scale_=1.0)
         super().__setstate__(state)
 
     def _fit_with_screening(self, X, y, selector):
@@ -1322,6 +1347,12 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         projection_counts = getattr(projection_settings, "counts", None)
         if self.solver not in {"cd", "spa", "mu"}:
             raise ValueError("solver must be 'cd', 'spa', or 'mu'.")
+        option = self.nmf_input_scaling
+        input_scaling = str.__str__(option) if isinstance(option, str) else None
+        if input_scaling not in {"raw", "training_mean"}:
+            raise ValueError("nmf_input_scaling must be 'raw' or 'training_mean'.")
+        if self.solver == "spa":
+            input_scaling = "raw"
         if not isinstance(self.mu_projection, str) or self.mu_projection not in {"auto", "batch", "rowwise"}:
             raise ValueError("mu_projection must be 'auto', 'batch', or 'rowwise'.")
         if self.mu_projection == "rowwise" and self.solver != "mu":
@@ -1445,6 +1476,10 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         # The head is fitted and queried on positional component coordinates.
         decomposition.set_output(transform="default")
         stage = time.perf_counter()
+        input_scale = 1.0
+        if input_scaling == "training_mean":
+            input_scale = training_mean(X_selected)
+            X_selected = convert_units(X_selected, input_scale)
         if self.solver == "spa":
             # Calling fit_transform here would already project training data.
             # Fit only the anchors/basis, then project once in the stage below.
@@ -1461,7 +1496,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
 
             def project_training():
                 nonlocal training_coverage
-                scope = projection_warning_coverage() if type(decomposition) is FeatureSPA else nullcontext()
+                scope = _projection_warning_coverage() if type(decomposition) is FeatureSPA else nullcontext()
                 with scope as training_coverage:
                     return _project_coordinates(projection_transform, decomposition, X_selected,
                                                 projection_counts or None)
@@ -1500,8 +1535,11 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
             _, classifier_warnings = _record_warnings(lambda: classifier.fit(W, y))
             classifier_n_iter = int(classifier.n_iter_)
         classifier_seconds = time.perf_counter() - stage
+        selected_basis = decomposition.components_
+        if input_scaling == "training_mean":
+            selected_basis = convert_units(selected_basis, input_scale, restore=True)
         components = np.zeros((self.n_components, X.shape[1]), dtype=np.float64)
-        components[:, selected_features] = decomposition.components_
+        components[:, selected_features] = selected_basis
         self.n_features_in_ = X.shape[1]
         self.n_samples_seen_ = X.shape[0]
         self.classes_ = classes
@@ -1517,12 +1555,15 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                 self.selector_ = copy(selector)
             self.selector_.feature_names_in_ = self.feature_names_in_.copy()
         self.decomposition_ = decomposition
+        self.nmf_input_scaling_ = input_scaling
+        self.nmf_input_scale_ = input_scale
         self.classifier_ = classifier
         self.knn_n_jobs_ = knn_n_jobs if self.classifier == "knn" else None
         self.knn_normalization_ = self.knn_normalization if self.classifier == "knn" else None
         self.selected_features_ = selected_features
         self.n_features_selected_ = selected_features.size
-        self.selected_components_ = decomposition.components_.copy()
+        self.selected_components_ = (selected_basis.copy() if selected_basis is decomposition.components_
+                                     else selected_basis)
         self.components_ = components
         self.n_components_ = int(self.n_components)
         self.n_iter_ = decomposition.n_iter_
@@ -1530,13 +1571,16 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         self.reconstruction_err_ = (reconstruction_error(X_selected, W, decomposition.components_)
                                     if training_coordinates_mode == "transform"
                                     else decomposition.reconstruction_err_)
+        if input_scaling == "training_mean":
+            self.factorization_reconstruction_err_ = original_error(self.factorization_reconstruction_err_, input_scale)
+            self.reconstruction_err_ = original_error(self.reconstruction_err_, input_scale)
         self.classifier_convergence_warnings_ = classifier_warnings
         self.classifier_converged_ = not classifier_warnings
         self.classifier_n_iter_ = classifier_n_iter
         self.factorization_convergence_warnings_ = fitting_warnings
         self.factorization_converged_ = not fitting_warnings
         if training_coverage is not None:
-            receipt = "incomplete" if training_coverage.incomplete else "no_handoff_observed"
+            receipt = training_coverage.state
             field = "training_projection_worker_warning_coverage_"
             if type(self) is not NMFClassifier:
                 # A subclass can publish its own diagnostic after super().fit.
@@ -1635,16 +1679,28 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                 )
             self._validate_fitted_labels()
             X_selected = X[:, self.selected_features_]
+            basis = None
             if type(decomposition) is NMF and "transform" not in vars(decomposition):
-                basis = decomposition.components_
-                if (type(basis) in (np.ndarray, np.memmap)
-                        and basis.dtype in (np.float32, np.float64)
-                        and X_selected.dtype != basis.dtype):
-                    # Widening preserves stored values, including positive queries
-                    # outside float32's range. Never downcast or refit the basis.
-                    X_selected = X_selected.astype(np.float64, copy=False)
-                    if basis.dtype != np.float64:
-                        decomposition.components_ = basis.astype(np.float64)
+                fitted = decomposition.components_
+                if type(fitted) in (np.ndarray, np.memmap) and fitted.dtype in (np.float32, np.float64):
+                    basis = fitted
+                    if basis.dtype == np.float64 and X_selected.dtype != basis.dtype:
+                        X_selected = X_selected.astype(np.float64)
+            state = vars(self)
+            has_fitted_policy = type(state) is dict and "nmf_input_scaling_" in state
+            if has_fitted_policy or not _NMF_UNIT_FIELDS.isdisjoint(state):
+                input_scaling = self.nmf_input_scaling_
+            else:
+                # Only the historical layout with all three unit fields absent used raw units implicitly.
+                input_scaling = "raw"
+            if input_scaling == "training_mean":
+                X_selected = convert_units(X_selected, self.nmf_input_scale_)
+            elif input_scaling != "raw":
+                raise ValueError("The fitted nmf_input_scaling_ must be 'raw' or 'training_mean'.")
+            if basis is not None and X_selected.dtype == np.float64 and basis.dtype == np.float32:
+                # Mixed inputs and a unit conversion beyond float32's range
+                # widen the operation-local basis, leaving fitted arrays intact.
+                decomposition.components_ = basis.astype(np.float64)
             projection_transform = (transform_mu_rowwise
                                     if self.mu_projection_ == "rowwise"
                                     else transform_mu)

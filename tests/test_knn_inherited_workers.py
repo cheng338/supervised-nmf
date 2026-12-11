@@ -206,6 +206,25 @@ def test_invalid_knn_worker_count_rejected_at_fit(width):
         NMFClassifier(knn_n_jobs=width).fit(X, y)
 
 
+@pytest.mark.parametrize("head", ["logistic", "linear_svm"])
+def test_knn_worker_count_is_validated_when_refitting_with_knn(head):
+    X, y = samples()
+    model = NMFClassifier(classifier=head, screening="none", random_state=9)
+    control = clone(model).fit(X[8:], y[8:])
+    expected = control.predict(X[:8])
+
+    model.set_params(knn_n_jobs="x").fit(X[8:], y[8:])
+    assert model.knn_n_jobs_ is None
+    np.testing.assert_array_equal(model.predict(X[:8]), expected)
+
+    model.set_params(classifier="knn")
+    np.testing.assert_array_equal(model.predict(X[:8]), expected)
+    with pytest.raises(ValueError, match="knn_n_jobs"):
+        model.fit(X[8:], y[8:])
+    model.set_params(knn_n_jobs=1).fit(X[8:], y[8:])
+    assert model.classifier_.n_jobs == 1
+
+
 def test_knn_worker_index_contract():
     class MisleadingInt(int):
         def __int__(self):

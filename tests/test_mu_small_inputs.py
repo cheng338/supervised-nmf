@@ -38,7 +38,7 @@ def fixed_basis_model(basis, *, head="knn"):
     training = (coordinates @ training_basis).astype(basis.dtype)
     labels = (coordinates[:, 0] > np.median(coordinates[:, 0])).astype(int)
     model = NMFClassifier(
-        solver="mu", screening="none", classifier=head, n_components=rank,
+        solver="mu", screening="none", classifier=head, n_components=rank, nmf_input_scaling="raw",
         n_neighbors=1, weights="uniform", max_iter=2000, tol=1e-4,
         random_state=10, projection_native_threads=1,
     ).fit(training, labels)
@@ -166,7 +166,7 @@ def test_explicit_training_projection_uses_the_corrected_map(dtype, monkeypatch)
         return np.ones((len(values), 1), dtype=values.dtype)
 
     monkeypatch.setattr(NMF, "fit_transform", controlled_basis)
-    model = NMFClassifier(solver="mu", screening="none", n_components=1,
+    model = NMFClassifier(solver="mu", screening="none", n_components=1, nmf_input_scaling="raw",
                           n_neighbors=1, training_coordinates="transform")
     with warnings.catch_warnings():
         warnings.simplefilter("error")

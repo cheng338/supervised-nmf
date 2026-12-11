@@ -79,7 +79,7 @@ def capture_transform(operation):
 
 def assert_delegates_like_sklearn(monkeypatch, model, query):
     """Use the independently called fitted sklearn estimator as the fallback reference."""
-    selected = query[:, model.selected_features_]
+    selected = query[:, model.selected_features_] / model.nmf_input_scale_
     reference = deepcopy(model.decomposition_)
     expected, expected_error, expected_warnings = capture_transform(
         lambda: reference.transform(selected))

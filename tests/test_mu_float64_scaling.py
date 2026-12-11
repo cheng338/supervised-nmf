@@ -303,7 +303,7 @@ def test_explicit_training_projection_uses_scaled_coordinates_before_head_fit(mo
     monkeypatch.setattr(mu, "_project_log_mu", forbid_log)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        model = NMFClassifier(solver="mu", screening="none", n_components=2,
+        model = NMFClassifier(solver="mu", screening="none", n_components=2, nmf_input_scaling="raw",
                               n_neighbors=1, training_coordinates="transform",
                               projection_native_threads=1).fit(training, labels)
         actual = model.transform(query)

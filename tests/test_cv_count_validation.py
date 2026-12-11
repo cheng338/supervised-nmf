@@ -1,5 +1,7 @@
 """Public calibration APIs distinguish the fold count from explicit splits."""
 
+from importlib import reload
+
 import numpy as np
 import pytest
 from sklearn.decomposition import PCA
@@ -14,7 +16,7 @@ from supervised_nmf.validation import build_cv_folds
 
 
 APIS = [build_cv_folds, calibration_search, calibration_knn_grid, calibration_rank_search]
-COUNT_GUIDANCE = r"cv must be an integer fold count.*cv=k and folds=pairs or folds=splitter\.split"
+COUNT_GUIDANCE = r"cv must be an integer fold count.*pass folds=pairs or folds=splitter\.split"
 
 
 @pytest.fixture
@@ -23,17 +25,18 @@ def data():
     return X, np.arange(len(X)) % 2
 
 
-def run_folds(api, X, y, destination, *, cv, folds=None):
+def run_folds(api, X, y, destination, **split_options):
     if api is build_cv_folds:
-        return api(X, y, cv=cv, folds=folds)
+        return api(X, y, **split_options)
     model = Pipeline([
         ("pca", PCA(svd_solver="full", random_state=5)),
         ("knn", KNeighborsClassifier(n_neighbors=1, n_jobs=1)),
     ])
     grid = {"pca__n_components": [1]}
-    options = dict(cv=cv, folds=folds, threads=1)
+    options = dict(threads=1, **split_options)
     if api is calibration_search:
-        report = api(model, grid, X, y, refit=False, **options).report
+        report = api(model, grid, X, y, refit=False, checkpoint_path=destination / "cv.json",
+                     **options).report
         identity = report["identity"]
     else:
         if api is calibration_rank_search:
@@ -41,7 +44,14 @@ def run_folds(api, X, y, destination, *, cv, folds=None):
         report = api(model, grid, X, y, checkpoint_dir=destination, **options)
         identity = report["identity"]["calibration"]
     assert report["candidates"][0]["valid"]
+    assert identity["cv"] == len(identity["folds"])
     return identity["folds"]
+
+
+def assert_partition(actual, expected):
+    for (train, valid), (expected_train, expected_valid) in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(train, expected_train)
+        np.testing.assert_array_equal(valid, expected_valid)
 
 
 @pytest.mark.parametrize("api", APIS)
@@ -52,9 +62,37 @@ def test_integer_count_preserves_explicit_partition(api, cv, materialize, data, 
     expected = list(splitter.split(X, y))
     folds = expected if materialize else splitter.split(X, y)
     actual = run_folds(api, X, y, tmp_path / "search", cv=cv, folds=folds)
-    for (train, valid), (expected_train, expected_valid) in zip(actual, expected, strict=True):
-        np.testing.assert_array_equal(train, expected_train)
-        np.testing.assert_array_equal(valid, expected_valid)
+    assert_partition(actual, expected)
+
+
+@pytest.mark.parametrize("api", APIS)
+def test_omitted_count_uses_custom_partition_and_matches_explicit_checkpoint(api, data, tmp_path):
+    X, y = data
+    X, y = X[:6], y[:6]  # Three observations per class support three screened folds.
+    splitter = StratifiedKFold(3, shuffle=True, random_state=31)
+    expected = list(splitter.split(X, y))
+    destination = tmp_path / "search"
+    explicit = run_folds(api, X, y, destination, cv=3, folds=expected)
+    inferred = run_folds(api, X, y, destination, folds=splitter.split(X, y))
+    assert_partition(explicit, expected)
+    assert_partition(inferred, expected)
+
+
+@pytest.mark.parametrize("api", APIS)
+def test_omitted_count_generates_five_folds(api, data, tmp_path):
+    X, y = data
+    expected = StratifiedKFold(5, shuffle=True, random_state=0).split(X, y)
+    assert_partition(run_folds(api, X, y, tmp_path / "search"), expected)
+
+
+def test_imported_fold_builder_keeps_omitted_count_after_validation_reload(data):
+    from supervised_nmf import validation
+
+    X, y = data
+    reload(validation)
+    expected = list(StratifiedKFold(3).split(X, y))
+    assert_partition(build_cv_folds(X, y, folds=iter(expected)), expected)
+    assert len(build_cv_folds(X, y)) == 5
 
 
 @pytest.mark.parametrize("api", APIS)
@@ -69,7 +107,7 @@ def test_cv_rejects_splitter_and_pairs_with_custom_fold_guidance(api, data, tmp_
 @pytest.mark.filterwarnings("error")
 @pytest.mark.parametrize("api", APIS)
 @pytest.mark.parametrize("cv", [
-    True, np.bool_(True), 2.0,
+    None, True, np.bool_(True), 2.0,
     pytest.param(np.timedelta64(2, "ns"), id="timedelta-ns"),
     pytest.param(np.timedelta64(2, "D"), id="timedelta-days"),
     pytest.param(np.timedelta64("NaT", "ns"), id="timedelta-nat"),
@@ -90,8 +128,22 @@ def test_invalid_count_class_support_and_split_length_are_distinct(api, data, tm
                if api is calibration_knn_grid else "Every class must have at least cv samples")
     with pytest.raises(ValueError, match=f"^{support}\\.$"):
         run_folds(api, X, np.arange(len(y)) < 2, destination, cv=3)
-    with pytest.raises(ValueError, match="Explicit folds must contain exactly cv splits"):
-        run_folds(api, X, y, destination, cv=3, folds=StratifiedKFold(2).split(X, y))
+    for cv in (3, 5):
+        with pytest.raises(ValueError, match="Explicit folds must contain exactly cv splits"):
+            run_folds(api, X, y, destination, cv=cv, folds=StratifiedKFold(2).split(X, y))
+    with pytest.raises(ValueError, match=COUNT_GUIDANCE):
+        run_folds(api, X, y, destination, cv=None, folds=StratifiedKFold(2).split(X, y))
+
+
+@pytest.mark.parametrize("api", APIS)
+def test_omitted_count_rejects_too_few_splits_and_incomplete_partitions(api, data, tmp_path):
+    X, y = data
+    pairs = list(StratifiedKFold(3).split(X, y))
+    for length in (0, 1):
+        with pytest.raises(ValueError, match=r">= 2|at least (two|2)"):
+            run_folds(api, X, y, tmp_path / "search", folds=iter(pairs[:length]))
+    with pytest.raises(ValueError, match="Validation folds must partition the rows exactly once"):
+        run_folds(api, X, y, tmp_path / "search", folds=pairs[:2])
 
 
 @pytest.mark.parametrize("api", APIS)

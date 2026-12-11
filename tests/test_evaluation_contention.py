@@ -114,7 +114,8 @@ def test_evaluation_metric_and_cv_splitter_cannot_cross_warning_scopes(data, mon
 @pytest.mark.skipif(getattr(sys.flags, "context_aware_warnings", False),
                     reason="Requires process-wide sklearn warning capture")
 @pytest.mark.parametrize("splitter_type", [GroupKFold, StratifiedKFold])
-def test_supplied_splitter_can_retry_same_iterator_after_contention(data, splitter_type):
+@pytest.mark.parametrize("count", [{}, {"cv": 3}], ids=["inferred", "explicit"])
+def test_supplied_splitter_can_retry_same_iterator_after_contention(data, splitter_type, count):
     X, y = data
     groups = np.repeat(np.arange(6), 2) if splitter_type is GroupKFold else None
     splitter = splitter_type(n_splits=3)
@@ -128,8 +129,8 @@ def test_supplied_splitter_can_retry_same_iterator_after_contention(data, splitt
         with warning_state_guard(), warnings.catch_warnings(record=True):
             warnings.simplefilter("ignore", UserWarning)
             with pytest.raises(ConcurrentOperationError):
-                _in_worker(build_cv_folds, X, y, cv=3, groups=groups, folds=pending)
-        actual = build_cv_folds(X, y, cv=3, groups=groups, folds=pending)
+                _in_worker(build_cv_folds, X, y, groups=groups, folds=pending, **count)
+        actual = build_cv_folds(X, y, groups=groups, folds=pending, **count)
         assert warnings.filters is filters and warnings.filters == entries
         sentinel = UserWarning("after fold retry")
         warnings.warn(sentinel, stacklevel=1)
@@ -143,7 +144,8 @@ def test_supplied_splitter_can_retry_same_iterator_after_contention(data, splitt
 @pytest.mark.skipif(getattr(sys.flags, "context_aware_warnings", False),
                     reason="Requires process-wide sklearn warning capture")
 @pytest.mark.parametrize("container", [list, tuple])
-def test_materialized_folds_can_overlap_but_subclass_hooks_are_guarded(data, container):
+@pytest.mark.parametrize("count", [{}, {"cv": 3}], ids=["inferred", "explicit"])
+def test_materialized_folds_can_overlap_but_subclass_hooks_are_guarded(data, container, count):
     X, y = data
     pairs = container(StratifiedKFold(n_splits=3).split(X, y))
     calls = []
@@ -164,11 +166,11 @@ def test_materialized_folds_can_overlap_but_subclass_hooks_are_guarded(data, con
 
     custom = CustomFolds(pairs)
     with warning_state_guard():
-        assert len(_in_worker(build_cv_folds, X, y, cv=3, folds=pairs)) == 3
+        assert len(_in_worker(build_cv_folds, X, y, folds=pairs, **count)) == 3
         with pytest.raises(ConcurrentOperationError):
-            _in_worker(build_cv_folds, X, y, cv=3, folds=custom)
+            _in_worker(build_cv_folds, X, y, folds=custom, **count)
         assert calls == []
-    assert len(build_cv_folds(X, y, cv=3, folds=custom)) == 3
+    assert len(build_cv_folds(X, y, folds=custom, **count)) == 3
     assert "iter" in calls
 
 

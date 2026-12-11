@@ -105,7 +105,7 @@ def test_solver_aware_policy_resolution_preserves_explicit_choices(data, fitted,
     np.testing.assert_array_equal(model.predict_proba(q), control.predict_proba(q))
     if solver == "mu":
         operation = transform_mu_rowwise if resolved == "rowwise" else transform_mu
-        selected = q[:, model.selected_features_]
+        selected = q[:, model.selected_features_] / model.nmf_input_scale_
         np.testing.assert_array_equal(model.transform(q), operation(deepcopy(model.decomposition_), selected))
 
 

@@ -1,6 +1,7 @@
 """Report a real worker warning's coverage on successful and failing projections."""
 
 import os
+from contextlib import contextmanager
 from unittest.mock import patch
 import warnings
 
@@ -10,10 +11,21 @@ from sklearn.decomposition import NMF
 from sklearn.exceptions import ConvergenceWarning
 
 from supervised_nmf import FeatureSPA, NMFClassifier, projection_warning_coverage
+from supervised_nmf import _projection
 from supervised_nmf.evaluation import evaluate_classifier
 
 
 _SAMPLES = np.array([[1., .1, .3], [.2, 1., .6], [.8, .3, .4], [.4, .8, .5]])
+
+
+@contextmanager
+def unobserved_projection_blocks():
+    """Run the same numerical jobs through a custom worker callable."""
+    def custom_block(*args, **kwargs):
+        return _projection._QR_STANDARD_BLOCK(*args, **kwargs)
+
+    with patch.object(_projection, "_project_block", custom_block):
+        yield
 
 
 def _warning_solver(directory):

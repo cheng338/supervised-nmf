@@ -318,8 +318,9 @@ def _recorded_support_bounds(identity, sizes, counts):
 
 
 _LOGISTIC = "sklearn.linear_model._logistic.LogisticRegression"
-# These releases share the checked solver iteration, warning and storage rules.
-_AUDITED_SOLVER_VERSIONS = ("1.9.0", "1.9.1")
+# Stock CD/MU stopping, liblinear caps and L-BFGS warning formatting were
+# checked on these versions. 1.10 adds an unclipped callback stop to L-BFGS.
+_AUDITED_SOLVER_VERSIONS = ("1.9.0", "1.9.1", "1.10.0")
 _NMF_CLASSIFIER = "supervised_nmf.classifier.NMFClassifier"
 _MU_CAP_ROWS = "last_transform_mu_rowwise_capped_rows"
 _MU_QUERY_ROWS = "last_transform_mu_rowwise_query_rows"
@@ -367,7 +368,7 @@ def _plain_setting(node):
     return kind in ("none", "bool", "int", "float", "str")
 
 
-def _stock_settings(estimator, declaration, display, folds=()):
+def _stock_settings(estimator, declaration, display, folds=(), sklearn_version=None):
     if estimator["kind"] != "estimator" or estimator["implementation"]["type"] not in (_NMF_CLASSIFIER, _LOGISTIC):
         return None
     base = _string_items(estimator["parameters"])
@@ -387,7 +388,7 @@ def _stock_settings(estimator, declaration, display, folds=()):
             value = _bind_numpy_cap(value, display.get(name))
         effective[name] = value
     if (folds and estimator["implementation"]["type"] == _LOGISTIC
-            and _text_choice(effective["solver"], ("lbfgs",)) == "lbfgs"
+            and _uses_lbfgs(effective, sklearn_version)
             and (_ordinary_numpy_float(effective["max_iter"]) or _numpy_integer(effective["max_iter"]))):
         # A callback can run another optimizer. Its warning is a witness for
         # this candidate's cap only if the printed cap matches its byte digest.
@@ -571,10 +572,9 @@ def _nmf_solver_warning(message, solver, head, iterations, settings):
     return False
 
 
-def _positive_nmf_tolerance(node):
-    # A completed stock fit already required a finite, nonnegative Real.
+def _nonzero_real(node):
     # Exclude both signs of zero for reversible scalar storage. Long-double
-    # padding can vary by platform and does not establish a positive value.
+    # padding can vary by platform and does not establish a nonzero value.
     kind = node["kind"]
     if kind == "numpy_scalar":
         dtype = node["dtype"]
@@ -609,7 +609,7 @@ def _check_nmf_iterations(settings, solver, head, diagnostics, plain, sklearn_ve
         if n_iter < 1:
             raise ValueError("A completed NMF factorization requires at least one iteration.")
         at_cap = _at_iteration_cap(settings["max_iter"], n_iter)
-        positive_tol = _positive_nmf_tolerance(settings["tol"])
+        positive_tol = _nonzero_real(settings["tol"])
         if solver == "mu" and at_cap is False and (positive_tol is False or n_iter % 10):
             # MU checks the stopping criterion every ten iterations at positive
             # tolerance. At zero tolerance it runs to the cap.
@@ -830,7 +830,21 @@ def _check_nmf_convergence(fold, version, settings, plain, sklearn_version, deci
         raise ValueError("Fold status disagrees with the NMF convergence diagnostics.")
 
 
-def _check_lbfgs_fit(fold, settings):
+def _uses_lbfgs(settings, sklearn_version):
+    solver = _text_choice(settings["solver"], ("lbfgs", "auto"))
+    if solver == "lbfgs":
+        return True
+    if sklearn_version != "1.10.0" or solver != "auto":
+        return False
+    # 1.10 selects L-BFGS for zero effective l1_ratio, including the two
+    # forms of unpenalized regression. Other auto choices use Newton solvers.
+    return (_nonzero_real(settings["l1_ratio"]) is False
+            or _matches_infinity(settings["C"], math.inf) is True
+            or _text_choice(settings["C"], ("deprecated",)) == "deprecated"
+            and _nonzero_real(settings["alpha"]) is False)
+
+
+def _check_lbfgs_fit(fold, settings, sklearn_version):
     if fold["status"] == "failed" and "score" not in fold:
         return  # A failed fit can leave partial or empty attributes.
     diagnostics = fold["diagnostics"]
@@ -844,6 +858,18 @@ def _check_lbfgs_fit(fold, settings):
     if not -(2**31) <= count < 2**31:
         raise ValueError("L-BFGS iteration count exceeds the fitted int32 storage range.")
     cap = settings["max_iter"]
+    if sklearn_version == "1.10.0" and fold.get("lbfgs_fit_callbacks") is not False and count > 0:
+        # SciPy calls the callback after an iteration but before checking
+        # its iteration limit. A requested stop in sklearn 1.10 stores nit
+        # directly. At a fractional or nonpositive cap that last iteration
+        # can exceed sklearn's usual clipped, int32-stored value. Older
+        # 1.10 reports did not observe callback enrollment. For an integer
+        # cap of either sign, a stop on the first iteration is possible even
+        # when the constructor stores only a digest of the NumPy scalar.
+        limit = _literal_iteration_limit(cap)
+        if (limit is not None and count == max(1, math.ceil(limit))
+                or count == 1 and _numpy_integer(cap)):
+            return
     at_cap = _at_iteration_cap(cap, count, "L-BFGS")
     # Without parameter validation sklearn can store a negative cap itself.
     if count < 0 and (at_cap is False or cap["kind"] == "none"):
@@ -947,8 +973,8 @@ def _check_fold_convergence(fold, version, settings, estimator_type=None, plain=
     # sklearn clips the outer solver's iteration count to its own cap. The
     # representation of other settings (for example class weights) is immaterial.
     if (estimator_type == _LOGISTIC and settings is not None and sklearn_version in _AUDITED_SOLVER_VERSIONS
-            and _text_choice(settings["solver"], ("lbfgs",)) == "lbfgs"):
-        _check_lbfgs_fit(fold, settings)
+            and _uses_lbfgs(settings, sklearn_version)):
+        _check_lbfgs_fit(fold, settings, sklearn_version)
 
 
 def _target_cache_error(message, method):
@@ -981,7 +1007,7 @@ def _check_standard_label_domains(fold, target, prediction):
                          "with the recorded cache states.")
 
 
-_AUDITED_TARGET_VERSIONS = ("1.9.0", "1.9.1")
+_AUDITED_TARGET_VERSIONS = ("1.9.0", "1.9.1", "1.10.0")
 _FLOAT_OUTSIDE = "outside-int64-roundtrip-v1"
 _FLOAT_BOUNDARY = "positive-int64-boundary"
 _FLOAT_BOUNDARY_PASSED = "positive-int64-boundary-passed-v1"
@@ -1102,8 +1128,36 @@ def _fold_target_evidence(fold, identity):
     return target
 
 
-def _validate_fold(fold, scoring, other_scoring, validation_size, identity, settings, plain):
+def _check_lbfgs_callback_observation(fold, report, candidate_index):
+    identity = report["identity"]
+    if "lbfgs_fit_callbacks" in identity:
+        callbacks = identity["lbfgs_fit_callbacks"]
+        if (type(callbacks) is not bool or identity["estimator"] != _LOGISTIC
+                or identity["software"].get("scikit-learn") != "1.10.0"):
+            raise ValueError("Invalid L-BFGS fit callback configuration.")
+        if "lbfgs_fit_callbacks" not in fold and fold["status"] == "failed" and "score" not in fold:
+            return  # Failure can precede entry into fit.
+        observed = fold.get("lbfgs_fit_callbacks")
+        if type(observed) is not bool:
+            raise ValueError("Invalid L-BFGS fit callback observation.")
+        if observed is not callbacks:
+            # A callback may change the template used for later clones. Its
+            # fold remains readable once the writer has marked the first
+            # changed configuration and disabled resumption.
+            row = report.get("resume_ineligibility_candidate_index")
+            split = report.get("resume_ineligibility_fold")
+            if (report.get("resume_eligible") is not False or type(row) is not int or type(split) is not int
+                    or not 0 <= row < len(report["candidates"]) or not 0 <= split < len(report["folds"])
+                    or (row, split) > (candidate_index, fold["fold"])):
+                raise ValueError("L-BFGS fit callback observation disagrees with the cloned configuration.")
+    elif "lbfgs_fit_callbacks" in fold:
+        raise ValueError("L-BFGS fit callback observation lacks its recorded configuration.")
+
+
+def _validate_fold(fold, scoring, other_scoring, validation_size, report, candidate_index, settings, plain):
+    identity = report["identity"]
     status = fold["status"]
+    _check_lbfgs_callback_observation(fold, report, candidate_index)
     if status not in ("valid", "nonconverged", "failed") and not (
             status == _PROVISIONAL and identity.get("projection_warning_policy") in _PROJECTION_WARNING_POLICIES):
         raise ValueError("Invalid calibration fold status.")
@@ -1193,9 +1247,11 @@ def _retained_support_has_integer_target(report):
 
 
 def _ordinary_score_tree(identity, estimator, declaration):
+    # These stock trees fit classes_ from the training labels and predict
+    # with classes_.take(argmax(...)), retaining the fitted class dtype.
     return (identity["estimator"] in ("sklearn.tree._classes.DecisionTreeClassifier",
                                       "sklearn.tree._classes.ExtraTreeClassifier")
-            and identity.get("software", {}).get("scikit-learn") in ("1.9.0", "1.9.1")
+            and identity.get("software", {}).get("scikit-learn") in ("1.9.0", "1.9.1", "1.10.0")
             and estimator["kind"] == "estimator" and _plain_tree_setting(estimator["parameters"])
             and _plain_tree_setting(declaration))
 
@@ -1401,15 +1457,15 @@ def _balanced_fold_scores(fold, report, estimator, declaration, scores, extra_la
         scores[index].add(score)
 
 
-def _check_fitted_logistic_nulls(display, settings):
-    # Stock sklearn 1.9 validates these intervals before fitting. Of their
+def _check_fitted_logistic_nulls(display, settings, sklearn_version):
+    # The qualified releases validate these intervals before fitting. Of their
     # nonfinite float values only C=+inf is permitted. Earlier writers
     # rendered every nonfinite float as null without a separate finite flag.
-    for name in ("C", "tol", "intercept_scaling", "l1_ratio"):
+    for name in ("C", "tol", "intercept_scaling", "l1_ratio", "alpha"):
         if name not in display or display[name] is not None:
             continue
         node = settings[name]
-        if name == "l1_ratio" and node["kind"] == "none":
+        if name == "l1_ratio" and node["kind"] == "none" and sklearn_version != "1.10.0":
             continue
         if name == "C":
             floating = node["kind"] == "float" or node["kind"] == "numpy_scalar" and node["dtype"]["str"][1:2] == "f"
@@ -1638,18 +1694,19 @@ def _validate_outcomes(report):
         if declaration["kind"] != "dict":
             raise ValueError("Invalid structural candidate declaration.")
         _check_display(declaration, candidate["parameters"], report["class_labels"], float_finiteness)
-        settings = _stock_settings(estimator, declaration, candidate["parameters"], candidate["folds"])
+        settings = _stock_settings(estimator, declaration, candidate["parameters"], candidate["folds"],
+                                   identity.get("software", {}).get("scikit-learn"))
         plain = settings is not None and all(_plain_setting(value) for value in settings.values())
         folds = candidate["folds"]
         if (plain and identity["estimator"] == _LOGISTIC and identity.get("sklearn_skip_parameter_validation") is False
                 and identity.get("software", {}).get("scikit-learn") in _AUDITED_SOLVER_VERSIONS
                 and any(fold["status"] in ("valid", "nonconverged") or "score" in fold for fold in folds)):
-            _check_fitted_logistic_nulls(candidate["parameters"], settings)
+            _check_fitted_logistic_nulls(candidate["parameters"], settings, identity["software"]["scikit-learn"])
         version = identity.get("fold_evidence_version")
         tracked_head = _tracked_head(estimator, declaration) if version is not None else None
         for fold in folds:
             index = fold["fold"]
-            target = _validate_fold(fold, scoring, other, sizes[index], identity, settings, plain)
+            target = _validate_fold(fold, scoring, other, sizes[index], report, candidate["index"], settings, plain)
             if tracked_head is not None:
                 _tracked_fit_disqualifies(fold, tracked_head, version)
             if version == 6 and "convergence_check" in fold:
@@ -2014,9 +2071,9 @@ def _ordinary_screen_lookup(implementation, sklearn_version):
                "sklearn.dummy.DummyClassifier", "sklearn.preprocessing._data.StandardScaler",
                "sklearn.preprocessing._data.MinMaxScaler"):
         return True
-    if sklearn_version not in ("1.9.0", "1.9.1") or not cls.startswith("sklearn."):
+    if sklearn_version not in ("1.9.0", "1.9.1", "1.10.0") or not cls.startswith("sklearn."):
         return False
-    # In 1.9.0 and 1.9.1 the production BaseEstimator get/set_params overrides are
+    # On these releases the production BaseEstimator get/set_params overrides are
     # named compositions and FrozenEstimator. Gaussian-process kernels have
     # their own parameter protocol. Test helpers also supply special setters.
     parents = {p["type"] for p in implementation.get("implementations", ())}
@@ -3148,6 +3205,7 @@ def _check_coverage_checkpoint_contents(report, *, checked_outcomes=False):
     target = identity.get("class_label_evidence", {})
     plain_numeric_target = (target.get("dtype_kind") in ("b", "i", "u", "f")
                             and target.get("dtype_has_metadata") is False)
+    sklearn_version = identity.get("software", {}).get("scikit-learn")
     for index, candidate in enumerate(candidates):
         folds = candidate["folds"]
         # A partial checkpoint can be consumed before full CV outcome
@@ -3155,6 +3213,15 @@ def _check_coverage_checkpoint_contents(report, *, checked_outcomes=False):
         # have different warning text, and a removed receipt supplies no clue.
         # Run the same phase check for every recorded stock projection.
         settings = None
+        lbfgs_settings = None
+        if (folds and not checked_outcomes and identity["estimator"] == _LOGISTIC
+                and sklearn_version == "1.10.0"):
+            config = _string_items(identity["structural_configuration"])
+            declared = config["candidates"]["items"][index]
+            actual = _stock_settings(config["estimator"], declared, candidate["parameters"], folds,
+                                     sklearn_version)
+            if actual is not None and _uses_lbfgs(actual, sklearn_version):
+                lbfgs_settings = actual
         if (not checked_outcomes and mu_policy in _MU_QUERY_POLICIES
                 and any(_has_replayable_nmf_fit(f, mu_policy) for f in folds)):
             config = _string_items(identity["structural_configuration"])
@@ -3168,6 +3235,10 @@ def _check_coverage_checkpoint_contents(report, *, checked_outcomes=False):
                 or len(set(ids)) != len(ids) or terminal and len(folds) != cv):
             raise ValueError("Invalid candidate or fold indices for calibration coverage.")
         for fold in folds:
+            if not checked_outcomes:
+                _check_lbfgs_callback_observation(fold, report, index)
+                if lbfgs_settings is not None:
+                    _check_lbfgs_fit(fold, lbfgs_settings, sklearn_version)
             if identity["estimator"] == _NMF_CLASSIFIER:
                 _check_nmf_cap_fold(fold, identity, mu_policy)
                 diagnostics = fold.get("diagnostics", {})

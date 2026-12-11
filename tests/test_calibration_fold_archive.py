@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from sklearn import config_context
 from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.callback import FitCallback
 from sklearn.exceptions import ConvergenceWarning as SklearnConvergenceWarning
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
@@ -445,7 +446,7 @@ def test_clean_tracked_or_stock_head_preserves_callback_decision(tmp_path, form,
     if not hasattr(LogisticRegression, "set_callbacks"):
         pytest.skip("This control uses sklearn fit callbacks.")
 
-    class MarkFit:
+    class MarkFit(FitCallback):
         def setup(self, estimator, context):
             estimator.classifier_converged_ = flag
 
@@ -618,8 +619,8 @@ def test_version_five_stock_callback_can_emit_warnings_after_classification(repo
 @pytest.mark.parametrize("count", [0, 2, -1, True, None])
 def test_stock_lbfgs_winner_requires_consistent_iteration_evidence(reports, tmp_path, generation, count):
     report = deepcopy(reports[generation])
-    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1"):
-        pytest.skip("These iteration diagnostics follow the scikit-learn 1.9.0 and 1.9.1 implementation.")
+    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1", "1.10.0"):
+        pytest.skip("These iteration diagnostics follow the audited scikit-learn implementation.")
     row = report["candidates"][0]
     assert report["selected_candidate_index"] == 1 and row["parameters"]["max_iter"] == 1
     for fold in row["folds"]:
@@ -665,7 +666,7 @@ def test_lbfgs_nested_fit_warning_ancestry_and_outer_count(tmp_path, copy_warnin
     class ConvergenceWarning(UserWarning):
         pass
 
-    class NestedFit:
+    class NestedFit(FitCallback):
         def setup(self, estimator, context):
             inner = LogisticRegression(max_iter=inner_cap, random_state=7)
             if copy_warning:
@@ -732,8 +733,8 @@ def test_stock_lbfgs_zero_iterations_and_warning_free_cap(tmp_path):
     evaluation.calibration_search(model, {}, np.ones((len(labels), 1)), labels, cv=2,
                                   refit=False, checkpoint_path=path)
     report = evaluation.load_calibration_report(path)
-    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1"):
-        pytest.skip("These iteration diagnostics follow the scikit-learn 1.9.0 and 1.9.1 implementation.")
+    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1", "1.10.0"):
+        pytest.skip("These iteration diagnostics follow the audited scikit-learn implementation.")
     row, = report["candidates"]
     assert row["valid"] and all(fold["diagnostics"]["n_iter"] == [0] for fold in row["folds"])
     fold = row["folds"][0]
@@ -750,6 +751,173 @@ def test_stock_lbfgs_zero_iterations_and_warning_free_cap(tmp_path):
         evaluation.load_calibration_report(path)
 
 
+@pytest.mark.parametrize("cap", [0, np.int64(0), np.uint8(0)], ids=["python", "numpy-signed", "numpy-unsigned"])
+def test_lbfgs_callback_stop_at_zero_cap_keeps_the_actual_iteration(tmp_path, cap):
+    class Stop(FitCallback):
+        def on_fit_task_end(self, estimator, context):
+            return True
+
+    path = tmp_path / "callback-stop.json"
+    labels = np.tile([0, 1], 12)
+    model = LogisticRegression(solver="lbfgs", max_iter=cap).set_callbacks(Stop())
+    evaluation.calibration_search(model, {}, labels[:, None], labels, cv=2,
+                                  refit=False, checkpoint_path=path)
+    report = evaluation.load_calibration_report(path)
+    fold = report["candidates"][0]["folds"][0]
+    if report["identity"]["software"]["scikit-learn"] == "1.10.0":
+        assert fold["status"] == "valid" and fold["lbfgs_fit_callbacks"] is True
+        assert fold["diagnostics"]["n_iter"] == [1]
+        for count, callbacks, issue in ((2, True, "iteration count"), (1, False, "fit callback observation")):
+            fold["diagnostics"]["n_iter"] = [count]
+            fold["lbfgs_fit_callbacks"] = callbacks
+            write(path, report)
+            with pytest.raises(ValueError, match=f"L-BFGS {issue}"):
+                evaluation._check_calibration_coverage_checkpoint(report)
+            with pytest.raises(ValueError, match=f"L-BFGS {issue}"):
+                evaluation.load_calibration_report(path)
+        fold["lbfgs_fit_callbacks"] = True
+        del report["identity"]["lbfgs_fit_callbacks"]
+        del report["identity"]["registered_fit_callbacks"]
+        report["fingerprint"] = evaluation._digest(report["identity"])
+        write(path, report)
+        with pytest.raises(ValueError, match="lacks its recorded configuration"):
+            evaluation.load_calibration_report(path)
+        for saved_fold in report["candidates"][0]["folds"]:
+            del saved_fold["lbfgs_fit_callbacks"]
+        write(path, report)
+        assert evaluation.load_calibration_report(path) == report
+        evaluation._check_calibration_coverage_checkpoint(report)
+        fold["diagnostics"]["n_iter"] = [2]
+        write(path, report)
+        with pytest.raises(ValueError, match="L-BFGS iteration count"):
+            evaluation.load_calibration_report(path)
+        with pytest.raises(ValueError, match="L-BFGS iteration count"):
+            evaluation._check_calibration_coverage_checkpoint(report)
+    elif report["identity"]["software"]["scikit-learn"] in ("1.9.0", "1.9.1"):
+        assert fold["diagnostics"]["n_iter"] == [0]
+        assert fold["status"] == "nonconverged"
+
+
+@pytest.mark.parametrize("refit", [False, True])
+@pytest.mark.parametrize("placement", ["direct", "step", "replacement"])
+def test_lbfgs_checkpoint_cannot_reuse_another_registered_callback(tmp_path, refit, placement):
+    from sklearn import __version__
+
+    if __version__ != "1.10.0":
+        pytest.skip("This release records L-BFGS callback enrollment.")
+
+    class Decide(FitCallback):
+        def __init__(self, stop):
+            self.stop = stop
+
+        def on_fit_task_end(self, estimator, context):
+            return self.stop
+
+    path = tmp_path / "stop.json"
+    labels = np.tile([0, 1], 12)
+    head = LogisticRegression(solver="lbfgs", max_iter=0, random_state=13)
+    model = head if placement == "direct" else Pipeline([("head", head if placement == "step" else "passthrough")])
+    grid = {"head": [head]} if placement == "replacement" else {}
+
+    def run(checkpoint):
+        return evaluation.calibration_search(model, grid, labels[:, None], labels, cv=2,
+                                             refit=refit, checkpoint_path=checkpoint).report
+
+    head.set_callbacks(Decide(True))
+    stopped = run(path)
+    assert all(f["status"] == "valid" for f in stopped["candidates"][0]["folds"])
+    if not refit:
+        assert evaluation.load_calibration_report(path) == stopped
+    head.set_callbacks(Decide(False))
+    with pytest.raises(ValueError, match="cannot identify the registered callbacks"):
+        run(path)
+    fresh = tmp_path / "continue.json"
+    if refit:
+        with pytest.warns(evaluation.CalibrationFallbackWarning):
+            continued = run(fresh)
+    else:
+        continued = run(fresh)
+    assert all(f["status"] == "nonconverged" for f in continued["candidates"][0]["folds"])
+
+
+@pytest.mark.parametrize("serial_final", [False, True])
+@pytest.mark.parametrize("placement", ["direct", "step", "replacement"])
+def test_saved_comparison_checks_registered_fit_callbacks(tmp_path, serial_final, placement):
+    from sklearn import __version__
+
+    if __version__ != "1.10.0":
+        pytest.skip("This release records L-BFGS callback enrollment.")
+
+    class Stop(FitCallback):
+        def on_fit_task_end(self, estimator, context):
+            return True
+
+    labels = np.tile([0, 1], 12)
+    head = LogisticRegression(solver="lbfgs", max_iter=0, random_state=13).set_callbacks(Stop())
+    model = head if placement == "direct" else Pipeline([("head", head if placement == "step" else "passthrough")])
+    models = {"logistic": (model, {"head": [head]} if placement == "replacement" else {})}
+    options = {"output_dir": tmp_path, "serial_final": serial_final}
+    evaluation.run_comparison(models, labels[:, None], labels, labels[:, None], labels, **options)
+    head.set_callbacks(FitCallback())
+    with pytest.raises(ValueError, match="cannot identify the registered callbacks"):
+        evaluation.run_comparison(models, labels[:, None], labels, labels[:, None], labels, **options)
+
+
+@pytest.mark.parametrize("unregister", ["template", "clone", "both"])
+def test_lbfgs_callback_enrollment_belongs_to_each_clone_at_fit_entry(tmp_path, monkeypatch, unregister):
+    from sklearn import __version__
+
+    if __version__ != "1.10.0":
+        pytest.skip("This release records the L-BFGS callback early-stop path.")
+
+    class Unregister(FitCallback):
+        def on_fit_task_end(self, estimator, context):
+            return True
+
+        def teardown(self, estimator, context):
+            if unregister in ("template", "both"):
+                template.set_callbacks()
+            if unregister in ("clone", "both"):
+                estimator.set_callbacks()
+
+    template = LogisticRegression(solver="lbfgs", max_iter=0, random_state=13)
+    template.set_callbacks(Unregister())
+    observed = []
+    fit = LogisticRegression.fit
+
+    def observe_fit(cloned, X, y):
+        entry = ("_skl_callbacks" in vars(template), "_skl_callbacks" in vars(cloned))
+        result = fit(cloned, X, y)
+        observed.append((entry, ("_skl_callbacks" in vars(template), "_skl_callbacks" in vars(cloned))))
+        return result
+
+    monkeypatch.setattr(LogisticRegression, "fit", observe_fit)
+    path = tmp_path / "unregistered-callback.json"
+    labels = np.tile([0, 1], 12)
+    evaluation.calibration_search(template, {}, labels[:, None], labels, cv=2,
+                                  refit=False, checkpoint_path=path)
+    archive = json.loads(path.read_bytes())
+    template_after = unregister == "clone"
+    clone_after = unregister == "template"
+    assert observed == [((True, True), (template_after, clone_after)),
+                        ((template_after, template_after), (template_after, False))]
+    folds = archive["candidates"][0]["folds"]
+    assert [fold["lbfgs_fit_callbacks"] for fold in folds] == [True, template_after]
+    assert [fold["diagnostics"]["n_iter"] for fold in folds] == [[1], [int(template_after)]]
+    assert evaluation.load_calibration_report(path) == archive
+    assert (archive.get("resume_eligible") is False) is (not template_after)
+    if not template_after:
+        assert (archive["resume_ineligibility_candidate_index"], archive["resume_ineligibility_fold"]) == (0, 0)
+        template.set_callbacks(Unregister())
+        with pytest.raises(ValueError, match="ineligible for resume"):
+            evaluation.calibration_search(template, {}, labels[:, None], labels, cv=2,
+                                          refit=False, checkpoint_path=path)
+        archive["resume_eligible"] = True
+        write(path, archive)
+        with pytest.raises(ValueError, match="callback observation"):
+            evaluation.load_calibration_report(path)
+
+
 @pytest.mark.parametrize("cap,in_grid", [(1.0, False), (1.5, True), (-1.5, False), (-0.5, True),
                                         (np.float32(1.5), False), (np.float16(1.5), True)])
 def test_unvalidated_lbfgs_float_cap_clips_then_truncates(tmp_path, cap, in_grid):
@@ -761,8 +929,8 @@ def test_unvalidated_lbfgs_float_cap_clips_then_truncates(tmp_path, cap, in_grid
         evaluation.calibration_search(model, {"max_iter": [cap]} if in_grid else {}, features, labels,
                                       cv=2, refit=False, checkpoint_path=path)
     report = evaluation.load_calibration_report(path)
-    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1"):
-        pytest.skip("The archived L-BFGS storage rules follow the scikit-learn 1.9.0 and 1.9.1 implementation.")
+    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1", "1.10.0"):
+        pytest.skip("The archived L-BFGS storage rules follow the audited scikit-learn implementation.")
     row, = report["candidates"]
     assert all(f["status"] == "nonconverged" and f["diagnostics"]["n_iter"] == [int(cap)] for f in row["folds"])
     for impossible in (int(cap) + 1, min(-1, int(cap) - 1)):
@@ -781,8 +949,8 @@ def test_stock_lbfgs_bound_with_array_class_weights(tmp_path, cap, impossible):
     evaluation.calibration_search(model, {"max_iter": [cap]}, labels[:, None], labels, cv=2,
                                   refit=False, checkpoint_path=path)
     report = evaluation.load_calibration_report(path)
-    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1"):
-        pytest.skip("The archived solver iteration bound follows the scikit-learn 1.9.0 and 1.9.1 implementation.")
+    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1", "1.10.0"):
+        pytest.skip("The archived solver iteration bound follows the audited scikit-learn implementation.")
     assert report["selected_candidate_index"] == 0
     fold = report["candidates"][0]["folds"][0]
     assert 0 < fold["diagnostics"]["n_iter"][0] <= cap
@@ -814,8 +982,8 @@ def test_unvalidated_lbfgs_integer_cap_below_int32(tmp_path):
         evaluation.calibration_search(LogisticRegression(random_state=7), {"max_iter": [cap, 100]},
                                       labels[:, None], labels, cv=2, refit=False, checkpoint_path=path)
     report = evaluation.load_calibration_report(path)
-    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1"):
-        pytest.skip("This control follows the scikit-learn 1.9.0 and 1.9.1 integer storage path.")
+    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1", "1.10.0"):
+        pytest.skip("This control follows the audited scikit-learn integer storage path.")
     assert report["selected_candidate_index"] == 1
     for fold in report["candidates"][0]["folds"]:
         if fold["status"] == "failed":
@@ -837,8 +1005,8 @@ def test_hashed_numpy_integer_cap_uses_only_a_matching_warning(tmp_path, reports
     evaluation.calibration_search(LogisticRegression(max_iter=np.int64(700), random_state=7),
                                   {}, labels[:, None], labels, cv=2, refit=False, checkpoint_path=path)
     report = evaluation.load_calibration_report(path)
-    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1"):
-        pytest.skip("This control follows the scikit-learn 1.9.0 and 1.9.1 optimizer warning format.")
+    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1", "1.10.0"):
+        pytest.skip("This control follows the audited scikit-learn optimizer warning format.")
     observed, sibling = report["candidates"][0]["folds"]
     source = reports["versioned"]["candidates"][0]["folds"][0]["warnings"]
     original = next(w["message"] for w in source if w["category"] == "ConvergenceWarning")
@@ -950,8 +1118,8 @@ def _summarize_promoted_candidate(report, row):
 ])
 def test_promoted_nmf_fold_disagrees_with_actual_fit(nmf_reports, tmp_path, generation, strip, reported_count):
     report = deepcopy(nmf_reports[generation])
-    if strip == "all" and report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1"):
-        pytest.skip("Iteration-limit evidence is specific to the archived scikit-learn 1.9.0 and 1.9.1 solver.")
+    if strip == "all" and report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1", "1.10.0"):
+        pytest.skip("Iteration-limit evidence is specific to the archived audited scikit-learn solver.")
     path = tmp_path / "promoted-nmf.json"
     row = report["candidates"][0]
     for fold in row["folds"]:
@@ -1056,8 +1224,8 @@ def test_nmf_iteration_caps_for_cd_zero_tolerance_and_linear_svm(tmp_path):
             {"solver": ["cd"], "max_iter": [1], "tol": [0.]}]
     evaluation.calibration_search(estimator, grid, X, y, cv=2, refit=False, checkpoint_path=path)
     report = evaluation.load_calibration_report(path)
-    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1"):
-        pytest.skip("Iteration-limit evidence is specific to the archived scikit-learn 1.9.0 and 1.9.1 solver.")
+    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1", "1.10.0"):
+        pytest.skip("Iteration-limit evidence is specific to the archived audited scikit-learn solver.")
     svm, cd = report["candidates"]
     assert not svm["valid"] and cd["valid"] and report["selected_candidate_index"] == cd["index"]
     for fold in cd["folds"]:
@@ -1090,8 +1258,8 @@ def test_nmf_solver_iteration_ranges_with_declared_grid_limits(tmp_path, integer
     ]
     evaluation.calibration_search(model, grid, X, y, cv=2, refit=False, checkpoint_path=path)
     report = evaluation.load_calibration_report(path)
-    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1"):
-        pytest.skip("Iteration ranges follow the archived scikit-learn 1.9.0 and 1.9.1 implementations.")
+    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1", "1.10.0"):
+        pytest.skip("Iteration ranges follow the archived audited scikit-learn implementations.")
     for row in report["candidates"]:
         params = row["parameters"]
         diagnostics = row["folds"][0]["diagnostics"]
@@ -1333,7 +1501,7 @@ def test_legacy_iteration_limit_with_class_weights_and_numpy_settings(tmp_path, 
     for digest in (None, sha256(path.read_bytes()).hexdigest()):
         with pytest.raises(ValueError, match="eligibility of selected candidate 0"):
             evaluation.load_calibration_report(path, expected_sha256=digest)
-    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1"):
+    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1", "1.10.0"):
         return
     row["folds"][0]["diagnostics"]["n_iter"] = [int(short_cap) + 1]
     write(path, report)

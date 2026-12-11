@@ -215,7 +215,7 @@ def _check_fabricated_tree_winner(tmp_path, version, tree, dtype, constraints, p
                                   refit=False, checkpoint_path=path)
     digest = sha256(path.read_bytes()).hexdigest() if pinned else None
     report = evaluation.load_calibration_report(path, expected_sha256=digest)
-    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1"):
+    if report["identity"]["software"]["scikit-learn"] not in ("1.9.0", "1.9.1", "1.10.0"):
         pytest.skip("This contradiction uses the archived scikit-learn tree implementation.")
     assert report["selected_candidate_index"] == 0
     if dtype is np.float64:

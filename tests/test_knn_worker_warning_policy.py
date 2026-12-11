@@ -746,7 +746,10 @@ class FitOnlyKNN(InheritedKNN):
 
 @pytest.mark.parametrize("head_type", [InheritedKNN, FitOnlyKNN])
 @pytest.mark.parametrize("route", ["direct", "identity", "stored_projection"])
-def test_inherited_cosine_knn_preserves_native_zero_row_vote(head_type, route):
+def test_inherited_cosine_knn_preserves_native_zero_row_vote(head_type, route, monkeypatch):
+    from scipy import stats
+    if sklearn.__version__ == "1.10.0":
+        monkeypatch.setattr(stats, "mode", lambda *a, **kw: pytest.fail("unused uniform vote"))
     train = np.array([[1., 0.], [0., 0.]])
     y = np.array([0, 1])
     head = head_type(n_neighbors=2, algorithm="brute", weights="distance",
@@ -872,7 +875,7 @@ def test_custom_knn_callbacks_receive_private_training_query(hook, monkeypatch):
         estimator = Pipeline([("knn", head)])
     with config_context(enable_cython_pairwise_dist=False):
         if hook == "class_probability":
-            label_query = train if sklearn.__version__ in ("1.9.0", "1.9.1") else original.copy()
+            label_query = train if sklearn.__version__ in ("1.9.0", "1.9.1", "1.10.0") else original.copy()
             expected_labels = head.predict(label_query)
         report = evaluate_classifier(estimator, train, y)
     assert report["status"] == "valid", report
@@ -921,7 +924,13 @@ def test_one_rebound_cosine_method_keeps_the_stock_fitted_query(route, method, b
 
     with config_context(enable_cython_pairwise_dist=False):
         stock_query = train.copy()
-        if sklearn.__version__ in ("1.9.0", "1.9.1"):
+        if sklearn.__version__ in ("1.9.0", "1.9.1", "1.10.0"):
+            from sklearn.neighbors import _classification
+            from scipy import stats
+            if hasattr(_classification, "_mode"):
+                monkeypatch.setattr(_classification, "_mode", lambda *a, **kw: pytest.fail("unused uniform vote"))
+            else:
+                monkeypatch.setattr(stats, "mode", lambda *a, **kw: pytest.fail("unused uniform vote"))
             assert head.predict(train)[1] == 1 and head.predict(stock_query)[1] == 0
             assert head.predict_proba(train)[1, 1] == 1. and head.predict_proba(stock_query)[1, 1] == .5
             stock_query = train

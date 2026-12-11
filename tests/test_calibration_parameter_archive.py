@@ -148,7 +148,7 @@ def test_fitted_legacy_logistic_null_requires_positive_infinity(tmp_path, value,
     report["fingerprint"] = evaluation._digest(report["identity"])
     save(path, report)
     assert evaluation.load_calibration_report(path) == report
-    if np.isfinite(value) and report["identity"]["software"]["scikit-learn"] in ("1.9.0", "1.9.1"):
+    if np.isfinite(value) and report["identity"]["software"]["scikit-learn"] in ("1.9.0", "1.9.1", "1.10.0"):
         report["candidates"][0]["parameters"]["C"] = report["selected_parameters"]["C"] = None
         report["refinement"]["parameters"]["C"] = {"selected": None, "status": "categorical"}
         save(path, report)

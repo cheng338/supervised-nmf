@@ -11,6 +11,10 @@ Release dates are GitHub publication dates in America/Indianapolis time.
 
 See the [release notes](docs/releases/release-0.6.7.md) for upgrade guidance.
 
+- Support scikit-learn 1.10 for KNN evaluation, SPA and KNN warning
+  reporting, calibration checkpoints, and the default metadata routing in
+  pipeline calibration. The minimum scikit-learn version remains 1.9.0.
+
 - New CD/MU fits use one mean learned from the screened training matrix for
   factorization and projection. Use `nmf_input_scaling="raw"` for the earlier
   unit convention or repeat training-only calibration when switching to

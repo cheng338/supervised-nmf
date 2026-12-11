@@ -195,8 +195,9 @@ class _SourceUnavailable(ValueError):
 class _Encoder:
     def __init__(self, *, sources_only=False, collect_sources=False, previous_files=None, observe_rng=False,
                  nonstandard_text=None, split_limits=None, split_seed=None, fit_rng_dependencies=None,
-                 output_libraries=None):
+                 output_libraries=None, fit_callbacks=None):
         self.output_libraries = output_libraries
+        self.fit_callbacks = fit_callbacks
         self.split_limits = split_limits
         self.split_seed = split_seed
         self.fit_rng_dependencies = fit_rng_dependencies
@@ -886,6 +887,11 @@ class _Encoder:
             return {"kind": "numpy_array_function", "native": native,
                     "implementation": self.encode(wrapped, path + ".implementation")}
         if hasattr(value, "get_params") and callable(value.get_params):
+            # sklearn.clone preserves registered callbacks on nested estimators
+            # and grid replacements. Observe the registration during the same
+            # parameter walk, without invoking another user method.
+            if self.fit_callbacks is not None and inspect.getattr_static(value, "_skl_callbacks", None) is not None:
+                self.fit_callbacks.add(path)
             clone_hook = getattr(type(value), "__sklearn_clone__", None)
             if clone_hook is not None and clone_hook is not BaseEstimator.__sklearn_clone__:
                 self._error(path, "custom or frozen __sklearn_clone__ behavior can preserve state not described by constructor parameters")
@@ -918,7 +924,8 @@ class _Encoder:
 
 
 def configuration_identity(value, *, _nonstandard_text=None, _split_limits=None, _split_seed=None,
-                           _fit_rng_dependencies=None, _source_records=None, _output_libraries=None):
+                           _fit_rng_dependencies=None, _source_records=None, _output_libraries=None,
+                           _fit_callbacks=None):
     """Return a structural JSON-safe identity, rejecting opaque/cyclic values.
 
     Ordinary fitted estimator attributes are intentionally omitted because
@@ -931,7 +938,7 @@ def configuration_identity(value, *, _nonstandard_text=None, _split_limits=None,
     """
     encoder = _Encoder(nonstandard_text=_nonstandard_text, split_limits=_split_limits, split_seed=_split_seed,
                        fit_rng_dependencies=_fit_rng_dependencies, collect_sources=_source_records is not None,
-                       output_libraries=_output_libraries)
+                       output_libraries=_output_libraries, fit_callbacks=_fit_callbacks)
     record = encoder.encode(value)
     encoder._finish_rng_pools()
     if _source_records is not None:

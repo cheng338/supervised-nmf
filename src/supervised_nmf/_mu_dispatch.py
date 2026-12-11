@@ -11,7 +11,10 @@ from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.decomposition import NMF
 
 
-_QUALIFIED = {"1.9.0", "1.9.1"}
+# 1.10.0 retains the NMF.transform prefix, fixed-H MU updates, stopping
+# rule and warning in the 1.9 implementation. Output wrapping uses the
+# installed release's own adapter below.
+_QUALIFIED = {"1.9.0", "1.9.1", "1.10.0"}
 QUALIFIED_VERSION = sklearn.__version__ in _QUALIFIED
 if QUALIFIED_VERSION:
     from sklearn.decomposition import _nmf

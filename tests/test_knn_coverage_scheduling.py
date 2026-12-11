@@ -144,14 +144,14 @@ def test_process_neighbors_and_caller_side_query_of_same_tree_can_coexist(tree, 
         (tmp_path / str(os.getpid())).touch()
 
     distance.on_first = record_process
-    first_count = head._tree.get_n_calls()
+    first_count = head._tree.__getstate__()[10]
     vote.on_vote = lambda: head._tree.query(query[:1], k=1)
     with parallel_config(backend="loky", n_jobs=2, inner_max_num_threads=1):
         report = evaluate_classifier(head, query, truth)
 
     callers = {int(path.name) for path in tmp_path.iterdir()}
     assert parent in callers and callers - {parent}
-    assert head._tree.get_n_calls() > first_count
+    assert head._tree.__getstate__()[10] > first_count
     assert vote.calls == 2
     assert report["status"] == "provisional_worker_warning_coverage"
     assert report["diagnostics"].get(FIELD) == "potentially_incomplete"

@@ -595,7 +595,76 @@ def _native_knn_prediction_methods(head, *, probability_only=False):
     return KNeighborsClassifier.__mro__ is mro and _unchanged_query_bindings(slots, functions)
 
 
-def _capture_query_bindings(brute, unused_method):
+def _capture_scipy_mode(slots, functions, cells):
+    """Qualify SciPy's public mode and the function its axis wrapper calls."""
+    from ._knn_execution import _installed
+
+    stats = sys.modules.get("scipy.stats")
+    _axis_nan_policy = sys.modules.get("scipy.stats._axis_nan_policy")
+    _stats_py = sys.modules.get("scipy.stats._stats_py")
+    if any(type(module) is not ModuleType for module in (stats, _axis_nan_policy, _stats_py)):
+        return False
+    mode = vars(stats).get("mode")
+    if (vars(_classification).get("stats") is not stats or vars(_stats_py).get("mode") is not mode
+            or not _installed(mode, _axis_nan_policy,
+                              "_axis_nan_policy_factory.<locals>.axis_nan_policy_decorator.<locals>.axis_nan_policy_wrapper")):
+        return False
+    raw = vars(mode).get("__wrapped__")
+    if (not _installed(raw, _stats_py, "mode") or "hypotest_fun_in" not in mode.__code__.co_freevars
+            or mode.__defaults__ is not None or type(mode.__kwdefaults__) is not dict
+            or len(mode.__kwdefaults__) != 1 or mode.__kwdefaults__.get("_no_deco") is not False
+            or type(raw.__defaults__) is not tuple or len(raw.__defaults__) != 3
+            or type(raw.__defaults__[0]) is not int or raw.__defaults__[0] != 0
+            or type(raw.__defaults__[1]) is not str or raw.__defaults__[1] != "propagate"
+            or raw.__defaults__[2] is not False or raw.__kwdefaults__ is not None):
+        return False
+    # The wrapper inspects the undecorated signature and applies the factory's
+    # result conversions even to ordinary, nonempty two-dimensional votes.
+    signature_fields = ("__signature__", "__wrapped__", "__text_signature__")
+    if any(key in vars(raw) for key in signature_fields):
+        return False
+    slots.extend((vars(raw), key, _CALLBACK_MISSING) for key in signature_fields)
+    closure = dict(zip(mode.__code__.co_freevars, mode.__closure__, strict=True))
+    constants = {"default_axis": 0, "kwd_samples": (), "n_outputs": 2, "n_samples": 1, "paired": False}
+    helpers = {"is_too_small": (_axis_nan_policy, "_axis_nan_policy_factory.<locals>.is_too_small"),
+               "result_to_tuple": (_axis_nan_policy, "_axis_nan_policy_factory.<locals>.result_to_tuple"),
+               "tuple_to_result": (_stats_py, "_mode_result")}
+    if closure.keys() != constants.keys() | helpers.keys() | {"hypotest_fun_in", "override"}:
+        return False
+    values = {key: cell.cell_contents for key, cell in closure.items()}
+    if values["hypotest_fun_in"] is not raw or any(
+            type(values[key]) is not type(expected) or values[key] != expected
+            for key, expected in constants.items()):
+        return False
+    override = values["override"]
+    if (type(override) is not dict or any(type(k) is not str for k in override)
+            or any(override.get(k) is not False for k in ("vectorization", "nan_propagation"))):
+        return False
+    slots.extend((override, k, False) for k in ("vectorization", "nan_propagation"))
+    for key, (module, name) in helpers.items():
+        function = values[key]
+        if not _installed(function, module, name) or function.__defaults__ is not None:
+            return False
+        if key == "is_too_small":
+            threshold, = function.__closure__
+            axis = function.__kwdefaults__
+            if (type(threshold.cell_contents) is not int or threshold.cell_contents != 0
+                    or type(axis) is not dict or type(axis.get("axis")) is not int or axis["axis"] != -1):
+                return False
+            cells.append((threshold, threshold.cell_contents))
+            slots.append((axis, "axis", axis["axis"]))
+        elif function.__kwdefaults__ is not None:
+            return False
+        functions.append((function, function.__code__, function.__defaults__, function.__kwdefaults__))
+    cells.extend((cell, values[key]) for key, cell in closure.items())
+    slots.extend(((vars(_classification), "stats", stats), (vars(stats), "mode", mode),
+                  (vars(_stats_py), "mode", mode), (vars(mode), "__wrapped__", raw),
+                  (mode.__kwdefaults__, "_no_deco", False)))
+    functions.extend((f, f.__code__, f.__defaults__, f.__kwdefaults__) for f in (mode, raw))
+    return True
+
+
+def _capture_query_bindings(brute, unused_method, distance_vote):
     """Capture raw lookup slots only after comparing them with the installed definitions."""
     from sklearn.utils import _tags, arrayfuncs, extmath, fixes, validation
 
@@ -614,8 +683,22 @@ def _capture_query_bindings(brute, unused_method):
     # These are the validation and voting functions that the public classifier
     # calls directly. Reuse can omit them even when its three methods are stock.
     neighbors_base = _callback_neighbors_base
-    for module, names, aliases in (
-        (fixes, ("_mode",), (_classification,)),
+    prediction = _installed_query_code(_classification).get("KNeighborsClassifier.predict")
+    if prediction is None:
+        return None
+    if distance_vote:
+        # This narrower check is used only to preserve a fitted input for
+        # audited distance-weighted cosine calls. Neither method uses mode.
+        voting_helpers = ()
+    elif "_mode" in prediction.co_names:
+        voting_helpers = ((fixes, ("_mode",), (_classification,)),)
+    elif "stats" in prediction.co_names and "mode" in prediction.co_names:
+        if not _capture_scipy_mode(slots, functions, cells):
+            return None
+        voting_helpers = ()
+    else:
+        return None
+    for module, names, aliases in (*voting_helpers,
         (extmath, ("weighted_mode",), (_classification,)),
         (neighbors_base, ("_get_weights", "_check_precomputed"), (_classification,)),
         (_classification, ("_adjusted_metric",), ()),
@@ -690,7 +773,7 @@ def _native_query_methods(model, shared_model):
     return _native_query_bindings(vars(model), vars(shared_model))
 
 
-def _native_query_bindings(state, shared_state, *, unused_method=None):
+def _native_query_bindings(state, shared_state, *, unused_method=None, distance_vote=False):
     """Check fitted instance overrides and the installed sklearn query implementation."""
     backend, shared_backend = state.get("_fit_method"), shared_state.get("_fit_method")
     required = _QUERY_METHODS if unused_method is None else _QUERY_METHODS - {unused_method}
@@ -698,11 +781,11 @@ def _native_query_bindings(state, shared_state, *, unused_method=None):
             or any(name in state or name in shared_state for name in required)):
         return False
     brute = backend == "brute"
-    key = brute if unused_method is None else (brute, unused_method)
+    key = (brute, unused_method) if distance_vote else brute
     bindings = _QUERY_BINDINGS.get(key)
     if bindings is None:
         try:
-            bindings = _capture_query_bindings(brute, unused_method)
+            bindings = _capture_query_bindings(brute, unused_method, distance_vote)
         except (ImportError, AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError):
             return False
         if bindings is None:
@@ -975,10 +1058,11 @@ def _knn_needs_original(head, coordinates, method=None):
     # receive query rows, so isolate that case along with precomputed input.
     weights = state.get("weights")
     unused = None
-    if (type(head) is KNeighborsClassifier and _SKLEARN_VERSION in ("1.9.0", "1.9.1")
-            and _plain_knn_string(weights) and weights == "distance"
-            and all(_plain_knn_string(state.get(key)) and state[key] == "cosine"
-                    for key in ("metric", "effective_metric_"))):
+    distance_vote = (_SKLEARN_VERSION in ("1.9.0", "1.9.1", "1.10.0")
+                     and _plain_knn_string(weights) and weights == "distance"
+                     and all(_plain_knn_string(state.get(key)) and state[key] == "cosine"
+                             for key in ("metric", "effective_metric_")))
+    if type(head) is KNeighborsClassifier and distance_vote:
         # In these versions each distance-weighted method calls kneighbors
         # directly. Uniform predict can delegate to predict_proba.
         if method == "predict":
@@ -994,7 +1078,7 @@ def _knn_needs_original(head, coordinates, method=None):
             and _numeric_distance_options(state.get("metric_params"))
             and _numeric_distance_options(state.get("effective_metric_params_"))
             and "__sklearn_tags__" not in state and "__sklearn_is_fitted__" not in state
-            and _native_query_bindings(state, state, unused_method=unused))
+            and _native_query_bindings(state, state, unused_method=unused, distance_vote=distance_vote))
 
 
 def _head_query_input(head, coordinates, method):
@@ -1011,7 +1095,7 @@ def _native_callback_context(model, *, full_membership=True, verified_serial_tre
                 or "__sklearn_tags__" in model.__dict__
                 or "__sklearn_is_fitted__" in model.__dict__):
             return False
-        if full_membership and (_SKLEARN_VERSION, _JOBLIB_CALLBACK_VERSION) != ("1.9.1", "1.6.0"):
+        if full_membership and (_SKLEARN_VERSION not in ("1.9.1", "1.10.0") or _JOBLIB_CALLBACK_VERSION != "1.6.0"):
             return False
         jobs = model.n_jobs
         if type(jobs) is int and jobs == 1:

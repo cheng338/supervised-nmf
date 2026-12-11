@@ -12,6 +12,7 @@ import warnings
 
 import numpy as np
 from sklearn.base import BaseEstimator, TransformerMixin, clone
+from sklearn.callback import FitCallback
 from sklearn.decomposition import NMF, PCA
 from sklearn.dummy import DummyClassifier
 from sklearn.exceptions import ConvergenceWarning
@@ -61,7 +62,7 @@ class _FitTransformOnly(BaseEstimator):
         return self.inner.transform(X)
 
 
-class _ReverseFitRows:
+class _ReverseFitRows(FitCallback):
     def __init__(self, only_k=None):
         self.only_k = only_k
 
@@ -359,7 +360,7 @@ class SharedKNNGridTests(unittest.TestCase):
     def test_pipeline_terminal_callback_refit_and_replacement(self):
         from supervised_nmf.study import _KNNTrainingStateCompatibilityError
 
-        class RefitOnIndex:
+        class RefitOnIndex(FitCallback):
             def __init__(self, mode):
                 self.mode = mode
 

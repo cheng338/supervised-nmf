@@ -538,8 +538,8 @@ def test_grouped_kdtree_threshold_errors_precede_selected_or_shared_query(thresh
     Q = np.array([[.25]])
     models = {k: _kd_refit_head(k, leaf_size=1).fit(X, y) for k in (1, 3)}
     reuse = neighbors._KNNQueryReuse(models, Q)
-    before = [model._tree.get_n_calls() for model in models.values()]
+    before = [model._tree.__getstate__()[10] for model in models.values()]
     with pytest.raises(error):
         reuse.predict(1, probabilities=True, decision_threshold=threshold, positive_index=index)
-    assert [model._tree.get_n_calls() for model in models.values()] == before
+    assert [model._tree.__getstate__()[10] for model in models.values()] == before
     assert all(not record["queried"] for record in reuse.query_records())

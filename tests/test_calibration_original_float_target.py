@@ -14,7 +14,7 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score
 from supervised_nmf import evaluation
 
 
-pytestmark = pytest.mark.skipif(sklearn.__version__ not in ("1.9.0", "1.9.1"),
+pytestmark = pytest.mark.skipif(sklearn.__version__ not in ("1.9.0", "1.9.1", "1.10.0"),
                                 reason="Audited sklearn float-to-int64 target check.")
 
 

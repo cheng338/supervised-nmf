@@ -5,6 +5,7 @@ import warnings
 
 import numpy as np
 import pytest
+from sklearn.callback import FitCallback
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
 
@@ -38,7 +39,7 @@ class _SelfRemovingFlag:
         return False
 
 
-class _FlagCallback:
+class _FlagCallback(FitCallback):
     def __init__(self, kind):
         self.kind = kind
 

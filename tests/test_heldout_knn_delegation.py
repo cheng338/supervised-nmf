@@ -24,6 +24,16 @@ UNKNOWN_MESSAGE = ("The active process backend recorded work during prediction. 
                    "Whether it ran the stored KNN distance is unknown.")
 
 
+def _distance_calls(tree):
+    return tree.__getstate__()[10]
+
+
+def _reset_distance_calls(tree):
+    # Preserve the fitted tree and metric while resetting the distance witness.
+    state = tree.__getstate__()
+    tree.__setstate__((*state[:10], 0, *state[11:]))
+
+
 class WorkerDistance:
     def __init__(self, directory):
         self.directory = directory
@@ -285,11 +295,14 @@ def test_new_numeric_delegation_checks_entire_stored_path(inputs, tmp_path, orde
         assert report["diagnostics"][FIELD] == "potentially_incomplete"
 
 
-@pytest.mark.parametrize("helper", ["normalize", "binarize", "row_norms", "check_array"])
+@pytest.mark.parametrize("helper", ["normalize", "binarize", "row_norms", "check_array", "device-body"])
 @pytest.mark.parametrize("route", ["reached", "bypass", "unrelated", "empty"])
 def test_rebound_preprocessing_helper_preserves_unverified_attribution(inputs, tmp_path, monkeypatch, helper, route):
     train, labels, query, truth = inputs
-    step = Normalizer() if helper in ("normalize", "row_norms") else Binarizer(threshold=.7)
+    if helper == "device-body":
+        step = MinMaxScaler()
+    else:
+        step = Normalizer() if helper in ("normalize", "row_norms") else Binarizer(threshold=.7)
     search = GridSearchCV(Pipeline([("pre", step), ("head", _knn(tmp_path))]), {}, cv=2, n_jobs=1).fit(train, labels)
     winner = search.best_estimator_
     head = winner.named_steps["head"]
@@ -299,11 +312,21 @@ def test_rebound_preprocessing_helper_preserves_unverified_attribution(inputs, t
                                    query, truth)
     head.n_jobs = 2
     (tmp_path / "armed").touch()
-    actual_helper = getattr(_data, helper)
+    if helper == "device-body":
+        import sys
+        from types import FunctionType
+        device = getattr(_data, "array_device", None) or _data.device
+        actual_helper = FunctionType(device.__code__, device.__globals__, device.__name__,
+                                    device.__defaults__, device.__closure__)
+        actual_helper.__kwdefaults__ = device.__kwdefaults__
+    else:
+        actual_helper = getattr(_data, helper)
     calls = []
     unrelated_pids = []
 
     def rebound(*args, **kwargs):
+        if helper == "device-body" and sys._getframe(2).f_code.co_qualname != "MinMaxScaler.transform":
+            return actual_helper(*args, **kwargs)
         calls.append(helper)
         transformed = actual_helper(*args, **kwargs)
         if route == "unrelated":
@@ -314,7 +337,13 @@ def test_rebound_preprocessing_helper_preserves_unverified_attribution(inputs, t
             winner.steps[-1] = ("head", dummy)
         return transformed
 
-    monkeypatch.setattr(_data, helper, rebound)
+    if helper == "device-body":
+        def dispatch(*args, **kwargs):
+            return _device_callback(*args, **kwargs)
+        monkeypatch.setitem(device.__globals__, "_device_callback", rebound)
+        monkeypatch.setattr(device, "__code__", dispatch.__code__)
+    else:
+        monkeypatch.setattr(_data, helper, rebound)
     with parallel_config(backend="loky", n_jobs=2, inner_max_num_threads=1):
         if route == "empty":
             assert os.getpid() not in Parallel(n_jobs=2)(delayed(os.getpid)() for _ in range(2))
@@ -599,7 +628,7 @@ def test_stock_search_preserves_worker_coverage_when_vote_erases_query_record(in
         reference = evaluate_classifier(search, query, truth)
     assert reference["status"] == "valid"
     tree = head._tree
-    initial_count = tree.get_n_calls()
+    initial_count = _distance_calls(tree)
     vote_records = []
 
     def vote(distances):
@@ -619,7 +648,7 @@ def test_stock_search_preserves_worker_coverage_when_vote_erases_query_record(in
 
     pids = {int(marker.name.split("-")[1]) for marker in tmp_path.glob("distance-*")}
     assert pids and os.getpid() not in pids
-    assert head._tree is tree and tree.get_n_calls() == initial_count
+    assert head._tree is tree and _distance_calls(tree) == initial_count
     assert len(vote_records) == 2
     assert all(same_backend and previous_tasks > 0 and replaced and tasks == 0
                for same_backend, previous_tasks, replaced, tasks in vote_records)
@@ -748,7 +777,7 @@ def test_fit_only_state_preserves_worker_distance_evidence(inputs, tmp_path, pre
     assert serial["status"] == "valid" and serial["warnings"] == []
     head.n_jobs = 2
     tree = head._tree
-    initial_count = tree.get_n_calls()
+    initial_count = _distance_calls(tree)
     (tmp_path / "armed").touch()
     armed = True
     with parallel_config(backend="loky", n_jobs=2, inner_max_num_threads=1) as config:
@@ -757,7 +786,7 @@ def test_fit_only_state_preserves_worker_distance_evidence(inputs, tmp_path, pre
 
     pids = {int(path.name.split("-")[1]) for path in tmp_path.glob("distance-*")}
     assert pids and os.getpid() not in pids
-    assert head._tree is tree and tree.get_n_calls() == initial_count
+    assert head._tree is tree and _distance_calls(tree) == initial_count
     assert len(votes) == (2 if erase_dispatch else 0)
     assert all(same and tasks > 0 and replaced and empty_tasks == 0 for same, tasks, replaced, empty_tasks in votes)
     assert report["diagnostics"].get(FIELD) == "potentially_incomplete"
@@ -865,18 +894,18 @@ def test_inline_query_with_reset_counter_preserves_observed_distance_warning(inp
     votes = []
 
     def vote(distances):
-        votes.append(tree.get_n_calls())
-        tree.reset_n_calls()
+        votes.append(_distance_calls(tree))
+        _reset_distance_calls(tree)
         return np.ones_like(distances)
 
     head.weights, head.n_jobs = vote, -1
-    tree.reset_n_calls()
+    _reset_distance_calls(tree)
     monkeypatch.setenv("LOKY_MAX_CPU_COUNT", "1")
     (tmp_path / "armed").touch()
     with parallel_config(backend="loky", n_jobs=2, inner_max_num_threads=1):
         report = evaluate_classifier(search, query, truth)
     pids = {int(path.name.split("-")[1]) for path in tmp_path.glob("distance-*")}
-    assert pids == {os.getpid()} and len(votes) == 2 and min(votes) > 0 and tree.get_n_calls() == 0
+    assert pids == {os.getpid()} and len(votes) == 2 and min(votes) > 0 and _distance_calls(tree) == 0
     assert report["warnings"] == [{"category": "ConvergenceWarning", "message": "warning from the delegated distance"}]
     assert report["status"] == "provisional_nonconvergence"
     assert FIELD not in report["diagnostics"] and ATTRIBUTION not in report["diagnostics"]
@@ -990,7 +1019,7 @@ def test_table_output_naming_preserves_public_knn_provenance(inputs, tmp_path, f
     assert not bypass or len(public_names) == 2
     head.n_jobs = 2
     tree = head._tree
-    before = tree.get_n_calls()
+    before = _distance_calls(tree)
     (tmp_path / "armed").touch()
     armed = True
     with parallel_config(backend="loky", n_jobs=2, inner_max_num_threads=1) as config:
@@ -999,7 +1028,7 @@ def test_table_output_naming_preserves_public_knn_provenance(inputs, tmp_path, f
         last_tasks = backend.parallel.n_dispatched_tasks
 
     distance_pids = {int(path.name.split("-")[1]) for path in tmp_path.glob("distance-*")}
-    assert winner.named_steps["head"] is head and head._tree is tree and tree.get_n_calls() == before
+    assert winner.named_steps["head"] is head and head._tree is tree and _distance_calls(tree) == before
     assert name_calls == public_names
     if bypass:
         assert not distance_pids and len(other_pids) == 4 and os.getpid() not in other_pids
@@ -1041,13 +1070,13 @@ def test_nested_loky_worker_with_positive_width_and_reset_vote_keeps_inline_warn
             counts = []
 
             def vote(distances):
-                counts.append(tree.get_n_calls())
-                tree.reset_n_calls()
+                counts.append(_distance_calls(tree))
+                _reset_distance_calls(tree)
                 return np.ones_like(distances)
 
             head.weights = vote
             head.n_jobs = 2
-            tree.reset_n_calls()
+            _reset_distance_calls(tree)
             (directory / "armed").touch()
             with parallel_config(backend=LokyBackend(nesting_level=1)):
                 if name == "native":
@@ -1062,7 +1091,7 @@ def test_nested_loky_worker_with_positive_width_and_reset_vote_keeps_inline_warn
                 else:
                     report = evaluate_classifier(search, query, truth)
                     assert counts == native_counts
-            assert len(counts) == 2 and min(counts) > 0 and tree.get_n_calls() == 0
+            assert len(counts) == 2 and min(counts) > 0 and _distance_calls(tree) == 0
             assert {marker.name for marker in directory.glob("distance-*")} == {f"distance-{os.getpid()}"}
 
         assert report["warnings"] == expected_warnings
@@ -1122,7 +1151,7 @@ def _check_public_distance_and_evaluation(model, head, query, truth, directory, 
     (directory / "armed").touch()
     native_calls = None
     for operation in ("native", "evaluation"):
-        before = head._tree.get_n_calls()
+        before = _distance_calls(head._tree)
         with parallel_config(backend="loky", n_jobs=2, inner_max_num_threads=1) as config:
             if operation == "native":
                 with warnings.catch_warnings(record=True) as caught:
@@ -1135,7 +1164,7 @@ def _check_public_distance_and_evaluation(model, head, query, truth, directory, 
             last = config["backend"].parallel
             assert last._backend is config["backend"]
             assert (last.n_dispatched_tasks == 0) == (vote is not None and vote.erase)
-        assert head._tree.get_n_calls() == before
+        assert _distance_calls(head._tree) == before
         markers = list(directory.glob("distance-*"))
         pids = {int(path.name.split("-")[1]) for path in markers}
         assert pids and os.getpid() not in pids
@@ -1266,9 +1295,9 @@ def _compiled_public_evidence(inputs, directory, route, form):
         head.weights = vote.weights
 
     tree = head._tree
-    initial = tree.get_n_calls()
+    initial = _distance_calls(tree)
     reference = evaluate_classifier(model, query, truth)
-    assert reference["status"] == "valid" and tree.get_n_calls() > initial
+    assert reference["status"] == "valid" and _distance_calls(tree) > initial
     (directory / "armed").touch()
     if not standard_distance:
         with pytest.warns(ConvergenceWarning, match="warning from the delegated distance"):
@@ -1280,7 +1309,7 @@ def _compiled_public_evidence(inputs, directory, route, form):
     head.n_jobs = 2
     observations = {}
     for operation in ("native", "evaluation"):
-        before = tree.get_n_calls()
+        before = _distance_calls(tree)
         with parallel_config(backend="loky", n_jobs=2, inner_max_num_threads=1) as config:
             if operation == "native":
                 with warnings.catch_warnings(record=True) as caught:
@@ -1294,7 +1323,7 @@ def _compiled_public_evidence(inputs, directory, route, form):
             count = batch.n_dispatched_tasks
             assert batch._backend is config["backend"] and batch._cached_effective_n_jobs == 2
             assert (count == 0) == (vote is not None)
-        assert head._tree is tree and tree.get_n_calls() == before
+        assert head._tree is tree and _distance_calls(tree) == before
         markers = list(directory.glob("distance-*"))
         pids = sorted(int(path.name.split("-")[1]) for path in markers)
         assert bool(pids) == (not standard_distance) and os.getpid() not in pids
@@ -1305,7 +1334,7 @@ def _compiled_public_evidence(inputs, directory, route, form):
             assert vote.calls == [os.getpid(), os.getpid()]
             vote.calls.clear()
         observations[operation] = dict(distance_pids=pids, final_tasks=count,
-                                       parent_tree_count_before=before, parent_tree_count_after=tree.get_n_calls())
+                                       parent_tree_count_before=before, parent_tree_count_after=_distance_calls(tree))
         if operation == "native":
             for path in markers:
                 path.unlink()
@@ -1370,12 +1399,12 @@ def test_vote_jobs_do_not_locate_a_negative_width_distance(inputs, tmp_path, mon
     votes = []
 
     def vote(distances):
-        before = tree.get_n_calls()
+        before = _distance_calls(tree)
         if process_distance:
             tree.query(np.asarray(head._fit_X[:1]), k=1)
-        after = tree.get_n_calls()
+        after = _distance_calls(tree)
         if mode == "inline-reset":
-            tree.reset_n_calls()
+            _reset_distance_calls(tree)
         batch = Parallel(n_jobs=2)
         blocks = batch(delayed(weight_block)(part) for part in np.array_split(distances, 2))
         assert backend.parallel is batch and batch._backend is backend and batch.n_dispatched_tasks == 2
@@ -1383,7 +1412,7 @@ def test_vote_jobs_do_not_locate_a_negative_width_distance(inputs, tmp_path, mon
         return np.concatenate([weights for _, weights in blocks])
 
     head.weights, head.n_jobs = vote, jobs
-    tree.reset_n_calls()
+    _reset_distance_calls(tree)
     (tmp_path / "armed").touch()
     with parallel_config(backend="loky", n_jobs=2, inner_max_num_threads=1) as config:
         backend = config["backend"]
@@ -1393,7 +1422,7 @@ def test_vote_jobs_do_not_locate_a_negative_width_distance(inputs, tmp_path, mon
     pids = {int(path.name.split("-")[1]) for path in tmp_path.glob("distance-*")}
     assert parent in pids and bool(pids - {parent}) == process_distance
     assert len(votes) == 2 and all(len(pids) == 2 and parent not in pids for _, _, pids in votes)
-    assert (votes[0][0] == 0) == process_distance and (tree.get_n_calls() == 0) == (mode == "inline-reset")
+    assert (votes[0][0] == 0) == process_distance and (_distance_calls(tree) == 0) == (mode == "inline-reset")
     assert all((after > before) == process_distance for before, after, _ in votes)
     disposition = (report["status"], report["diagnostics"].get(FIELD), report["diagnostics"].get(ATTRIBUTION))
     positive = ("provisional_worker_warning_coverage", "potentially_incomplete", None)
@@ -1538,7 +1567,7 @@ def _exercise_negative_width_hook(train, labels, query, truth, directory, *, aud
         # The distance callback warns on the first use of its marker per process.
         for marker in directory.glob("distance-*"):
             marker.unlink()
-        tree.reset_n_calls()
+        _reset_distance_calls(tree)
         votes.clear()
         resolver_calls = 0
         context = patch.object(backends, "cpu_count", resolver) if audit_role is None else nullcontext()
@@ -1698,7 +1727,7 @@ def test_public_table_conversion_does_not_locate_a_worker_distance(
     assert reference["status"] == "valid"
     head.n_jobs = 2
     tree = head._tree
-    tree_before = tree.get_n_calls()
+    tree_before = _distance_calls(tree)
     parent = os.getpid()
     original = tables.DataFrame.__array__
     failure = "table conversion stopped before the fitted distance"
@@ -1746,7 +1775,7 @@ def test_public_table_conversion_does_not_locate_a_worker_distance(
         request.node.user_properties.append((phase + "_child_evidence", json.dumps(trace)))
         for marker in markers:
             marker.rename(tmp_path / (phase + "-" + marker.name))
-        assert winner.named_steps["head"] is head and head._tree is tree and tree.get_n_calls() == tree_before
+        assert winner.named_steps["head"] is head and head._tree is tree and _distance_calls(tree) == tree_before
 
     request.node.user_properties.append(("reported_fields", json.dumps({
         "status": report["status"], FIELD: report["diagnostics"].get(FIELD),
@@ -1943,12 +1972,12 @@ def test_failed_vote_after_empty_job_preserves_distance_coverage(inputs, tmp_pat
             assert empty([]) == []
             assert empty is not previous and backend.parallel is empty and empty._backend is backend
             assert empty._cached_effective_n_jobs == 2 and empty.n_dispatched_tasks == 0
-            votes.append((os.getpid(), distances.shape, tree.get_n_calls()))
+            votes.append((os.getpid(), distances.shape, _distance_calls(tree)))
             warnings.warn(warning["message"], UserWarning)
             raise RuntimeError(message)
 
         head.set_params(n_jobs=jobs, weights=weights)
-        before = tree.get_n_calls()
+        before = _distance_calls(tree)
         (directory / "armed").touch()
         with parallel_config(backend="loky", n_jobs=2, inner_max_num_threads=1) as config:
             backend = config["backend"]
@@ -1965,7 +1994,7 @@ def test_failed_vote_after_empty_job_preserves_distance_coverage(inputs, tmp_pat
                 error = (report.get("error_type"), report.get("error"))
                 messages = report["warnings"]
         pids = {int(path.name.split("-")[1]) for path in directory.glob("distance-*")}
-        after = tree.get_n_calls()
+        after = _distance_calls(tree)
         assert head._tree is tree and votes == [(parent, (len(query), 3), after)]
         assert error == ("RuntimeError", message)
         if jobs == 2:
@@ -1997,13 +2026,13 @@ def test_nested_thread_vote_failure_with_independent_main_thread_job(inputs, tmp
         directory.mkdir()
         head = _knn(directory).fit(train, labels)
         head.n_jobs = 2
-        head._tree.reset_n_calls()
+        _reset_distance_calls(head._tree)
         backend = LokyBackend(nesting_level=1)
         at_vote, job_finished = Event(), Event()
         votes = []
 
         def vote(distances):
-            votes.append((get_ident(), head._tree.get_n_calls(), distances.shape))
+            votes.append((get_ident(), _distance_calls(head._tree), distances.shape))
             at_vote.set()
             assert job_finished.wait(timeout=90)
             warnings.warn("caller reached its vote", UserWarning)
@@ -2087,15 +2116,15 @@ def _nested_process_width_trial(mode, root, parent_pid, evaluator_source):
         head = KNeighborsClassifier(algorithm="ball_tree", n_neighbors=3, n_jobs=1,
                                     metric=distance).fit(train, labels)
         tree = head._tree
-        tree.reset_n_calls()
+        _reset_distance_calls(tree)
         tree.query(train[:1], k=1)
-        seed_count = tree.get_n_calls()
+        seed_count = _distance_calls(tree)
         assert seed_count > 0
         calls = []
 
         def vote(distances):
-            calls.append(tree.get_n_calls())
-            tree.reset_n_calls()
+            calls.append(_distance_calls(tree))
+            _reset_distance_calls(tree)
             tree.query(train[:1], k=1)
             return np.ones_like(distances)
 
@@ -2116,7 +2145,7 @@ def _nested_process_width_trial(mode, root, parent_pid, evaluator_source):
                 report = evaluate_classifier(head, query, truth)
             assert getattr(process_backend, "parallel", None) is previous
         assert len(calls) == 2 and all(count > seed_count for count in calls)
-        assert tree.get_n_calls() == seed_count
+        assert _distance_calls(tree) == seed_count
         assert {p.name for p in directory.glob("distance-*")} == {f"distance-{os.getpid()}"}
     assert report["warnings"] == expected_warnings
     np.testing.assert_array_equal(report["predictions"]["predicted_labels"], expected_labels)
@@ -2192,19 +2221,19 @@ def test_unknown_width_inline_distance_with_restored_positive_counter(inputs, tm
         if not fail and phase == "evaluation":
             serial = evaluate_classifier(model, query, truth)
         tree = model._tree
-        tree.reset_n_calls()
+        _reset_distance_calls(tree)
         tree.query(train[:1], k=1)
-        seed = tree.get_n_calls()
+        seed = _distance_calls(tree)
         assert seed > 0
         vote_counts = []
         message = "vote restored the caller's distance counter"
 
         def vote(distances):
-            vote_counts.append(tree.get_n_calls())
+            vote_counts.append(_distance_calls(tree))
             assert getattr(backend, "parallel", None) is assignments[-1]
-            tree.reset_n_calls()
+            _reset_distance_calls(tree)
             tree.query(train[:1], k=1)
-            assert tree.get_n_calls() == seed
+            assert _distance_calls(tree) == seed
             if vote_job:
                 job = JoblibParallel(n_jobs=2, batch_size=1)
                 pids = job(joblib_delayed(os.getpid)() for _ in range(2))
@@ -2239,7 +2268,7 @@ def test_unknown_width_inline_distance_with_restored_positive_counter(inputs, tm
                 report = evaluate_classifier(model, query, truth)
             assert getattr(backend, "parallel", None) is assignments[-1]
         assert len(vote_counts) == (1 if fail else 2) and all(count > seed for count in vote_counts)
-        assert tree.get_n_calls() == seed and native_resolutions == len(resolver_calls) > 0
+        assert _distance_calls(tree) == seed and native_resolutions == len(resolver_calls) > 0
         assert set(resolver_calls) == {parent}
         assert {p.name for p in directory.glob("distance-*")} == {f"distance-{parent}"}
 
@@ -2302,7 +2331,7 @@ def test_raw_polars_conversion_preserves_actual_search_behavior(inputs, tmp_path
     reference = evaluate_classifier(reference_model, inputs[2] if outcome == "bypass" else query, truth)
     head.n_jobs = 2
     tree = head._tree
-    before = tree.get_n_calls()
+    before = _distance_calls(tree)
     original = pl.DataFrame.__array__
     calls = []
     message = "raw Polars conversion stopped before the stored KNN"
@@ -2341,7 +2370,7 @@ def test_raw_polars_conversion_preserves_actual_search_behavior(inputs, tmp_path
         pids = {int(path.name.split("-")[1]) for path in markers}
         assert bool(pids) == (outcome == "forward") and os.getpid() not in pids
         assert calls and all(len(children) == 2 and os.getpid() not in children for children in calls)
-        assert winner.named_steps["head"] is head and head._tree is tree and tree.get_n_calls() == before
+        assert winner.named_steps["head"] is head and head._tree is tree and _distance_calls(tree) == before
         phase_calls.append(len(calls))
         for path in markers:
             path.rename(tmp_path / (phase + "-" + path.name))
@@ -2489,7 +2518,7 @@ def _scheduler_audit_trial(target_name, state):
             deltas = {}
             with parallel_config(backend=backend, n_jobs=2, inner_max_num_threads=1):
                 previous = getattr(backend, "parallel", None)
-                before = tree.get_n_calls()
+                before = _distance_calls(tree)
                 state["phase"] = "native"
                 try:
                     with warnings.catch_warnings(record=True) as caught:
@@ -2501,15 +2530,15 @@ def _scheduler_audit_trial(target_name, state):
                                 head.predict(query)
                 finally:
                     state["phase"] = None
-                deltas["native"] = tree.get_n_calls() - before
+                deltas["native"] = _distance_calls(tree) - before
                 assert getattr(backend, "parallel", None) is previous
-                before = tree.get_n_calls()
+                before = _distance_calls(tree)
                 state["phase"] = "evaluation"
                 try:
                     report = evaluate_classifier(head, query, truth)
                 finally:
                     state["phase"] = None
-                deltas["evaluation"] = tree.get_n_calls() - before
+                deltas["evaluation"] = _distance_calls(tree) - before
                 assert getattr(backend, "parallel", None) is previous
 
             # Cold import can decline an optional audited declaration. No

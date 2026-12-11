@@ -166,15 +166,16 @@ def _distance_counter(tree):
             continue
         query = vars(binary).get("query")
         read = vars(binary).get("__getstate__")
-        count = vars(binary).get("get_n_calls")
-        if query is None or read is None or count is None or getattr_static(tree, "query", None) is not query:
+        if query is None or read is None or getattr_static(tree, "query", None) is not query:
             return None
         try:
             state = read(tree)
         except (AttributeError, BufferError, TypeError, ValueError):
             return None
         if type(state) is tuple and len(state) == 13 and type(state[10]) is int and type(state[11]) is metric:
-            return count, state[10]
+            # The immutable state descriptor already supplies the counter.
+            # Calling get_n_calls would add a diagnostic warning in sklearn 1.10.
+            return read, state[10]
     return None
 
 
@@ -744,7 +745,7 @@ def _query_failure_stage(error, operation, route):
 def _worker_evidence(observation, estimator, completed, delegation, error, operation, failure_route, tasks):
     from ._knn_execution import _stored, _UNKNOWN
 
-    backend, _, jobs, inline_before, tree, (count, before) = observation
+    backend, _, jobs, inline_before, tree, (read_state, before) = observation
     if delegation == "unverified" or inline_before is _UNKNOWN:
         # A transform can change and restore the stored worker width. Only
         # the actual new assignment is described by this informational note.
@@ -756,7 +757,7 @@ def _worker_evidence(observation, estimator, completed, delegation, error, opera
             return "unverified" if tasks else None
         if inline_before is not inline_after:
             inline = None
-    local_distance = count(tree) != before
+    local_distance = read_state(tree)[10] != before
     if completed and inline is None:
         # A caller-side vote can reset and restore any prior tree count.
         # Its final value cannot locate a query of unresolved worker width.

@@ -723,6 +723,16 @@ def _plain_order_parameters(value, depth=0):
     return False
 
 
+# On sklearn 1.10 the default Pipeline can transform validation metadata.
+# Shared calibration fits it with X and y only, so no such input is supplied.
+_PIPELINE_TRANSFORM_INPUT_DEFAULT = signature(Pipeline).parameters["transform_input"].default
+
+
+def _default_validation_input(value):
+    return (type(value) is tuple and len(value) == 1 and type(value[0]) is str
+            and value == ("X_val",) and value == _PIPELINE_TRANSFORM_INPUT_DEFAULT)
+
+
 def _scalar_independent_template(estimator):
     """Recognize fixed pipelines whose parameters cannot share a record's storage."""
     if type(estimator) is not Pipeline or type(estimator.steps) is not list:
@@ -731,6 +741,8 @@ def _scalar_independent_template(estimator):
     def primitive_settings(model, omit=None):
         def plain(values):
             return all(any(type(value) is cls for cls in (type(None), bool, int, float, str))
+                       or (type(model) is Pipeline and type(name) is str
+                           and name == "transform_input" and _default_validation_input(value))
                        for name, value in values.items() if name != omit)
 
         # Check instance overrides before calling a stock parameter accessor.
@@ -765,7 +777,9 @@ def _fold_order_eligible(configured, kind):
                 return False
             shell = {name: value for name, value in configured.get_params(deep=False).items()
                      if name != "steps"}
-            if not _plain_order_parameters(shell) or getattr(configured, "transform_input", None) is not None:
+            transform_input = shell.get("transform_input")
+            if not _plain_order_parameters(shell) or (transform_input is not None
+                                                       and not _default_validation_input(transform_input)):
                 return False
             if not all(type(name) is str and _plain_order_parameters(part.get_params(deep=False))
                        for name, part in steps):

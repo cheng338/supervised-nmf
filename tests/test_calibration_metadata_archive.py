@@ -1116,7 +1116,7 @@ def test_legacy_screening_uses_recorded_sklearn_version_for_stock_scaler(tmp_pat
                                       refit=False, checkpoint_path=path)
     original = evaluation.load_calibration_report(path)
     use_legacy_screening_evidence(original)
-    for version in ("1.9.0", "1.9.1", "unknown", None):
+    for version in ("1.9.0", "1.9.1", "1.10.0", "unknown", None):
         report = deepcopy(original)
         software = report["identity"]["software"]
         if version is None:
@@ -1126,13 +1126,13 @@ def test_legacy_screening_uses_recorded_sklearn_version_for_stock_scaler(tmp_pat
         report["fingerprint"] = evaluation._digest(report["identity"])
         save(path, report)
         for digest in (None, sha256(path.read_bytes()).hexdigest()):
-            if version in ("1.9.0", "1.9.1"):
+            if version in ("1.9.0", "1.9.1", "1.10.0"):
                 assert evaluation.load_calibration_report(path, expected_sha256=digest) == report
             else:
                 with pytest.raises(ValueError, match="cannot be verified from the legacy screening evidence"):
                     evaluation.load_calibration_report(path, expected_sha256=digest)
 
-        if version in ("1.9.0", "1.9.1"):
+        if version in ("1.9.0", "1.9.1", "1.10.0"):
             diagnostics = report["screening_diagnostics"]
             diagnostics["candidates"][0]["screens"] = []
             diagnostics["inactive_parameters"][0]["candidate_indices"].remove(0)

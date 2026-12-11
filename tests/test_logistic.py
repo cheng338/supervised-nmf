@@ -24,6 +24,38 @@ from supervised_nmf.study import calibration_knn_grid
 
 
 class LogisticClassifierTests(unittest.TestCase):
+    def test_default_strength_fits_under_strict_future_warnings(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            for strength in (1.0, 1):
+                with self.subTest(strength_type=type(strength)):
+                    fitted = self.model(logistic_C=strength).fit(self.X, self.y)
+                    self.assertEqual(fitted.predict(self.X[:3]).shape, (3,))
+
+    def test_comparison_logistic_routes_fit_callback_validation_data(self):
+        from sklearn import config_context
+        from sklearn import __version__
+
+        if __version__ != "1.10.0":
+            self.skipTest("Requires callback metadata routing for logistic regression.")
+        from sklearn.callback import FitCallback
+        observed = []
+
+        class Observe(FitCallback):
+            def on_fit_task_begin(self, estimator, context, *, X_val=None, **kwargs):
+                if X_val is not None:
+                    observed.append(X_val.copy())
+
+        baseline, _ = comparison_models(classifier="logistic")["raw_logistic"]
+        with config_context(enable_metadata_routing=True):
+            callback = Observe().set_on_fit_task_begin_request(X_val=True)
+            baseline.named_steps["logistic"].set_callbacks(callback)
+            baseline.fit(self.X, self.y, X_val=self.X[:3])
+        self.assertTrue(observed)
+        expected = baseline.named_steps["scale"].transform(self.X[:3])
+        for received in observed:
+            np.testing.assert_array_equal(received, expected)
+
     def setUp(self):
         self.limits = threadpool_limits(limits=1)
         self.addCleanup(self.limits.restore_original_limits)

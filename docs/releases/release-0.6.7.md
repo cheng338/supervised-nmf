@@ -5,6 +5,18 @@ and multiplicative updates (MU). It also lets calibration use warning
 observations from eligible SPA projection workers and infers the fold count
 when callers supply their own splits.
 
+## Using scikit-learn 1.10
+
+When evaluating a distance-weighted cosine KNN on its fitted array, the
+evaluator preserves the fitted estimator's predictions, including for a
+zero row. Calibration also recognizes the new default for
+`Pipeline.transform_input` when only the training matrix and labels are
+supplied. Custom fit callbacks on scikit-learn 1.10 must inherit from
+`sklearn.callback.FitCallback`. The logistic comparison pipelines forward
+requested validation data to their fit callbacks. See the
+[compatibility notes](../compatibility.md) for the effect of scikit-learn's
+deprecation of explicit logistic `C` settings.
+
 ## Upgrading a CD or MU analysis
 
 New CD and MU classifiers use `nmf_input_scaling="training_mean"`. After

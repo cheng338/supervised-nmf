@@ -68,7 +68,7 @@ def run_grid(problem, directory, kind="raw", ks=(1, 3, 48), *, model=None, grid=
 
 def native_proof_runtime():
     # Other supported dependency versions deliberately retain native fallback.
-    return (sklearn.__version__, joblib.__version__) == ("1.9.1", "1.6.0")
+    return sklearn.__version__ in ("1.9.1", "1.10.0") and joblib.__version__ == "1.6.0"
 
 
 @pytest.mark.parametrize("unit", ["ns", "D"])

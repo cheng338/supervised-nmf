@@ -18,7 +18,7 @@ from supervised_nmf import ConcurrentOperationError
 
 
 ORDINARY = dict(divide="warn", over="warn", under="ignore", invalid="warn")
-QUALIFIED_RUNTIME = sklearn.__version__ == "1.9.1" and joblib.__version__ == "1.6.0"
+QUALIFIED_RUNTIME = sklearn.__version__ in ("1.9.1", "1.10.0") and joblib.__version__ == "1.6.0"
 requires_qualified_runtime = pytest.mark.skipif(
     not QUALIFIED_RUNTIME,
     reason="The stock serial brute full-membership proof requires a qualified pair.",

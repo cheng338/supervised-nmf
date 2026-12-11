@@ -6,6 +6,7 @@ that temporary worker pools cannot affect the rest of the test suite.
 """
 
 from copy import deepcopy
+from itertools import product
 import json
 from numbers import Integral
 import os
@@ -380,6 +381,10 @@ class ProjectionExecutionTests(unittest.TestCase):
                         workers = _SingleReadCount(1)
                         model = NMFClassifier(projection_workers=workers, **params)
                         model.set_score_request(sample_weight=alias)
+                        if type(alias) is np.str_ and hasattr(model._metadata_request.score, "add_auto_request"):
+                            # sklearn 1.10 also clones stored composite and callback requests.
+                            model._metadata_request.fit_predict.add_auto_request("unused")
+                            model._metadata_request.on_fit_task_end.add_auto_request("unused")
                         actual = model.fit_transform(train, labels)
                         np.testing.assert_array_equal(actual, reference)
                         self.assertTrue(workers.used)
@@ -397,8 +402,11 @@ class ProjectionExecutionTests(unittest.TestCase):
 
         train, labels = self.train, self.labels
         with config_context(enable_metadata_routing=True):
-            for base in (str, np.str_):
-                with self.subTest(alias_base=base):
+            locations = ["score"]
+            if hasattr(NMFClassifier().get_metadata_routing().score, "add_auto_request"):
+                locations.extend(("callback", "composite"))
+            for base, location in product((str, np.str_), locations):
+                with self.subTest(alias_base=base, location=location):
                     workers = CountReads(1)
                     model = NMFClassifier(n_components=4, solver="cd", screening="none",
                                           random_state=42, projection_workers=workers)
@@ -413,7 +421,14 @@ class ProjectionExecutionTests(unittest.TestCase):
                             nested_reads.append((after_fit - before, workers.reads - after_fit))
                             return self
 
-                    model.set_score_request(sample_weight=ActiveAlias("weights"))
+                    alias = ActiveAlias("weights")
+                    if location == "score":
+                        model.set_score_request(sample_weight=alias)
+                    else:
+                        model.set_score_request(sample_weight=True)
+                        request = model._metadata_request
+                        node = request.on_fit_task_begin if location == "callback" else request.fit_transform
+                        node.add_auto_request(alias)
                     model.fit_transform(train, labels)
                     self.assertEqual(nested_reads, [(1, 1)])
 

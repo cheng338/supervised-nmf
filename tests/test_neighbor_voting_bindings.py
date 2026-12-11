@@ -12,6 +12,8 @@ if __name__ == "__main__":
 
 import numpy as np
 import pytest
+from scipy import stats
+from scipy.stats import _stats_py
 import sklearn
 from sklearn.neighbors import _base, _classification
 from sklearn.utils import extmath, fixes
@@ -22,7 +24,8 @@ from tests.test_full_query_direct_methods import (
 )
 
 
-DEFINITIONS = {"_mode": fixes, "weighted_mode": extmath, "_get_weights": _base}
+MODE = "mode" if sklearn.__version__ == "1.10.0" else "_mode"
+DEFINITIONS = {MODE: _stats_py if MODE == "mode" else fixes, "weighted_mode": extmath, "_get_weights": _base}
 
 
 def compare_votes(name, events, selected_changed):
@@ -31,7 +34,7 @@ def compare_votes(name, events, selected_changed):
     X, y, folds = problem()
     train, valid = folds[0]
     training, query = X[train], X[valid]
-    weights = "uniform" if name == "_mode" else "distance"
+    weights = "uniform" if name == MODE else "distance"
     for counts in ((1, 3), (1, 3, 12)):
         models = {k: head(k).set_params(weights=weights).fit(training, y[train]) for k in counts}
         for probabilities in (False, True):
@@ -63,7 +66,7 @@ def compare_votes(name, events, selected_changed):
 def check_changes(name, directory):
     events = []
 
-    def class_one(labels, *args, axis=0):
+    def class_one(labels, *args, axis=0, keepdims=False):
         events.append(labels.shape[1])
         mode = np.ones((len(labels), 1), dtype=np.intp)
         return mode, mode.copy()
@@ -76,27 +79,28 @@ def check_changes(name, directory):
 
     replacement = farthest if name == "_get_weights" else class_one
     definition = DEFINITIONS[name]
+    lookup = stats if name == "mode" else _classification
     assert "supervised_nmf" not in sys.modules
     with threadpool_limits(1):
         # Replace both aliases before the first capture, then replace each alias
         # independently after a stock query has populated the method cache.
-        for owners in ((definition, _classification), (_classification,), (definition,)):
+        for owners in ((definition, lookup), (lookup,), (definition,)):
             with ExitStack() as stack:
                 for owner in owners:
                     stack.enter_context(patch.object(owner, name, replacement))
-                compare_votes(name, events, _classification in owners)
-                if name == "_mode" and len(owners) == 2:
+                compare_votes(name, events, lookup in owners)
+                if name == MODE and len(owners) == 2:
                     scores = assert_public_grid("brute", (1, 3, 12), directory / "altered", events)
                     assert [row[0] for row in scores[12]] == [0.75, 0.5]
             assert_stock_full_query()
-        if name == "_mode":
+        if name == MODE:
             scores = assert_public_grid("brute", (1, 3, 12), directory / "restored", events)
             assert [row[0] for row in scores[12]] == [0.25, 0.5]
 
 
 @pytest.mark.skipif(
-    sklearn.__version__ not in {"1.9.0", "1.9.1"},
-    reason="These probes exercise private voting functions in scikit-learn 1.9.0 and 1.9.1.",
+    sklearn.__version__ not in {"1.9.0", "1.9.1", "1.10.0"},
+    reason="These probes exercise the audited scikit-learn voting functions.",
 )
 @pytest.mark.parametrize("name", DEFINITIONS)
 def test_selected_voting_bindings(name, tmp_path):
@@ -123,6 +127,36 @@ def test_selected_full_head_retains_fitted_state_validation(tmp_path, monkeypatc
             scores = assert_public_grid("brute", (1, 3, 12), tmp_path / "validation", events)
             assert all(row == (None, "RuntimeError", "selected full-width validation") for row in scores[12])
             assert_selected_probabilities("brute", (1, 3, 12), events)
+        assert_stock_full_query()
+
+
+@pytest.mark.skipif(MODE != "mode", reason="Requires the SciPy mode voting route.")
+@pytest.mark.parametrize("warm", [False, True])
+def test_mode_result_conversion_and_signature_preserve_selected_vote(tmp_path, monkeypatch, warm):
+    from supervised_nmf import _neighbors
+
+    events = []
+    mode = stats.mode
+    cell = dict(zip(mode.__code__.co_freevars, mode.__closure__, strict=True))["tuple_to_result"]
+    original = cell.cell_contents
+
+    def class_one(mode, count):
+        events.append(len(np.atleast_1d(mode)))
+        return original(np.ones_like(mode), count)
+
+    monkeypatch.setattr(_neighbors, "_QUERY_BINDINGS", {})
+    with threadpool_limits(1):
+        if warm:
+            assert_stock_full_query()
+        with monkeypatch.context() as change:
+            change.setattr(cell, "cell_contents", class_one)
+            scores = assert_public_grid("brute", (1, 3, 12), tmp_path / "changed", events)
+            assert events and [row[0] for row in scores[12]] == [0.75, 0.5]
+        assert_stock_full_query()
+        with monkeypatch.context() as change:
+            import inspect
+            change.setattr(mode.__wrapped__, "__signature__", inspect.signature(mode.__wrapped__), raising=False)
+            compare_votes(MODE, events, False)
         assert_stock_full_query()
 
 

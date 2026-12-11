@@ -206,7 +206,7 @@ class CacheChangingClassifier(ClassifierMixin, BaseEstimator):
 
 @pytest.mark.parametrize("swap", [True, False])
 def test_object_scalar_observation_preserves_executed_lookup(tmp_path, swap):
-    if sklearn.__version__ not in ("1.9.0", "1.9.1") or np.__version__ not in ("1.26.3", "2.2.6"):
+    if sklearn.__version__ not in ("1.9.0", "1.9.1", "1.10.0") or np.__version__ not in ("1.26.3", "2.2.6"):
         pytest.skip("The scalar callback reproduces a specific sklearn lookup order.")
     path = tmp_path / "object-scalars.json"
     dtype = np.dtype("U1", metadata={"unique": np.array([], dtype="U1")})
@@ -418,7 +418,7 @@ def test_object_target_observations_distinguish_request_and_scored_fold(tmp_path
 
 
 def test_uncached_plain_object_stock_tree_has_only_its_two_fitted_classes(tmp_path):
-    if sklearn.__version__ not in ("1.9.0", "1.9.1"):
+    if sklearn.__version__ not in ("1.9.0", "1.9.1", "1.10.0"):
         pytest.skip("The archived stock tree implementation is verified on these releases.")
     path = tmp_path / "stock-object.json"
     y = np.array(list("aaabbbbb" * 2), dtype=object)
@@ -446,7 +446,7 @@ def test_uncached_plain_object_stock_tree_has_only_its_two_fitted_classes(tmp_pa
 
 
 def _stock_string_report(path, tree, dtype):
-    if sklearn.__version__ not in ("1.9.0", "1.9.1"):
+    if sklearn.__version__ not in ("1.9.0", "1.9.1", "1.10.0"):
         pytest.skip("The archived stock tree implementation is verified on these releases.")
     y = np.array(list("aaabbbbb" * 2), dtype=dtype)
     x = np.zeros((len(y), 1))
@@ -544,7 +544,7 @@ class UncachedLookupClassifier(CacheChangingClassifier):
 
 @pytest.mark.parametrize("install", [True, False])
 def test_uncached_object_lookup_records_the_scorer_matrix(tmp_path, monkeypatch, install):
-    if sklearn.__version__ not in ("1.9.0", "1.9.1") or np.__version__ not in ("1.26.3", "2.2.6"):
+    if sklearn.__version__ not in ("1.9.0", "1.9.1", "1.10.0") or np.__version__ not in ("1.26.3", "2.2.6"):
         pytest.skip("The callback reproduces a specific scorer lookup order.")
 
     def private_truth(repeats):

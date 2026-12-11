@@ -30,21 +30,28 @@ class TextBuffer(np.void):
 
 
 class VoidPredictions(ClassifierMixin, BaseEstimator):
+    def __init__(self, cached=False):
+        self.cached = cached
+
     def fit(self, X, y):
         self.classes_ = np.unique(y)
         return self
 
     def predict(self, X):
         text = np.array(list("aaabbbab"), dtype="U1")[X[:, 0].astype(int)]
-        result = text.view(np.dtype((TextBuffer, "V4")))
+        dtype = np.dtype((TextBuffer, "V4"))
+        if self.cached:
+            dtype = np.dtype(dtype, metadata={"unique": np.array(["a", "b"])})
+        result = text.view(dtype)
         TextBuffer.original = result
         return result
 
 
-def test_custom_void_predictions_use_the_scorers_observed_matrix(tmp_path):
+@pytest.mark.parametrize("cached", [False, True])
+def test_custom_void_predictions_use_the_scorers_observed_matrix(tmp_path, cached):
     x = np.arange(8)[:, None]
     y = np.array(list("aaaabbbb"))
-    model = VoidPredictions()
+    model = VoidPredictions(cached=cached)
     TextBuffer.probes = 0
     predictions = model.predict(x)
     assert predictions.dtype.kind == "V" and predictions.dtype.type is TextBuffer
@@ -54,9 +61,17 @@ def test_custom_void_predictions_use_the_scorers_observed_matrix(tmp_path):
             "ignore", category=DeprecationWarning, module=rf"{re.escape(__name__)}\Z",
             message=r"^Setting the dtype on a NumPy array has been deprecated in NumPy 2\.5\.(?:\n|$)",
         )
-        expected = balanced_accuracy_score(y, predictions)
+        # 1.10 attaches unique labels before probing the first scalar. On
+        # uncached input this can leave the scorer with a void view after
+        # the callback changes the original array to Unicode.
+        try:
+            expected = balanced_accuracy_score(y, predictions)
+            error = None
+        except (TypeError, ValueError) as exc:
+            assert not cached and sklearn.__version__ not in ("1.9.0", "1.9.1")
+            expected, error = None, exc
     direct_probes = TextBuffer.probes
-    assert expected == .75 and predictions.dtype.kind == "U" and direct_probes > 0
+    assert predictions.dtype.kind == "U" and direct_probes > 0
 
     path = tmp_path / "void.json"
     a, b = np.arange(8), np.arange(8, 16)
@@ -66,6 +81,13 @@ def test_custom_void_predictions_use_the_scorers_observed_matrix(tmp_path):
     report = json.loads(path.read_bytes())
     for digest in (None, sha256(path.read_bytes()).hexdigest()):
         assert evaluation.load_calibration_report(path, expected_sha256=digest) == report
+    if error is not None:
+        assert report["selected_candidate_index"] is None
+        for fold in report["candidates"][0]["folds"]:
+            assert fold["status"] == "failed" and "score" not in fold
+            assert (fold["error_type"], fold["error"]) == (type(error).__name__, str(error))
+        return
+    assert expected == .75
     assert report["selected_candidate_index"] == 0 and report["selected_mean_score"] == expected
     for fold in report["candidates"][0]["folds"]:
         assert fold["balanced_accuracy_custom_scalar_inputs"] == "prediction"
@@ -107,7 +129,7 @@ class TypedPredictions(ClassifierMixin, BaseEstimator):
         return values[:, None] if self.column else values
 
 
-@pytest.mark.skipif(sklearn.__version__ not in ("1.9.0", "1.9.1"), reason="Audited sklearn target-type check.")
+@pytest.mark.skipif(sklearn.__version__ not in ("1.9.0", "1.9.1", "1.10.0"), reason="Audited sklearn target-type check.")
 @pytest.mark.parametrize("text_kind", ["U1", "O"])
 @pytest.mark.parametrize("text_target", [False, True])
 @pytest.mark.parametrize("cache", [None, "native"])
@@ -149,7 +171,7 @@ def test_plain_string_and_numeric_inputs_cannot_score_with_ordinary_keys(tmp_pat
             evaluation.load_calibration_report(path, expected_sha256=digest)
 
 
-@pytest.mark.skipif(sklearn.__version__ not in ("1.9.0", "1.9.1"), reason="Audited sklearn target-type check.")
+@pytest.mark.skipif(sklearn.__version__ not in ("1.9.0", "1.9.1", "1.10.0"), reason="Audited sklearn target-type check.")
 @pytest.mark.parametrize("column", [False, True])
 @pytest.mark.parametrize("target_kind", ["m8[D]", "M8[D]"])
 def test_sklearn_rejects_native_byte_predictions_for_temporal_truth(target_kind, column):
@@ -161,7 +183,7 @@ def test_sklearn_rejects_native_byte_predictions_for_temporal_truth(target_kind,
             metric(truth, predictions)
 
 
-@pytest.mark.skipif(sklearn.__version__ not in ("1.9.0", "1.9.1"), reason="Audited sklearn target-type check.")
+@pytest.mark.skipif(sklearn.__version__ not in ("1.9.0", "1.9.1", "1.10.0"), reason="Audited sklearn target-type check.")
 @pytest.mark.parametrize("column", [False, True])
 @pytest.mark.parametrize("cache", [None, "native", "numeric"])
 def test_integer_truth_cannot_score_native_byte_predictions(tmp_path, cache, column):
@@ -213,7 +235,7 @@ def test_integer_truth_cannot_score_native_byte_predictions(tmp_path, cache, col
             evaluation.load_calibration_report(path, expected_sha256=digest)
 
 
-@pytest.mark.skipif(sklearn.__version__ not in ("1.9.0", "1.9.1"), reason="Audited sklearn target-type check.")
+@pytest.mark.skipif(sklearn.__version__ not in ("1.9.0", "1.9.1", "1.10.0"), reason="Audited sklearn target-type check.")
 @pytest.mark.parametrize("kind", ["m8[D]", "M8[D]"])
 def test_string_truth_and_temporal_predictions_in_calibration(tmp_path, kind):
     ids = np.tile([0, 1], 8)

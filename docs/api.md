@@ -534,10 +534,10 @@ per-observation recovery when needed. The output dtype follows the rules above.
 
 During fixed-basis MU projection, a positive denominator can be too small to
 represent even when the updated coordinate is representable. The projection
-checks for this loss with scikit-learn 1.9.0 and 1.9.1 and recovers the
+checks for this loss with scikit-learn 1.9.0, 1.9.1 and 1.10.0 and recovers the
 coordinate when needed. Versions 1.6.1, 1.7.0–1.7.2 and 1.8.0 were also
 qualified for this check before the package minimum rose to 1.9.0.
-On versions other than 1.9.0 and 1.9.1, ordinary batch projection delegates to the
+On other supported versions, ordinary batch projection delegates to the
 fitted estimator's transform.
 Rowwise projection still solves each observation independently, with the
 additional denominator check disabled. If you replace `numpy.dot`
@@ -1137,8 +1137,8 @@ hold the same application lock across both calls to keep other participating
 callers from entering between them. The joint call can itself raise
 `ConcurrentOperationError` if another thread already holds the guard.
 
-On interpreters with process-wide warning filters, scikit-learn 1.9.1's
-threaded CV workers set up warning scopes before they call the estimator.
+On interpreters with process-wide warning filters, threaded CV workers in
+scikit-learn 1.9.1 and 1.10.0 set up warning scopes before they call the estimator.
 For independent folds, use serial execution or the Loky example in
 [Cross-validation with scikit-learn](#cross-validation-with-scikit-learn).
 
@@ -1253,7 +1253,7 @@ fold uses a separate estimator. Their default `error_score=np.nan` can replace
 a failed fold's score with `NaN`. A grid search can still refit a model, and
 even a finite `best_score_` can hide failed folds for competing candidates.
 
-With process-wide Python warning filters, scikit-learn 1.9.1 workers install
+With process-wide Python warning filters, scikit-learn 1.9.1 and 1.10.0 workers install
 the caller's filters before calling the estimator and restore the warning
 state they saved on entry afterward. Two threaded workers can therefore
 suppress a convergence warning or send a later warning to the wrong recorder
@@ -1968,7 +1968,7 @@ toward balanced accuracy and which candidate wins.
 `calibration_search` requires finite class labels for native floating-point
 targets, including when scikit-learn's `assume_finite=True` skips its own
 input checks. The search rejects NaN and infinity before fitting or writing a
-checkpoint. With scikit-learn 1.9.0 or 1.9.1, both accuracy
+checkpoint. With scikit-learn 1.9.0, 1.9.1 or 1.10.0, both accuracy
 objectives qualify fold scores against the original native floating-point class
 labels. Both classes occur in every validation fold. Scikit-learn requires each
 value to survive conversion to a signed 64-bit integer and back to the original
@@ -2156,6 +2156,27 @@ The digest applies to the bytes read from disk. A mismatch raises
 candidate ranking, class labels and refinement advice. The embedded
 `checkpoint_sha256` covers a different representation.
 
+For a stock scikit-learn 1.10.0 logistic regression fitted with L-BFGS,
+the reader checks its stored iteration count against the declared cap.
+The same check applies when the default `solver="auto"` selects L-BFGS
+for a zero effective L1 ratio. A fit callback can stop SciPy after an
+iteration and before its cap check. At a zero cap, for example, an early
+stop can report one iteration. Current reports record callback enrollment
+on the original estimator and on each clone as it enters fit. Removing a
+callback from the active clone during fit preserves its entry observation.
+If a callback changes the original estimator's enrollment, later folds use
+the new configuration. Older 1.10.0 reports omit enrollment, so their
+iteration bounds allow a callback to have stopped the fit. Earlier audited
+scikit-learn versions clipped the reported iteration count to the cap.
+
+For a scikit-learn 1.10.0 search with registered fit callbacks on an
+estimator, including a pipeline step or a grid replacement, use a fresh
+checkpoint path or comparison directory for each run. Enrollment
+alone cannot identify a callback's behavior or state. This also applies
+when reopening completed results through `calibration_search` or
+`run_comparison`. Use `load_calibration_report` to inspect a completed
+CV-only archive with its original fold results.
+
 The reader checks fold coverage, recomputes means and sample standard
 deviations, and applies the original lowest-index tie rule. When the archived
 class dtype and scikit-learn version establish the floating-point check above,
@@ -2207,7 +2228,7 @@ An ordinary decision tree fitted on the fold's two string classes can predict
 only those classes. If its true validation labels have no cached label list,
 the matrix must include every observation even when the predictions have a
 cache. A cache on the true labels can produce a genuine single-row matrix.
-For scikit-learn 1.9.0 and 1.9.1 the reader also checks whether a reported
+For scikit-learn 1.9.0, 1.9.1 and 1.10.0 the reader also checks whether a reported
 score is possible for the recorded dtypes. A native byte target can explain
 a failed fold. A byte prediction can sometimes score when it is a column and
 caller-defined label keys match its values to the target.
@@ -3276,7 +3297,7 @@ array. A head that needs a custom container can supply a copyable projection.
 When a stock brute-force KNN receives its own fitted array, scikit-learn
 can treat the diagonal as self-distances. Evaluation preserves this behavior
 for a verified native query, including through transparent pipeline steps.
-For an exact scikit-learn 1.9.0 or 1.9.1 brute cosine KNN with
+For a stock scikit-learn 1.9.0, 1.9.1 or 1.10.0 brute cosine KNN with
 `weights="distance"`, the native `predict` and `predict_proba` methods each
 call `kneighbors` independently. When one of those two methods is replaced,
 the verified stock method can still receive the fitted array. The replacement
@@ -3535,9 +3556,9 @@ preserved. The implementation does not replace query validation with an
 unconditional class-frequency result.
 
 This internal optimization has no public switch. It requires qualified native
-methods, numeric state, error policy and callback behavior. Among supported
-version pairs, only scikit-learn 1.9.1 with Joblib 1.6.0 qualifies for the
-full-membership shortcut. The checks compare the live classifier and its
+methods, numeric state, error policy and callback behavior. Scikit-learn
+1.9.1 and 1.10.0 qualify for the full-membership shortcut with Joblib 1.6.0.
+The checks compare the live classifier and its
 direct operations with the source in the installed distribution. Other pairs,
 including scikit-learn 1.9.0 with Joblib 1.6.0, can still share an ordinary
 full-width neighbor query when eligible. Otherwise, each classifier makes

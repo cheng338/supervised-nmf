@@ -80,8 +80,8 @@ def check_alias(kernel_name, when):
 
 
 @pytest.mark.skipif(
-    sklearn.__version__ not in {"1.9.0", "1.9.1"},
-    reason="These probes exercise private dispatchers in scikit-learn 1.9.0 and 1.9.1.",
+    sklearn.__version__ not in {"1.9.0", "1.9.1", "1.10.0"},
+    reason="These probes exercise the audited scikit-learn dispatchers.",
 )
 @pytest.mark.parametrize("kernel_name", ["ArgKmin32", "ArgKmin64", "ArgKminClassMode32", "ArgKminClassMode64"])
 @pytest.mark.parametrize("when", ["before", "after"])

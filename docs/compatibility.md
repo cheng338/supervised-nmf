@@ -36,6 +36,22 @@ a valid prior partition, pass its saved fold indices with the original row
 order and group labels.
 [Upstream grouped-fold fix](https://github.com/scikit-learn/scikit-learn/pull/32540)
 
+Scikit-learn 1.10 requires Python 3.12 or later. Its `Pipeline` can route
+validation data through earlier steps. When calibration supplies only
+`X` and `y`, the default `transform_input=('X_val',)` allows the usual
+fold-first execution and screening checkpoint reuse. When defining fit
+callbacks for 1.10, inherit from `sklearn.callback.FitCallback` and accept
+the keyword arguments needed by the callback.
+[Scikit-learn 1.10 release notes](https://scikit-learn.org/stable/whats_new/v1.10.html)
+
+The default logistic head uses scikit-learn's unit regularization strength.
+The head passes non-unit strengths and NumPy scalar strengths through
+`C`. Baseline grids use `logistic__C`. Version 1.10 emits a
+`FutureWarning` for an explicit `C`. A direct fit that treats
+all future warnings as errors can therefore raise. Calibration records the
+warning with the fold. Keeping the native calculation preserves results at
+extreme finite strengths where computing the reciprocal first can overflow.
+
 Current source requires threadpoolctl 3.7.0 or later. On Ubuntu MKL, a limit
 set in one Python thread now applies to that thread alone. If you start your
 own worker threads, set the MKL budget inside each worker that needs a limit.

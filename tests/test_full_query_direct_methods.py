@@ -141,7 +141,7 @@ def assert_stock_full_query():
     reuse = _KNNQueryReuse({12: model}, X[valid], _study_call_contract=((12, False, None, None),))
     labels, metadata, _ = reuse.predict(12)
     np.testing.assert_array_equal(labels, model.predict(X[valid]))
-    if (sklearn.__version__, joblib.__version__) != ("1.9.1", "1.6.0"):
+    if sklearn.__version__ not in ("1.9.1", "1.10.0") or joblib.__version__ != "1.6.0":
         assert metadata["public_fallback_query_rows"] == len(valid)
         assert not reuse.query_records()[0].get("study_short_query_active")
     elif _native_query_methods(model, model) and _native_callback_context(model):
@@ -303,8 +303,8 @@ def test_instance_callback_installed_after_adapter_setup(method, changed_head):
 
 @pytest.mark.parametrize("change", ["argkmin_compute", "argkmin_alias", "classmode_selector", "classmode_compute"])
 @pytest.mark.skipif(
-    sklearn.__version__ not in {"1.9.0", "1.9.1"},
-    reason="These probes exercise private dispatchers in scikit-learn 1.9.0 and 1.9.1.",
+    sklearn.__version__ not in {"1.9.0", "1.9.1", "1.10.0"},
+    reason="These probes exercise the audited scikit-learn dispatchers.",
 )
 def test_brute_dispatch_changes_preserve_selected_fold_results(change, tmp_path, monkeypatch):
     from sklearn.neighbors import _base, _classification

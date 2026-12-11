@@ -15,7 +15,7 @@ from supervised_nmf import _neighbors
 from supervised_nmf import ConcurrentOperationError
 
 
-QUALIFIED_RUNTIME = (sklearn.__version__, joblib.__version__) == ("1.9.1", "1.6.0")
+QUALIFIED_RUNTIME = sklearn.__version__ in ("1.9.1", "1.10.0") and joblib.__version__ == "1.6.0"
 
 
 def warning_records(caught):
@@ -27,6 +27,7 @@ def warning_records(caught):
     ("1.9.0", "1.6.0", False),
     ("1.9.1", "1.5.3", False),
     ("1.9.1", "1.6.0", True),
+    ("1.10.0", "1.6.0", True),
 ])
 def test_version_gate_applies_only_to_full_membership(sklearn_version, joblib_version, eligible, monkeypatch):
     train = np.zeros((4, 2))

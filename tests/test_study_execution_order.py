@@ -318,7 +318,8 @@ def test_single_unsupported_representation_has_single_representation_reason(prob
 
 @pytest.mark.parametrize("case", ["callable_weights", "callable_metric", "manhattan", "minkowski_p1",
                                   "metric_params", "custom_screen", "extra_preprocessing",
-                                  "mixed_screen", "mixed_nmf", "invalid_screen", "observable_scalar"])
+                                  "mixed_screen", "mixed_nmf", "invalid_screen", "observable_scalar",
+                                  "transform_metadata"])
 def test_unsupported_grids_preserve_original_order_and_failure_semantics(problem, tmp_path, case):
     estimator = screened_pipeline()
     grid = {"screen__score_threshold": [0, 2], "knn__n_neighbors": [1, 3]}
@@ -336,6 +337,8 @@ def test_unsupported_grids_preserve_original_order_and_failure_semantics(problem
         estimator.set_params(screen=CustomScreen())
     elif case == "extra_preprocessing":
         estimator.steps.insert(0, ("scale", StandardScaler(with_mean=False)))
+    elif case == "transform_metadata":
+        estimator.set_params(transform_input=["sample_weight"])
     elif case == "mixed_screen":
         grid = {"screen": [BinaryScreening(score_threshold=0), CustomScreen(score_threshold=0)],
                 "knn__n_neighbors": [1, 3]}

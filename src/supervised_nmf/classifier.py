@@ -1518,10 +1518,16 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
             classifier_warnings = ()
             classifier_n_iter = None
         elif self.classifier == "logistic":
+            # Both sklearn parameterizations default to unit regularization.
+            # Keep the native C arithmetic for every other strength.
+            logistic_c = self.logistic_C
+            strength = {"C": logistic_c}
+            if (type(logistic_c) is float or type(logistic_c) is int) and logistic_c == 1:
+                strength = {}
             classifier = Pipeline([
                 ("scale", StandardScaler().set_output(transform="default")),
                 ("logistic", LogisticRegression(
-                    C=self.logistic_C, solver="lbfgs", max_iter=self.logistic_max_iter,
+                    **strength, solver="lbfgs", max_iter=self.logistic_max_iter,
                     tol=self.logistic_tol, class_weight=self.logistic_class_weight,
                     random_state=self.random_state)),
             ])
@@ -1967,17 +1973,21 @@ def _run_prediction(operation, estimator, X):
 
 
 _MIXIN_FIT_TRANSFORM = TransformerMixin.fit_transform
+_REQUEST_CLASS = vars(_metadata_requests).get("MetadataRequest")
+_METHOD_REQUEST_CLASS = vars(_metadata_requests).get("MethodMetadataRequest")
+_HAS_AUTO_REQUESTS = _REQUEST_CLASS is not None and "_actualize_auto_requests" in vars(_REQUEST_CLASS)
 _ROUTED_METHOD_NAMES = (
     "fit", "partial_fit", "predict", "predict_proba", "predict_log_proba", "decision_function",
     "score", "split", "transform", "inverse_transform",
 )
+if _HAS_AUTO_REQUESTS:
+    _ROUTED_METHOD_NAMES += ("on_fit_task_begin", "on_fit_task_end")
 _ROUTING_METHODS = tuple(
     (name, _qr_raw_class_attribute(NMFClassifier, name)) for name in
     ("get_metadata_routing", "_get_metadata_request", "_get_class_level_metadata_request_values")
     + _ROUTED_METHOD_NAMES
+    + (("_auto_request_sample_weight",) if _HAS_AUTO_REQUESTS else ())
 )
-_REQUEST_CLASS = vars(_metadata_requests).get("MetadataRequest")
-_METHOD_REQUEST_CLASS = vars(_metadata_requests).get("MethodMetadataRequest")
 # Pickling can add __slotnames__ to a class on another thread. Snapshot each
 # class dictionary before iterating its fields, including the initial bindings.
 _ROUTING_CLASS_FIELDS = tuple(
@@ -1990,6 +2000,31 @@ _ROUTING_CLONE_GLOBALS = tuple((name, vars(_metadata_requests).get(name)) for na
 def _plain_request_fields(state, expected):
     return (type(state) is dict and all(type(key) is str for key in state)
             and state.keys() == expected)
+
+
+def _stock_method_request(node, owner, name):
+    if type(node) is not _METHOD_REQUEST_CLASS:
+        return False
+    fields = object.__getattribute__(node, "__dict__")
+    expected = {"owner", "method", "_requests"}
+    if _HAS_AUTO_REQUESTS:
+        expected.update(("_explicit_requests", "_auto_requests"))
+    if (not _plain_request_fields(fields, expected) or fields["owner"] is not owner
+            or type(fields["method"]) is not str or fields["method"] != name):
+        return False
+    if _HAS_AUTO_REQUESTS:
+        # sklearn copies both sets during routing. A subclass or a custom
+        # element could run application code while the outer fit is pending.
+        for field in ("_explicit_requests", "_auto_requests"):
+            keys = fields[field]
+            if type(keys) is not set or any(type(key) is not str for key in keys):
+                return False
+    requests = fields["_requests"]
+    return type(requests) is dict and all(
+        type(key) is str and (alias is None or type(alias) is bool
+                             or type(alias) is str or type(alias) is np.str_)
+        for key, alias in requests.items()
+    )
 
 
 def _stock_stored_request(request):
@@ -2015,28 +2050,21 @@ def _stock_stored_request(request):
             or any(type(name) is not str for name in composites) or "get_metadata_routing" in composites):
         return False
     root = object.__getattribute__(request, "__dict__")
-    if not _plain_request_fields(root, {"owner", *_ROUTED_METHOD_NAMES}):
+    expected = {"owner", *_ROUTED_METHOD_NAMES}
+    if _HAS_AUTO_REQUESTS:
+        expected.add("_composite_requests")
+    if not _plain_request_fields(root, expected):
         return False
-    # sklearn's two __sklearn_clone__ methods pass owner by reference and
-    # deepcopy only the per-method request dictionary. Never call either hook
-    # during this check. Decline a custom node, field, key, or request value.
-    for name in _ROUTED_METHOD_NAMES:
-        node = root[name]
-        if type(node) is not _METHOD_REQUEST_CLASS:
+    # An sklearn clone passes owner by reference, cloning each stored
+    # request, including composite-method requests from 1.10 onwards.
+    if _HAS_AUTO_REQUESTS:
+        children = root["_composite_requests"]
+        if (type(children) is not dict or vars(_metadata_requests).get("set", set) is not set
+                or any(type(name) is not str or name not in ("fit_transform", "fit_predict")
+                       or not _stock_method_request(node, root["owner"], name)
+                       for name, node in children.items())):
             return False
-        fields = object.__getattribute__(node, "__dict__")
-        if (not _plain_request_fields(fields, {"owner", "method", "_requests"})
-                or fields["owner"] is not root["owner"]
-                or type(fields["method"]) is not str or fields["method"] != name):
-            return False
-        requests = fields["_requests"]
-        if type(requests) is not dict or any(
-            type(key) is not str or (alias is not None and type(alias) is not bool
-                                     and type(alias) is not str and type(alias) is not np.str_)
-            for key, alias in requests.items()
-        ):
-            return False
-    return True
+    return all(_stock_method_request(root[name], root["owner"], name) for name in _ROUTED_METHOD_NAMES)
 
 
 def _stock_classifier_delegation(owner, delegate):

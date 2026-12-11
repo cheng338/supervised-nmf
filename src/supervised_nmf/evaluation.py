@@ -37,7 +37,7 @@ import warnings
 import numpy as np
 from joblib import effective_n_jobs, parallel_config
 from joblib.parallel import get_active_backend
-from sklearn import base as _sklearn_base, get_config
+from sklearn import __version__ as _sklearn_version, base as _sklearn_base, get_config
 from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.decomposition import NMF, PCA, _base as _pca_base
@@ -109,13 +109,13 @@ _LONGDOUBLE_SCALAR_TYPE = np.dtype("longdouble").type
 class _TrackedLogisticRegression(LogisticRegression):
     """Retain fit convergence evidence for later standalone evaluation."""
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(self, X, y, sample_weight=None, **params):
         for attribute in ("convergence_warnings_", "converged_"):
             if hasattr(self, attribute):
                 delattr(self, attribute)
         fit = super().fit
         try:
-            result, messages = _record_warnings(lambda: fit(X, y, sample_weight=sample_weight))
+            result, messages = _record_warnings(lambda: fit(X, y, sample_weight=sample_weight, **params))
         except BaseException:
             _clear_fitted_attributes(self)
             raise
@@ -1042,6 +1042,7 @@ def _search_identity(estimator, candidates, X, y, cv, seed, threads, refit=True,
     feature_names = _input_feature_names(X) if _feature_names is None else _feature_names
     transform_output = get_config()["transform_output"]
     output_libraries = {transform_output} if transform_output in ("pandas", "polars") else set()
+    fit_callbacks = set() if _sklearn_version == "1.10.0" else None
     identity = {"identity_schema": 2,
             "estimator": f"{type(estimator).__module__}.{type(estimator).__qualname__}",
             # Candidate reports retain display descriptions. Keep those out of
@@ -1051,7 +1052,8 @@ def _search_identity(estimator, candidates, X, y, cv, seed, threads, refit=True,
                                                               _nonstandard_text=nonstandard_text,
                                                               _split_limits=_split_limits, _split_seed=seed,
                                                               _fit_rng_dependencies=_fit_rng_dependencies,
-                                                              _output_libraries=output_libraries),
+                                                              _output_libraries=output_libraries,
+                                                              _fit_callbacks=fit_callbacks),
             "implementation_source": implementation_sources(estimator, candidates, _observation=_observation,
                                                              _nonstandard_text=nonstandard_text, _split_seed=seed),
             "cv": cv, "seed": seed, "threads": threads, "refit": refit,
@@ -1067,6 +1069,12 @@ def _search_identity(estimator, candidates, X, y, cv, seed, threads, refit=True,
             "source_sha256": environment["source_sha256"]}
     if type(estimator) is NMFClassifier:
         identity["mu_rowwise_cap_policy"] = _MU_CAP_POLICY
+    if fit_callbacks:
+        identity["registered_fit_callbacks"] = True
+    if _sklearn_version == "1.10.0" and type(estimator) is LogisticRegression:
+        # clone passes the callback list by reference. This determines
+        # whether a fit can take the 1.10 unclipped L-BFGS return path.
+        identity["lbfgs_fit_callbacks"] = "_skl_callbacks" in vars(estimator)
     if feature_names is not None:
         identity["named_input"] = _named_input_identity()
     if output_libraries:
@@ -1421,6 +1429,15 @@ def _serial_comparison_fit(model, X, y, attempt):
                 finish()
 
 
+def _check_registered_callback_reuse(identity):
+    if identity.get("registered_fit_callbacks") is True:
+        raise ValueError(
+            "Checkpoint is ineligible for resume. The checkpoint records fit callback enrollment "
+            "but cannot identify the registered callbacks or their state. Use a new checkpoint path "
+            "or comparison output directory."
+        )
+
+
 def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, seed=0,
                        threads=1, checkpoint_path=None, refit=True,
                        groups=None, folds=None, data_ids=None, scoring="accuracy",
@@ -1491,6 +1508,11 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
     instance mutated by an earlier call can fail the fingerprint check. A change
     confined to the final refit leaves clean folds available for another refit
     from the original configuration.
+
+    With scikit-learn 1.10.0, an estimator, nested step or grid replacement
+    with registered fit callbacks needs a fresh checkpoint path. Its enrollment record
+    cannot identify the callback objects or their state. Completed CV-only
+    reports can be inspected with load_calibration_report(path).
 
     The entry fingerprint includes the contents of ordinary NumPy arrays and
     scalars. The fold check also observes supported RNG states, captured record
@@ -1606,6 +1628,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
             if disqualified_target:
                 _check_original_float_scores(report)
             _check_calibration_coverage_checkpoint(report)
+            _check_registered_callback_reuse(identity)
             if "unverified scalar owner" in split_limits:
                 raise ValueError("Cannot verify the backing storage of a captured NumPy scalar in this checkpoint.")
             if "unverified fit RNG" in split_limits:
@@ -1658,6 +1681,12 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
             if cv_interval is not None:
                 cv_interval.update(seconds=elapsed, finished_utc=datetime.now(timezone.utc).isoformat())
 
+        def callback_enrollment_changed(record=None):
+            initial = identity.get("lbfgs_fit_callbacks")
+            return initial is not None and (
+                ("_skl_callbacks" in vars(estimator)) is not initial
+                or record is not None and record.get("lbfgs_fit_callbacks", initial) is not initial)
+
         @contextmanager
         def cv_work():
             if cv_interval is None:
@@ -1673,7 +1702,8 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                 # even though this fold did not produce a reusable score.
                 if ambient_entry is not None and _ambient_mt_token() != ambient_entry:
                     report["global_rng_prefix_changed"] = True
-                if entry_observation is not None and check_configuration(after_fold=True):
+                if (entry_observation is not None and check_configuration(after_fold=True)
+                        or callback_enrollment_changed()):
                     report.update(resume_eligible=False, resume_ineligibility_reason=(
                         "Estimator or candidate configuration changed during interrupted calibration."))
                 raise
@@ -1740,6 +1770,8 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                                 try:
                                     training_X, training_y = _named_matrix(X[training], names), y[training]
                                     with _calibration_phase(record, "training"):
+                                        if _sklearn_version == "1.10.0" and type(fitted) is LogisticRegression:
+                                            record["lbfgs_fit_callbacks"] = "_skl_callbacks" in vars(fitted)
                                         fitted.fit(training_X, training_y)
                                 finally:
                                     record["fit_seconds"] = time.perf_counter() - fit_start
@@ -1788,7 +1820,8 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                             projection.add_fold_query_evidence(record)
                         # Diagnostics may call user code. Observe after they finish,
                         # immediately before publishing this fold and its marker.
-                        if entry_observation is not None and check_configuration(after_fold=True):
+                        if (entry_observation is not None and check_configuration(after_fold=True)
+                                or report.get("resume_eligible") is not False and callback_enrollment_changed(record)):
                             index = candidate["index"]
                             report.update(
                                 resume_eligible=False,
@@ -2886,9 +2919,10 @@ _KNN_HANDLE_ZEROS = _preprocessing_declaration(vars(_preprocessing_data).get("_h
                                               "_handle_zeros_in_scale")
 
 
+_KNN_ARRAY_DEVICE = "array_device" if _sklearn_version == "1.10.0" else "device"
 for _kind, _names in ((StandardScaler, ("get_namespace_and_device", "supported_float_dtypes")),
-                      (MinMaxScaler, ("get_namespace", "device")),
-                      (Normalizer, ("get_namespace", "device")),
+                      (MinMaxScaler, ("get_namespace", _KNN_ARRAY_DEVICE)),
+                      (Normalizer, ("get_namespace", _KNN_ARRAY_DEVICE)),
                       (Binarizer, ("get_namespace_and_device", "_find_matching_floating_dtype"))):
     _KNN_NUMERIC_HELPERS[_kind] += tuple((name, vars(_sklearn_array_api).get(name)) for name in _names)
 
@@ -3034,7 +3068,11 @@ def _plain_knn_transform_output(step):
         return False
     methods = ("create_container", "rename_columns")
     helpers = ("_wrap_data_with_container", "_get_output_config", "_auto_wrap_is_configured",
-               "check_library_installed", "get_columns")
+               "check_library_installed")
+    # In 1.10 the output wrapper calls get_feature_names_out directly before
+    # handing the names to the adapter. Earlier adapters call get_columns.
+    if _sklearn_version != "1.10.0":
+        helpers += ("get_columns",)
     return (_stock_knn_output_names(step)
             and all(_installed(getattr_static(adapter, name, None), _sklearn_set_output, adapter_class + "." + name)
                     for name in methods)
@@ -3138,9 +3176,17 @@ def _plain_knn_numeric_transform(step):
         norm = getattr_static(step, "norm", None)
         if not _template_string(norm) or (norm == "l2" and namespace.get("row_norms") is not row_norms):
             return False
-    if ((kind is Normalizer or kind is MinMaxScaler)
-            and vars(_sklearn_array_api).get("supported_float_dtypes") is not _KNN_SUPPORTED_FLOAT_DTYPES):
-        return False
+    if kind is Normalizer or kind is MinMaxScaler:
+        device = namespace[_KNN_ARRAY_DEVICE]
+        if (vars(_sklearn_array_api).get("supported_float_dtypes") is not _KNN_SUPPORTED_FLOAT_DTYPES
+                or not _installed(device, _sklearn_array_api, _KNN_ARRAY_DEVICE)
+                or device.__defaults__ is not None or type(device.__kwdefaults__) is not dict
+                or device.__kwdefaults__.get("remove_none") is not True):
+            return False
+        ignored = device.__kwdefaults__.get("remove_types")
+        if (type(ignored) is not tuple or len(ignored) != 3
+                or any(actual is not expected for actual, expected in zip(ignored, (str, list, tuple)))):
+            return False
     if (kind is Normalizer
             and (_KNN_HANDLE_ZEROS is None or namespace["_handle_zeros_in_scale"] is not _KNN_HANDLE_ZEROS)):
         return False
@@ -3810,8 +3856,8 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                 probability = probability.copy()
             if type(margin) is np.ndarray:
                 margin = margin.copy()
-        precision, recall, f1, support = precision_recall_fscore_support(y, predicted, labels=classes,
-                                                                         zero_division=0)
+        precision, recall, f1, support = precision_recall_fscore_support(
+            y, predicted, labels=classes, average=None, zero_division=0)
         both_classes = len(np.unique(y)) == 2
         auc = ap = None
         ranking_score = probability if probability is not None else margin
@@ -4554,6 +4600,8 @@ def run_comparison(models, X_train, y_train, X_validation, y_validation, *,
         reuse = name in saved_evaluations if serial_final else result_path.exists()
         cv_path = output_dir / f"{name}-cv.json"
         saved_model = reuse or cv_path.is_file()
+        if reuse:
+            _check_registered_callback_reuse(identity)
         if custom_split and (restored_plan or saved_model):
             raise ValueError("Cannot replay the effects of a custom split RNG from a saved comparison.")
         if (restored_plan or saved_model or loaded_model_checkpoint) and "unverified scalar owner" in rng_limits:

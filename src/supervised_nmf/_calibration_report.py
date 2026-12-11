@@ -319,7 +319,7 @@ def _recorded_support_bounds(identity, sizes, counts):
 
 _LOGISTIC = "sklearn.linear_model._logistic.LogisticRegression"
 # Stock CD/MU stopping, liblinear caps and L-BFGS warning formatting were
-# checked on these versions. 1.10 adds an unclipped callback stop to L-BFGS.
+# checked on these versions for fits with the recorded solver settings.
 _AUDITED_SOLVER_VERSIONS = ("1.9.0", "1.9.1", "1.10.0")
 _NMF_CLASSIFIER = "supervised_nmf.classifier.NMFClassifier"
 _MU_CAP_ROWS = "last_transform_mu_rowwise_capped_rows"
@@ -844,7 +844,7 @@ def _uses_lbfgs(settings, sklearn_version):
             and _nonzero_real(settings["alpha"]) is False)
 
 
-def _check_lbfgs_fit(fold, settings, sklearn_version):
+def _check_lbfgs_fit(fold, settings):
     if fold["status"] == "failed" and "score" not in fold:
         return  # A failed fit can leave partial or empty attributes.
     diagnostics = fold["diagnostics"]
@@ -858,18 +858,6 @@ def _check_lbfgs_fit(fold, settings, sklearn_version):
     if not -(2**31) <= count < 2**31:
         raise ValueError("L-BFGS iteration count exceeds the fitted int32 storage range.")
     cap = settings["max_iter"]
-    if sklearn_version == "1.10.0" and fold.get("lbfgs_fit_callbacks") is not False and count > 0:
-        # SciPy calls the callback after an iteration but before checking
-        # its iteration limit. A requested stop in sklearn 1.10 stores nit
-        # directly. At a fractional or nonpositive cap that last iteration
-        # can exceed sklearn's usual clipped, int32-stored value. Older
-        # 1.10 reports did not observe callback enrollment. For an integer
-        # cap of either sign, a stop on the first iteration is possible even
-        # when the constructor stores only a digest of the NumPy scalar.
-        limit = _literal_iteration_limit(cap)
-        if (limit is not None and count == max(1, math.ceil(limit))
-                or count == 1 and _numpy_integer(cap)):
-            return
     at_cap = _at_iteration_cap(cap, count, "L-BFGS")
     # Without parameter validation sklearn can store a negative cap itself.
     if count < 0 and (at_cap is False or cap["kind"] == "none"):
@@ -974,7 +962,7 @@ def _check_fold_convergence(fold, version, settings, estimator_type=None, plain=
     # representation of other settings (for example class weights) is immaterial.
     if (estimator_type == _LOGISTIC and settings is not None and sklearn_version in _AUDITED_SOLVER_VERSIONS
             and _uses_lbfgs(settings, sklearn_version)):
-        _check_lbfgs_fit(fold, settings, sklearn_version)
+        _check_lbfgs_fit(fold, settings)
 
 
 def _target_cache_error(message, method):
@@ -1129,35 +1117,45 @@ def _fold_target_evidence(fold, identity):
 
 
 def _check_lbfgs_callback_observation(fold, report, candidate_index):
+    """Can this fold's logistic diagnostics be checked against the original solver settings?"""
     identity = report["identity"]
     if "lbfgs_fit_callbacks" in identity:
         callbacks = identity["lbfgs_fit_callbacks"]
+        sklearn_version = identity["software"].get("scikit-learn")
+        # Early 1.10 reports recorded the logistic clone before recording
+        # registration across the full estimator and candidate grid.
+        registered = identity.get("registered_fit_callbacks", sklearn_version == "1.10.0")
         if (type(callbacks) is not bool or identity["estimator"] != _LOGISTIC
-                or identity["software"].get("scikit-learn") != "1.10.0"):
+                or sklearn_version not in _AUDITED_SOLVER_VERSIONS or callbacks and registered is not True):
             raise ValueError("Invalid L-BFGS fit callback configuration.")
         if "lbfgs_fit_callbacks" not in fold and fold["status"] == "failed" and "score" not in fold:
-            return  # Failure can precede entry into fit.
+            return False  # Failure can precede entry into fit.
         observed = fold.get("lbfgs_fit_callbacks")
         if type(observed) is not bool:
             raise ValueError("Invalid L-BFGS fit callback observation.")
-        if observed is not callbacks:
-            # A callback may change the template used for later clones. Its
-            # fold remains readable once the writer has marked the first
-            # changed configuration and disabled resumption.
-            row = report.get("resume_ineligibility_candidate_index")
-            split = report.get("resume_ineligibility_fold")
-            if (report.get("resume_eligible") is not False or type(row) is not int or type(split) is not int
-                    or not 0 <= row < len(report["candidates"]) or not 0 <= split < len(report["folds"])
-                    or (row, split) > (candidate_index, fold["fold"])):
-                raise ValueError("L-BFGS fit callback observation disagrees with the cloned configuration.")
-    elif "lbfgs_fit_callbacks" in fold:
+        # A callback can change the template used for later clones, including
+        # their caps, even when it removes itself from all subsequent fits.
+        row = report.get("resume_ineligibility_candidate_index")
+        split = report.get("resume_ineligibility_fold")
+        reason = report.get("resume_ineligibility_reason")
+        changed = (report.get("resume_eligible") is False and type(row) is int and type(split) is int
+                   and type(reason) is str and bool(reason.strip())
+                   and 0 <= row < len(report["candidates"]) and 0 <= split < len(report["folds"])
+                   and (row, split) <= (candidate_index, fold["fold"]))
+        if observed is not callbacks and not changed:
+            raise ValueError("L-BFGS fit callback observation disagrees with the cloned configuration.")
+        return not observed and not changed
+    if "lbfgs_fit_callbacks" in fold:
         raise ValueError("L-BFGS fit callback observation lacks its recorded configuration.")
+    return False  # Older reports did not observe callback enrollment at fit entry.
 
 
 def _validate_fold(fold, scoring, other_scoring, validation_size, report, candidate_index, settings, plain):
     identity = report["identity"]
     status = fold["status"]
-    _check_lbfgs_callback_observation(fold, report, candidate_index)
+    stock_logistic_fit = _check_lbfgs_callback_observation(fold, report, candidate_index)
+    if identity["estimator"] == _LOGISTIC and not stock_logistic_fit:
+        settings = None
     if status not in ("valid", "nonconverged", "failed") and not (
             status == _PROVISIONAL and identity.get("projection_warning_policy") in _PROJECTION_WARNING_POLICIES):
         raise ValueError("Invalid calibration fold status.")
@@ -3215,7 +3213,7 @@ def _check_coverage_checkpoint_contents(report, *, checked_outcomes=False):
         settings = None
         lbfgs_settings = None
         if (folds and not checked_outcomes and identity["estimator"] == _LOGISTIC
-                and sklearn_version == "1.10.0"):
+                and sklearn_version in _AUDITED_SOLVER_VERSIONS):
             config = _string_items(identity["structural_configuration"])
             declared = config["candidates"]["items"][index]
             actual = _stock_settings(config["estimator"], declared, candidate["parameters"], folds,
@@ -3236,9 +3234,9 @@ def _check_coverage_checkpoint_contents(report, *, checked_outcomes=False):
             raise ValueError("Invalid candidate or fold indices for calibration coverage.")
         for fold in folds:
             if not checked_outcomes:
-                _check_lbfgs_callback_observation(fold, report, index)
-                if lbfgs_settings is not None:
-                    _check_lbfgs_fit(fold, lbfgs_settings, sklearn_version)
+                stock_logistic_fit = _check_lbfgs_callback_observation(fold, report, index)
+                if stock_logistic_fit and lbfgs_settings is not None:
+                    _check_lbfgs_fit(fold, lbfgs_settings)
             if identity["estimator"] == _NMF_CLASSIFIER:
                 _check_nmf_cap_fold(fold, identity, mu_policy)
                 diagnostics = fold.get("diagnostics", {})

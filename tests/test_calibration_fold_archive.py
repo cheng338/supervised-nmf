@@ -9,7 +9,7 @@ import warnings
 
 import numpy as np
 import pytest
-from sklearn import config_context
+from sklearn import __version__ as sklearn_version, config_context
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.callback import FitCallback
 from sklearn.exceptions import ConvergenceWarning as SklearnConvergenceWarning
@@ -748,6 +748,8 @@ def test_stock_lbfgs_zero_iterations_and_warning_free_cap(tmp_path):
     fold["diagnostics"]["n_iter"] = [1]
     write(path, report)
     with pytest.raises(ValueError, match="exceeds its declared limit"):
+        evaluation._check_calibration_coverage_checkpoint(report)
+    with pytest.raises(ValueError, match="exceeds its declared limit"):
         evaluation.load_calibration_report(path)
 
 
@@ -764,58 +766,140 @@ def test_lbfgs_callback_stop_at_zero_cap_keeps_the_actual_iteration(tmp_path, ca
                                   refit=False, checkpoint_path=path)
     report = evaluation.load_calibration_report(path)
     fold = report["candidates"][0]["folds"][0]
-    if report["identity"]["software"]["scikit-learn"] == "1.10.0":
-        assert fold["status"] == "valid" and fold["lbfgs_fit_callbacks"] is True
+    if sklearn_version == "1.10.0":
+        assert fold["status"] == "valid"
         assert fold["diagnostics"]["n_iter"] == [1]
-        for count, callbacks, issue in ((2, True, "iteration count"), (1, False, "fit callback observation")):
-            fold["diagnostics"]["n_iter"] = [count]
-            fold["lbfgs_fit_callbacks"] = callbacks
-            write(path, report)
-            with pytest.raises(ValueError, match=f"L-BFGS {issue}"):
-                evaluation._check_calibration_coverage_checkpoint(report)
-            with pytest.raises(ValueError, match=f"L-BFGS {issue}"):
-                evaluation.load_calibration_report(path)
-        fold["lbfgs_fit_callbacks"] = True
-        del report["identity"]["lbfgs_fit_callbacks"]
-        del report["identity"]["registered_fit_callbacks"]
-        report["fingerprint"] = evaluation._digest(report["identity"])
-        write(path, report)
-        with pytest.raises(ValueError, match="lacks its recorded configuration"):
-            evaluation.load_calibration_report(path)
-        for saved_fold in report["candidates"][0]["folds"]:
-            del saved_fold["lbfgs_fit_callbacks"]
-        write(path, report)
-        assert evaluation.load_calibration_report(path) == report
-        evaluation._check_calibration_coverage_checkpoint(report)
-        fold["diagnostics"]["n_iter"] = [2]
-        write(path, report)
-        with pytest.raises(ValueError, match="L-BFGS iteration count"):
-            evaluation.load_calibration_report(path)
-        with pytest.raises(ValueError, match="L-BFGS iteration count"):
-            evaluation._check_calibration_coverage_checkpoint(report)
-    elif report["identity"]["software"]["scikit-learn"] in ("1.9.0", "1.9.1"):
+    elif sklearn_version in ("1.9.0", "1.9.1"):
         assert fold["diagnostics"]["n_iter"] == [0]
         assert fold["status"] == "nonconverged"
+    else:
+        return
+    assert fold["lbfgs_fit_callbacks"] is True
+    fold["lbfgs_fit_callbacks"] = False
+    write(path, report)
+    with pytest.raises(ValueError, match="callback observation"):
+        evaluation._check_calibration_coverage_checkpoint(report)
+    with pytest.raises(ValueError, match="callback observation"):
+        evaluation.load_calibration_report(path)
+    fold["lbfgs_fit_callbacks"] = True
+    del report["identity"]["registered_fit_callbacks"]
+    report["fingerprint"] = evaluation._digest(report["identity"])
+    write(path, report)
+    if sklearn_version == "1.10.0":
+        assert evaluation.load_calibration_report(path, expected_sha256=sha256(path.read_bytes()).hexdigest()) == report
+        evaluation._check_calibration_coverage_checkpoint(report)
+    else:
+        with pytest.raises(ValueError, match="callback configuration"):
+            evaluation.load_calibration_report(path)
+    report["identity"]["registered_fit_callbacks"] = False
+    report["fingerprint"] = evaluation._digest(report["identity"])
+    write(path, report)
+    with pytest.raises(ValueError, match="callback configuration"):
+        evaluation.load_calibration_report(path)
+    with pytest.raises(ValueError, match="callback configuration"):
+        evaluation._check_calibration_coverage_checkpoint(report)
+    del report["identity"]["lbfgs_fit_callbacks"], report["identity"]["registered_fit_callbacks"]
+    report["fingerprint"] = evaluation._digest(report["identity"])
+    write(path, report)
+    with pytest.raises(ValueError, match="lacks its recorded configuration"):
+        evaluation.load_calibration_report(path)
+    with pytest.raises(ValueError, match="lacks its recorded configuration"):
+        evaluation._check_calibration_coverage_checkpoint(report)
+
+
+@pytest.mark.parametrize("change", ["keep-cap", "restore-cap", "replace-diagnostic", "remove-diagnostic"])
+def test_lbfgs_callback_can_change_actual_cap_and_reported_iterations(tmp_path, change):
+    if sklearn_version not in ("1.9.0", "1.9.1", "1.10.0"):
+        pytest.skip("This case checks the audited callback-enabled logistic implementations.")
+
+    class AdjustFit(FitCallback):
+        def setup(self, estimator, context):
+            estimator.set_params(max_iter=100)
+            estimator.set_callbacks()
+
+        def teardown(self, estimator, context):
+            if change != "keep-cap":
+                estimator.set_params(max_iter=0)
+            if change == "replace-diagnostic":
+                estimator.n_iter_ = np.array([2**36, -3], dtype=np.int64)
+            elif change == "remove-diagnostic":
+                del estimator.n_iter_
+
+    labels = np.tile([0, 1], 12)
+    features = (2 * labels - 1)[:, None]
+    template = LogisticRegression(solver="lbfgs", max_iter=0, tol=1e-8, random_state=13)
+    template.set_callbacks(AdjustFit())
+    path = tmp_path / "adjusted-fit.json"
+    options = dict(cv=2, seed=3, refit=False, checkpoint_path=path)
+    report = evaluation.calibration_search(template, {}, features, labels, **options).report
+    assert template.max_iter == 0 and report["selected_candidate_index"] == 0
+    for split, fold in zip(report["folds"], report["candidates"][0]["folds"], strict=True):
+        assert fold["lbfgs_fit_callbacks"] is True
+        assert fold["status"] == "valid" and fold["score"] == 1.0
+        if change == "replace-diagnostic":
+            assert fold["diagnostics"]["n_iter"] == [2**36, -3]
+        elif change == "remove-diagnostic":
+            assert "n_iter" not in fold["diagnostics"]
+        else:
+            ix = split["training_indices"]
+            native = LogisticRegression(solver="lbfgs", max_iter=100, tol=1e-8, random_state=13)
+            native.fit(features[ix], labels[ix])
+            assert native.n_iter_[0] > 1
+            assert fold["diagnostics"]["n_iter"] == native.n_iter_.tolist()
+    original_digest = sha256(path.read_bytes()).hexdigest()
+    assert evaluation.load_calibration_report(path, expected_sha256=original_digest) == report
+    evaluation._check_calibration_coverage_checkpoint(report)
+    with pytest.raises(ValueError, match="ineligible for resume"):
+        evaluation.calibration_search(template, {}, features, labels, **options)
+
+    # Historical writers omitted enrollment. Their saved observations must
+    # still round-trip on the version that actually produced this fit.
+    legacy = deepcopy(report)
+    del legacy["identity"]["lbfgs_fit_callbacks"], legacy["identity"]["registered_fit_callbacks"]
+    legacy["fingerprint"] = evaluation._digest(legacy["identity"])
+    for fold in legacy["candidates"][0]["folds"]:
+        del fold["lbfgs_fit_callbacks"]
+    write(path, legacy)
+    assert evaluation.load_calibration_report(path, expected_sha256=sha256(path.read_bytes()).hexdigest()) == legacy
+    evaluation._check_calibration_coverage_checkpoint(legacy)
+    with pytest.raises(ValueError, match="whole-file SHA-256"):
+        evaluation.load_calibration_report(path, expected_sha256=original_digest)
+    legacy["selected_candidate_index"] = None
+    write(path, legacy)
+    with pytest.raises(ValueError, match="eligible ranking"):
+        evaluation.load_calibration_report(path, expected_sha256=sha256(path.read_bytes()).hexdigest())
+    legacy["selected_candidate_index"] = 0
+    legacy["candidates"][0]["folds"][0]["accuracy"] = 0.0
+    write(path, legacy)
+    with pytest.raises(ValueError, match="metric alias"):
+        evaluation.load_calibration_report(path, expected_sha256=sha256(path.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="metric alias"):
+        evaluation._check_calibration_coverage_checkpoint(legacy)
 
 
 @pytest.mark.parametrize("refit", [False, True])
 @pytest.mark.parametrize("placement", ["direct", "step", "replacement"])
 def test_lbfgs_checkpoint_cannot_reuse_another_registered_callback(tmp_path, refit, placement):
-    from sklearn import __version__
-
-    if __version__ != "1.10.0":
+    if sklearn_version not in ("1.9.0", "1.9.1", "1.10.0"):
         pytest.skip("This release records L-BFGS callback enrollment.")
 
     class Decide(FitCallback):
         def __init__(self, stop):
             self.stop = stop
 
+        def setup(self, estimator, context):
+            if sklearn_version != "1.10.0" and not self.stop:
+                estimator.set_params(max_iter=0)
+
         def on_fit_task_end(self, estimator, context):
             return self.stop
 
     path = tmp_path / "stop.json"
     labels = np.tile([0, 1], 12)
-    head = LogisticRegression(solver="lbfgs", max_iter=0, random_state=13)
+    # In 1.9 a callback's return value cannot stop L-BFGS. Use its setup
+    # hook to distinguish two registrations on the same template.
+    cap = 0 if sklearn_version == "1.10.0" else 100
+    head = LogisticRegression(solver="lbfgs", max_iter=cap, random_state=13)
     model = head if placement == "direct" else Pipeline([("head", head if placement == "step" else "passthrough")])
     grid = {"head": [head]} if placement == "replacement" else {}
 
@@ -843,32 +927,31 @@ def test_lbfgs_checkpoint_cannot_reuse_another_registered_callback(tmp_path, ref
 @pytest.mark.parametrize("serial_final", [False, True])
 @pytest.mark.parametrize("placement", ["direct", "step", "replacement"])
 def test_saved_comparison_checks_registered_fit_callbacks(tmp_path, serial_final, placement):
-    from sklearn import __version__
-
-    if __version__ != "1.10.0":
+    if sklearn_version not in ("1.9.0", "1.9.1", "1.10.0"):
         pytest.skip("This release records L-BFGS callback enrollment.")
 
     class Stop(FitCallback):
+        def __init__(self, stop):
+            self.stop = stop
+
         def on_fit_task_end(self, estimator, context):
-            return True
+            return self.stop
 
     labels = np.tile([0, 1], 12)
-    head = LogisticRegression(solver="lbfgs", max_iter=0, random_state=13).set_callbacks(Stop())
+    head = LogisticRegression(solver="lbfgs", max_iter=100, random_state=13).set_callbacks(Stop(True))
     model = head if placement == "direct" else Pipeline([("head", head if placement == "step" else "passthrough")])
     models = {"logistic": (model, {"head": [head]} if placement == "replacement" else {})}
     options = {"output_dir": tmp_path, "serial_final": serial_final}
     evaluation.run_comparison(models, labels[:, None], labels, labels[:, None], labels, **options)
-    head.set_callbacks(FitCallback())
+    head.set_callbacks(Stop(False))
     with pytest.raises(ValueError, match="cannot identify the registered callbacks"):
         evaluation.run_comparison(models, labels[:, None], labels, labels[:, None], labels, **options)
 
 
 @pytest.mark.parametrize("unregister", ["template", "clone", "both"])
 def test_lbfgs_callback_enrollment_belongs_to_each_clone_at_fit_entry(tmp_path, monkeypatch, unregister):
-    from sklearn import __version__
-
-    if __version__ != "1.10.0":
-        pytest.skip("This release records the L-BFGS callback early-stop path.")
+    if sklearn_version not in ("1.9.0", "1.9.1", "1.10.0"):
+        pytest.skip("This release records L-BFGS callback enrollment.")
 
     class Unregister(FitCallback):
         def on_fit_task_end(self, estimator, context):
@@ -876,6 +959,7 @@ def test_lbfgs_callback_enrollment_belongs_to_each_clone_at_fit_entry(tmp_path, 
 
         def teardown(self, estimator, context):
             if unregister in ("template", "both"):
+                template.set_params(max_iter=100)
                 template.set_callbacks()
             if unregister in ("clone", "both"):
                 estimator.set_callbacks()
@@ -903,19 +987,40 @@ def test_lbfgs_callback_enrollment_belongs_to_each_clone_at_fit_entry(tmp_path, 
                         ((template_after, template_after), (template_after, False))]
     folds = archive["candidates"][0]["folds"]
     assert [fold["lbfgs_fit_callbacks"] for fold in folds] == [True, template_after]
-    assert [fold["diagnostics"]["n_iter"] for fold in folds] == [[1], [int(template_after)]]
-    assert evaluation.load_calibration_report(path) == archive
+    first_count = 1 if sklearn_version == "1.10.0" else 0
+    assert folds[0]["diagnostics"]["n_iter"] == [first_count]
+    if template_after:
+        assert folds[1]["diagnostics"]["n_iter"] == [first_count]
+    else:
+        # This clone starts without a callback, after a callback changed
+        # its template's cap. Its actual native count can exceed the initial cap.
+        training = archive["folds"][1]["training_indices"]
+        native = LogisticRegression(solver="lbfgs", max_iter=100, random_state=13)
+        native.fit(labels[training, None], labels[training])
+        assert native.n_iter_[0] > 1
+        assert folds[1]["diagnostics"]["n_iter"] == native.n_iter_.tolist()
+    assert evaluation.load_calibration_report(path, expected_sha256=sha256(path.read_bytes()).hexdigest()) == archive
+    evaluation._check_calibration_coverage_checkpoint(archive)
     assert (archive.get("resume_eligible") is False) is (not template_after)
     if not template_after:
         assert (archive["resume_ineligibility_candidate_index"], archive["resume_ineligibility_fold"]) == (0, 0)
+        template.set_params(max_iter=0)
         template.set_callbacks(Unregister())
         with pytest.raises(ValueError, match="ineligible for resume"):
             evaluation.calibration_search(template, {}, labels[:, None], labels, cv=2,
                                           refit=False, checkpoint_path=path)
-        archive["resume_eligible"] = True
+        reason = archive.pop("resume_ineligibility_reason")
         write(path, archive)
         with pytest.raises(ValueError, match="callback observation"):
             evaluation.load_calibration_report(path)
+        with pytest.raises(ValueError, match="callback observation"):
+            evaluation._check_calibration_coverage_checkpoint(archive)
+        archive.update(resume_eligible=True, resume_ineligibility_reason=reason)
+        write(path, archive)
+        with pytest.raises(ValueError, match="callback observation"):
+            evaluation.load_calibration_report(path)
+        with pytest.raises(ValueError, match="callback observation"):
+            evaluation._check_calibration_coverage_checkpoint(archive)
 
 
 @pytest.mark.parametrize("cap,in_grid", [(1.0, False), (1.5, True), (-1.5, False), (-0.5, True),

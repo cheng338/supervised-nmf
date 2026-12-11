@@ -2156,20 +2156,20 @@ The digest applies to the bytes read from disk. A mismatch raises
 candidate ranking, class labels and refinement advice. The embedded
 `checkpoint_sha256` covers a different representation.
 
-For a stock scikit-learn 1.10.0 logistic regression fitted with L-BFGS,
-the reader checks its stored iteration count against the declared cap.
-The same check applies when the default `solver="auto"` selects L-BFGS
-for a zero effective L1 ratio. A fit callback can stop SciPy after an
-iteration and before its cap check. At a zero cap, for example, an early
-stop can report one iteration. Current reports record callback enrollment
-on the original estimator and on each clone as it enters fit. Removing a
-callback from the active clone during fit preserves its entry observation.
-If a callback changes the original estimator's enrollment, later folds use
-the new configuration. Older 1.10.0 reports omit enrollment, so their
-iteration bounds allow a callback to have stopped the fit. Earlier audited
-scikit-learn versions clipped the reported iteration count to the cap.
+For stock logistic regression on scikit-learn 1.9.0, 1.9.1 and 1.10.0,
+calibration records whether the original estimator and each fold's clone
+had fit callbacks when fitting began. For a callback-free clone with its
+original configuration, the reader checks the L-BFGS iteration count
+against the declared cap. This includes `solver="auto"` when it selects
+L-BFGS on 1.10.0.
 
-For a scikit-learn 1.10.0 search with registered fit callbacks on an
+A callback can change the cap during fit, restore it afterward, or replace
+the fitted iteration count. The reader preserves the observed diagnostics
+for these folds. It also preserves them when the original configuration
+changed during calibration or an older archive omitted callback enrollment.
+Fold scores, convergence decisions and candidate selection are still checked.
+
+For a search with registered scikit-learn fit callbacks on an
 estimator, including a pipeline step or a grid replacement, use a fresh
 checkpoint path or comparison directory for each run. Enrollment
 alone cannot identify a callback's behavior or state. This also applies

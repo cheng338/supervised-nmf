@@ -76,7 +76,8 @@ from ._calibration_coverage import (_KNN_WARNING_POLICY, _PROJECTION_WARNING_POL
                                     knn_fold_coverage, set_coverage_leader)
 from ._calibration_pipeline_coverage import fitted_pipeline_coverage, supports_fitted_pipeline_coverage
 from ._calibration_report import (
-    _AUDITED_TARGET_VERSIONS, _BALANCED_SUPPORT_METHOD, _EXTRA_LABEL_WARNING, _FLOAT_BOUNDARY, _FLOAT_BOUNDARY_FAILED,
+    _AUDITED_SOLVER_VERSIONS, _AUDITED_TARGET_VERSIONS, _BALANCED_SUPPORT_METHOD, _EXTRA_LABEL_WARNING,
+    _FLOAT_BOUNDARY, _FLOAT_BOUNDARY_FAILED,
     _FLOAT_BOUNDARY_PASSED, _FLOAT_OUTSIDE, _FLOAT_SCORE_ERROR, _MU_CAP_POLICY, _check_calibration_coverage_checkpoint,
     _check_completed_cv_report, _check_original_float_scores,
     _check_screening_evidence, _decode_calibration_report, _float_label_domain, _json_digest, _may_need_balanced_hits,
@@ -1042,7 +1043,7 @@ def _search_identity(estimator, candidates, X, y, cv, seed, threads, refit=True,
     feature_names = _input_feature_names(X) if _feature_names is None else _feature_names
     transform_output = get_config()["transform_output"]
     output_libraries = {transform_output} if transform_output in ("pandas", "polars") else set()
-    fit_callbacks = set() if _sklearn_version == "1.10.0" else None
+    fit_callbacks = set()
     identity = {"identity_schema": 2,
             "estimator": f"{type(estimator).__module__}.{type(estimator).__qualname__}",
             # Candidate reports retain display descriptions. Keep those out of
@@ -1071,9 +1072,9 @@ def _search_identity(estimator, candidates, X, y, cv, seed, threads, refit=True,
         identity["mu_rowwise_cap_policy"] = _MU_CAP_POLICY
     if fit_callbacks:
         identity["registered_fit_callbacks"] = True
-    if _sklearn_version == "1.10.0" and type(estimator) is LogisticRegression:
-        # clone passes the callback list by reference. This determines
-        # whether a fit can take the 1.10 unclipped L-BFGS return path.
+    if _sklearn_version in _AUDITED_SOLVER_VERSIONS and type(estimator) is LogisticRegression:
+        # A registered callback can change the live clone's solver settings
+        # and fitted diagnostics, independently of the original declaration.
         identity["lbfgs_fit_callbacks"] = "_skl_callbacks" in vars(estimator)
     if feature_names is not None:
         identity["named_input"] = _named_input_identity()
@@ -1509,9 +1510,9 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
     confined to the final refit leaves clean folds available for another refit
     from the original configuration.
 
-    With scikit-learn 1.10.0, an estimator, nested step or grid replacement
-    with registered fit callbacks needs a fresh checkpoint path. Its enrollment record
-    cannot identify the callback objects or their state. Completed CV-only
+    An estimator, nested step or grid replacement with registered scikit-learn
+    fit callbacks needs a fresh checkpoint path. Its enrollment record cannot
+    identify the callback objects or their state. Completed CV-only
     reports can be inspected with load_calibration_report(path).
 
     The entry fingerprint includes the contents of ordinary NumPy arrays and
@@ -1770,7 +1771,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                                 try:
                                     training_X, training_y = _named_matrix(X[training], names), y[training]
                                     with _calibration_phase(record, "training"):
-                                        if _sklearn_version == "1.10.0" and type(fitted) is LogisticRegression:
+                                        if "lbfgs_fit_callbacks" in identity:
                                             record["lbfgs_fit_callbacks"] = "_skl_callbacks" in vars(fitted)
                                         fitted.fit(training_X, training_y)
                                 finally:

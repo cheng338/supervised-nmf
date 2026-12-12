@@ -45,12 +45,12 @@ python -m pip install .
 Use `python -m pip install ".[examples]"` from the source directory for image
 examples. The `study` extra also installs Matplotlib.
 
-To install the 0.6.7 wheel, run this command in the directory containing
+To install the 0.6.8 wheel, run this command in the directory containing
 the downloaded file. Published releases are listed on the
 [releases page](https://github.com/cheng338/supervised-nmf/releases).
 
 ```sh
-python -m pip install ./supervised_nmf-0.6.7-py3-none-any.whl
+python -m pip install ./supervised_nmf-0.6.8-py3-none-any.whl
 ```
 
 # Quick start
@@ -171,7 +171,7 @@ model on the same training folds before scoring either on the reserved test set.
 | `"mu"` | Fits NMF by multiplicative updates. By default, it projects each new observation with its own initialization and stopping decision. |
 | `"cd"` | Fits NMF by coordinate descent. Like MU, it uses the coordinates from the joint fit for training by default. |
 
-In 0.6.7, CD and MU divide the screened features by a single mean learned
+Since 0.6.7, CD and MU divide the screened features by a single mean learned
 from the training rows and reuse that mean for prediction. If you switch an
 existing analysis to this default, recalibrate its settings on the training
 data. Set `nmf_input_scaling="raw"` to fit in the units used by 0.6.6.
@@ -187,7 +187,7 @@ controls. See [training coordinates](docs/api.md#training-coordinates) and
 [prediction batches](docs/api.md#prediction-batches) when choosing a projection
 policy for repeated or batched predictions.
 
-## Linear SVM fits in the development source
+## Linear SVM fits
 
 New linear SVMs start with scikit-learn's `LinearSVC`. The default
 `svm_policy="recover"` keeps a satisfactory fit and can correct a flagged
@@ -255,6 +255,6 @@ python -I scripts/check_wheel.py
 
 # Changelog
 
-The [0.6.7 release notes](docs/releases/release-0.6.7.md) cover CD and MU
-input units, SPA calibration warnings and supplied cross-validation folds.
+The [0.6.8 release notes](docs/releases/release-0.6.8.md) cover linear SVM
+fits, parallel SPA calibration and numerical errors in CD and MU.
 See the [changelog](CHANGELOG.md) for earlier versions.

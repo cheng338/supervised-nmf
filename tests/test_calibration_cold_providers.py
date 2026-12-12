@@ -241,4 +241,3 @@ def _discarded_provider():
 def test_unobservable_constructor_discarded_after_discovery():
     with ProcessPoolExecutor(max_workers=1) as pool:
         pool.submit(_discarded_provider).result()
-

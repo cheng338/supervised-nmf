@@ -7,7 +7,9 @@ records retain their original scope.
 
 Release dates are GitHub publication dates in America/Indianapolis time.
 
-## Current development
+## 0.6.8 — Unreleased
+
+See the [release notes](docs/releases/release-0.6.8.md) for upgrade guidance.
 
 - `NMFClassifier` now raises a stage-specific `FloatingPointError` for
   nonfinite CD or MU factors, projected coordinates and unresolved

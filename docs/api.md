@@ -1,7 +1,7 @@
 # API reference
 
-This reference describes the development source after version 0.6.7. The
-[0.6.7 release notes](releases/release-0.6.7.md) describe that release.
+This reference describes version 0.6.8. See the
+[release notes](releases/release-0.6.8.md) for upgrade guidance.
 
 Per-observation MU projection was added as an option in 0.4.0. Newly fitted MU
 models select it through `mu_projection="auto"`. Version 0.3.3 introduced optional QR

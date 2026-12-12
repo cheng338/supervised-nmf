@@ -1,8 +1,7 @@
 """Execution controls for fixed-basis SPA projection.
 
-Process pools belong to joblib's reusable loky backend, never to a fitted
-estimator. Models therefore remain cloneable/pickleable and refits do not
-retain a pool or stale numerical state. No threading backend is used.
+Ordinary calls use Joblib's reusable Loky workers. Eligible projections in
+calibration can use workers owned by the search. No fitted estimator owns a pool.
 """
 
 from contextvars import ContextVar
@@ -25,11 +24,14 @@ from threadpoolctl import ThreadpoolController
 
 from ._concurrency import ConcurrentOperationError, shared_state_guard
 from ._nnls import project_nnls, _QRPrepared, _QRFitCapture, _qr_context
-from ._projection_coverage import _run_projection_jobs
+from ._projection_coverage import _observing_search_projection, _run_projection_jobs
+from ._projection_pool import attach_projection_pool, detach_projection_pool, projection_pool_active
 
 
 _controller = None
 _controller_pid = None
+_STOCK_PARALLEL = Parallel
+_STOCK_DELAYED = delayed
 
 
 def _native_controller():
@@ -713,7 +715,7 @@ def _projection_storage(array):
             owner = base
 
 
-def _observable_projection_job(block, args, kwargs, *, in_worker):
+def _observable_projection_job(block, args, kwargs, *, in_worker, prepare_mapped=True):
     """Return eligible numerical arguments, or False when transport is unverified."""
     if (not (block is _QR_STANDARD_BLOCK or block is _STANDARD_SHARED_BLOCK)
             or project_nnls is not _STANDARD_PROJECT_NNLS or kwargs
@@ -804,12 +806,33 @@ def _observable_projection_job(block, args, kwargs, *, in_worker):
         except (ImportError, AttributeError):
             # The shared probe also relies on private serializer bindings.
             return False
-    if mapped:
+    if mapped and prepare_mapped:
         prepared = list(args)
         for index, _ in mapped:
             prepared[index] = args[index].copy(order="K")
         return tuple(prepared)
     return args
+
+
+_STOCK_JOB_QUALIFICATION = _observable_projection_job
+
+
+def _attach_search_pool(parallel, design, rows, solver, maxiter, batch_size, native_threads, payload):
+    if (not projection_pool_active() or type(parallel) is not _STOCK_PARALLEL or delayed is not _STOCK_DELAYED
+            or _observable_projection_job is not _STOCK_JOB_QUALIFICATION):
+        return False
+    args = (design, rows, solver, maxiter, batch_size, native_threads)
+    block = _project_block if payload is None else _project_shared_block
+    if payload is not None:
+        args += (payload,)
+    # Inspect whole arrays without copying mappings. Individual slices and their
+    # actual serializers still have to qualify when Joblib sends each batch.
+    try:
+        eligible = (_observing_search_projection(parallel)
+                    and _observable_projection_job(block, args, {}, in_worker=False, prepare_mapped=False) is not False)
+    except (AttributeError, ImportError):
+        return False
+    return eligible and attach_projection_pool(parallel)
 
 
 def _dispatch_batch_size(design, rows, solver, maxiter, block_size, n_blocks, workers):
@@ -901,7 +924,12 @@ serialization. A first call still pays process startup cost.
                  solver, maxiter, batch_size, native_threads))
             for start in spans
         )
-        chunks = _run_projection_jobs(parallel, jobs)
+        attached = _attach_search_pool(parallel, design, rows, solver, maxiter, batch_size, native_threads, payload)
+        try:
+            chunks = _run_projection_jobs(parallel, jobs)
+        finally:
+            if attached:
+                detach_projection_pool(parallel)
     answer = np.vstack(chunks)
     if (parent_owner is not None and type(parent_entry) is _QRPrepared
             and parent_entry is not previous_entry):

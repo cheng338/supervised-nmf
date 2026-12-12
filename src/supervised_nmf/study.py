@@ -59,6 +59,7 @@ from ._labels import _check_labeled_data, _label_values, _validate_class_labels
 from ._knn_execution import has_fitted_knn_jobs
 from ._neighbors import _KNNQueryReuse, _has_euclidean_metric, _is_integer_index
 from ._projection_coverage import _projection_warning_coverage
+from ._projection_pool import calibration_projection_pool, next_projection_candidate
 from ._search_diagnostics import screening_grid_diagnostics, mark_inactive_refinement
 from .decomposition import FeatureSPA
 from .screening import BinaryScreening
@@ -336,7 +337,7 @@ def _layout(estimator):
         return "nmf", "n_neighbors", {"weights", "classifier", "logistic_C", "logistic_max_iter",
                                        "logistic_tol", "logistic_class_weight",
                                        "knn_normalization", "knn_n_jobs", "svm_C", "svm_max_iter",
-                                       "svm_tol", "svm_class_weight",
+                                       "svm_tol", "svm_class_weight", "svm_policy",
                                        "decision_threshold", "positive_label"}
     if type(estimator) is KNeighborsClassifier:
         return "raw", "n_neighbors", set(estimator.get_params()) - {"n_neighbors"}
@@ -1617,7 +1618,7 @@ def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED,
     receipts = []
     screening_cache = _ScreeningCache()
     reused = new_fits = 0
-    with _checkpoint_lock(directory):
+    with _checkpoint_lock(directory), calibration_projection_pool():
         manifest = directory / "identity.json"
         if watch_captured_state:
             _check_captured_folds(directory, fingerprint)
@@ -1672,6 +1673,7 @@ def _calibration_knn_grid(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED,
                 else:
                     schedule = ((key, group, enumerate(folds)) for key, group in rep_groups.items())
                 for representation_key, group, scheduled_folds in schedule:
+                    next_projection_candidate()
                     for fold, (train, validation) in scheduled_folds:
                         key = _digest({"identity": fingerprint, "representation": representation_key, "fold": fold})
                         path = directory / "folds" / f"{key}.json"

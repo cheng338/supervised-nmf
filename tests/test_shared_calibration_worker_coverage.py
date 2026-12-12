@@ -1,5 +1,7 @@
 """Shared and staged calibration qualify measured SPA scores by actual phase."""
 
+from tempfile import TemporaryDirectory
+
 import numpy as np
 import pytest
 from sklearn.base import clone
@@ -13,7 +15,7 @@ from test_worker_warning_reporting_regression import unobserved_projection_block
 
 
 PROVISIONAL = "provisional_worker_warning_coverage"
-POLICY = "observed-spa-blocks-v2"
+POLICY = "search-owned-spa-blocks-v3"
 
 
 @pytest.fixture
@@ -126,14 +128,21 @@ def test_stock_shared_spa_requires_the_recorded_training_receipt(problem, tmp_pa
         study.calibration_knn_grid(estimator, grid, X, y, **args)
 
 
+@pytest.fixture
+def pipeline_cache():
+    # Leave room for Joblib's temporary filenames when it publishes a cache entry on Windows.
+    with TemporaryDirectory(prefix="spa-") as directory:
+        yield directory
+
+
 @unobserved_projection_blocks()
-def test_cached_training_projection_keeps_shared_heads_and_staged_ranks_provisional(problem, tmp_path):
+def test_cached_training_projection_keeps_shared_heads_and_staged_ranks_provisional(problem, tmp_path, pipeline_cache):
     X, y, _ = problem
     pipeline = Pipeline([
         ("project", FeatureSPA(n_components=2, projection_workers=2, projection_solver="scipy",
                                projection_batch_size=256)),
         ("knn", KNeighborsClassifier()),
-    ], memory=str(tmp_path / "sklearn-cache"))
+    ], memory=pipeline_cache)
     # Each 512-row training projection crosses the dispatch threshold.
     # Validation uses 256 rows, so a cache hit performs no fresh handoff.
     grid = {"project__n_components": [2], "knn__n_neighbors": [1, 3]}

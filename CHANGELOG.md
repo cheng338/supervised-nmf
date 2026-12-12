@@ -7,6 +7,54 @@ records retain their original scope.
 
 Release dates are GitHub publication dates in America/Indianapolis time.
 
+## Current development
+
+- `NMFClassifier` now raises a stage-specific `FloatingPointError` for
+  nonfinite CD or MU factors, projected coordinates and unresolved
+  reconstruction errors. When squaring the residual overflows, a scaled
+  norm can recover a reporting error without refitting. Recovered fits
+  record the correction and may qualify for calibration. Positive-tolerance
+  MU still rejects nonfinite joint errors because they affect stopping.
+
+- When `cv` is omitted, supplying fewer than two splits now raises
+  `folds must contain at least two splits.` The minimum is unchanged.
+
+- New linear SVMs in `NMFClassifier` and comparison models default to
+  `svm_policy="recover"`. Verified corrections to the unscaled training
+  problem can change coefficients, margins and labels. Use `"direct"` to
+  keep native coefficients. Both policies add training checks that can
+  exclude candidates and change the selected model. The simulation and
+  CelebA comparisons expose `--svm-policy` and save each search's policy.
+  See [linear SVM qualification](docs/api.md#linear-svm-qualification)
+  for warnings, costs and limits.
+- Linear SVM training checks now detect useful short steps before large
+  observations start incurring loss and flag more near-zero decision
+  errors. Centered checks can identify lost differences at large offsets.
+  A dual bound can skip iterative work on small dense fits. Eligible
+  wider fits can use bounded matrix-free LSQR beyond the SVD width limit.
+  Both policies can do more work and flag additional fits. Only
+  `recover` can publish a verified correction. New checkpoints record
+  SVM evidence version 3 and require a fresh calibration search. See
+  [choosing SPA units](docs/api.md#choosing-units-for-spa) for explicit
+  conversion and training-only scaling examples.
+- Previously fitted SVMs keep their predictions and recorded evidence on
+  load. Otherwise loadable models without a saved policy use `"direct"` on
+  clone or refit unless you change it. To adopt recovery, set
+  `svm_policy="recover"` and recalibrate C on training data with a fresh
+  checkpoint. See [model persistence](docs/api.md#model-persistence).
+
+- Parallel SPA calibration recognizes the native provider lookup used by
+  threadpoolctl 3.7.0 even when the reported patch version differs. This
+  prevents a cold worker from excluding an otherwise qualified candidate
+  solely because of the version label. Provider callbacks and cached matches
+  still require verifiable warning coverage.
+
+- Eligible parallel SPA projections during calibration run in search-owned
+  Loky workers. A convergence warning from an unrelated fit in the application's
+  reusable workers can no longer exclude those candidates. Calibration still
+  requires warning evidence from the blocks that computed the coordinates.
+  See [calibration warning coverage](docs/api.md#selection-objective-and-report-fields).
+
 ## 0.6.7 — Unreleased
 
 See the [release notes](docs/releases/release-0.6.7.md) for upgrade guidance.

@@ -22,12 +22,14 @@ import numpy as np
 from sklearn.model_selection import train_test_split
 
 # Also usable from a source checkout before installation.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from _comparison_cli import add_svm_options, models_for_seed, prepare_comparison
 from supervised_nmf.datasets import make_simulation
 from supervised_nmf.validation import _validate_threads
 from supervised_nmf.evaluation import (
     _serial_comparison_batch, _timing_study_lock,
-    comparison_models, new_run_directory, provenance, run_comparison, save_data_manifest, write_json,
+    new_run_directory, provenance, run_comparison, save_data_manifest, write_json,
 )
 
 
@@ -54,12 +56,7 @@ def parse_args():
     parser.add_argument("--logistic-max-iter", type=int, default=1000)
     parser.add_argument("--logistic-tol", type=float, default=1e-4)
     parser.add_argument("--logistic-class-weight", choices=("none", "balanced"), default="none")
-    parser.add_argument("--svm-max-iter", type=int, default=20000,
-                        help="Linear-SVM iteration cap; independent of the NMF cap (default: 20000).")
-    parser.add_argument("--svm-tol", type=float, default=1e-5,
-                        help="Linear-SVM stopping tolerance (default: 1e-5).")
-    parser.add_argument("--svm-class-weight", choices=("none", "balanced"), default="none",
-                        help="Linear-SVM class weighting (default: none). SVM options apply only to linear_svm.")
+    add_svm_options(parser)
     args = parser.parse_args()
     try:
         args.threads = _validate_threads(args.threads)
@@ -78,10 +75,6 @@ def _run(args):
     if len(set(args.seeds)) != len(args.seeds):
         raise ValueError("Replication seeds must be distinct.")
     logistic_class_weight = None if args.logistic_class_weight == "none" else "balanced"
-    svm_options = {}
-    if args.classifier == "linear_svm":
-        svm_options = {"svm_max_iter": args.svm_max_iter, "svm_tol": args.svm_tol,
-                       "svm_class_weight": None if args.svm_class_weight == "none" else "balanced"}
     config = {"quick": args.quick, "seeds": args.seeds,
               "n_samples": args.n_samples if args.n_samples is not None else (120 if args.quick else 400),
               "n_features": args.n_features if args.n_features is not None else (40 if args.quick else 120),
@@ -94,12 +87,9 @@ def _run(args):
               "logistic_tol": args.logistic_tol, "logistic_class_weight": logistic_class_weight,
               "cv": 5, "development_validation_fraction": 0.25,
               "grid_override": json.loads(args.grid_json.read_text(encoding="utf-8")) if args.grid_json else {}}
-    config.update(svm_options)
+    first_models = prepare_comparison(args, config, args.seeds[0])
     if args.resume:
         run_dir = args.resume
-        previous = json.loads((run_dir / "configuration.json").read_text(encoding="utf-8"))
-        if previous != config:
-            raise ValueError("Resume settings differ from the existing configuration.")
     else:
         run_dir = new_run_directory(args.output, "simulation-smoke" if args.quick else "simulation-development")
         write_json(run_dir / "configuration.json", config)
@@ -120,15 +110,7 @@ def _run(args):
                                                 "metadata": data.metadata,
                                                 "training_indices": training, "validation_indices": validation,
                                                 "role": "development_only_not_final_test"})
-            models = comparison_models(random_state=seed, quick=args.quick, max_iter=args.max_iter, tol=args.tol,
-                                       classifier=args.classifier, logistic_max_iter=args.logistic_max_iter,
-                                       logistic_tol=args.logistic_tol, logistic_class_weight=logistic_class_weight,
-                                       **svm_options)
-            unknown = set(config["grid_override"]) - set(models)
-            if unknown:
-                raise ValueError(f"Unknown grid model names: {sorted(unknown)}")
-            for name, grid in config["grid_override"].items():
-                models[name] = (models[name][0], grid)
+            models = first_models if seed == args.seeds[0] else models_for_seed(config, seed)
             print(f"Seed {seed}: five-fold development calibration across {len(models)} methods", flush=True)
             summary = run_comparison(models, data.data[training], data.target[training],
                                      data.data[validation], data.target[validation], output_dir=seed_dir,

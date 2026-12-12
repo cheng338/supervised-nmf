@@ -87,15 +87,27 @@ def assert_delegates_like_sklearn(monkeypatch, model, query):
     original = model.decomposition_._fit_transform
 
     def traced(*args, **kwargs):
-        calls.append(True)
-        return original(*args, **kwargs)
+        calls.append(None)
+        result = original(*args, **kwargs)
+        calls[-1] = result[0]
+        return result
 
     monkeypatch.setattr(model.decomposition_, "_fit_transform", traced)
     with _capture_projection(model) as diagnostic:
         actual, actual_error, actual_warnings = capture_transform(lambda: model.transform(query))
     assert calls, "The fallback must invoke the fitted sklearn solver"
-    assert actual_error == expected_error
     assert actual_warnings == expected_warnings
+    if expected_error is None and not np.isfinite(expected).all():
+        # A deliberately corrupted basis can make sklearn return NaNs.
+        # Compare the delegated result before the classifier checks it.
+        assert not np.isfinite(model.decomposition_.components_).all()
+        np.testing.assert_array_equal(calls[-1], expected)
+        assert actual is None and actual_error[0] is FloatingPointError
+        assert "MU query projection produced nonfinite coordinates" in actual_error[1]
+        assert diagnostic["last_transform_converged"] is False
+        assert diagnostic["last_transform_error"] == f"FloatingPointError: {actual_error[1]}"
+        return
+    assert actual_error == expected_error
     if expected_error is None:
         np.testing.assert_array_equal(actual, expected)
     else:
@@ -219,7 +231,7 @@ def test_full_query_validation_precedes_zero_shortcut(data, fitted, kind):
 
 
 @pytest.mark.parametrize("kind", ["zero", "negative", "nan", "inf", "wrong_width", "matrix"])
-def test_invalid_basis_keeps_upstream_behavior(data, fitted_batch, kind, monkeypatch):
+def test_invalid_basis_delegates_before_output_check(data, fitted_batch, kind, monkeypatch):
     model = deepcopy(fitted_batch)
     basis = model.decomposition_.components_.copy()
     if kind == "zero":
@@ -234,8 +246,6 @@ def test_invalid_basis_keeps_upstream_behavior(data, fitted_batch, kind, monkeyp
             basis = np.asmatrix(basis)
     model.decomposition_.components_ = basis
     model.decomposition_.max_iter = 11
-    # Identical nonfinite results from deliberately invalid H demonstrate fallback,
-    # not numerical validity. Prediction or later validation may reject them.
     assert_delegates_like_sklearn(monkeypatch, model, np.zeros_like(data[2]))
 
 

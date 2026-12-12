@@ -67,7 +67,7 @@ from ._concurrency import ConcurrentOperationError, shared_state_guard, warning_
 
 from .classifier import (NMFClassifier, _ProjectionCapture, _PublicProjectionRecord, _WrappedMUCap,
                          _knn_probabilities_preserve_labels, _projection_record, _record_warnings,
-                         _wrapper_dispatches)
+                         _validated_svm_policy, _wrapper_dispatches)
 from . import decomposition as _decomposition, screening as _screening
 from .decomposition import FeatureSPA
 from ._calibration import _score_fields, _score_label_values, _score_predictions, _validate_scoring
@@ -79,9 +79,9 @@ from ._calibration_report import (
     _AUDITED_SOLVER_VERSIONS, _AUDITED_TARGET_VERSIONS, _BALANCED_SUPPORT_METHOD, _EXTRA_LABEL_WARNING,
     _FLOAT_BOUNDARY, _FLOAT_BOUNDARY_FAILED,
     _FLOAT_BOUNDARY_PASSED, _FLOAT_OUTSIDE, _FLOAT_SCORE_ERROR, _MU_CAP_POLICY, _check_calibration_coverage_checkpoint,
-    _check_completed_cv_report, _check_original_float_scores,
+    _check_completed_cv_report, _check_original_float_scores, _check_svm_head,
     _check_screening_evidence, _decode_calibration_report, _float_label_domain, _json_digest, _may_need_balanced_hits,
-    _scalar_rows_required, load_calibration_report,
+    _SVM_EVIDENCE_VERSION, _scalar_rows_required, _svm_grid, load_calibration_report,
 )
 from ._feature_names import _input_feature_names, _named_frame_backend, _named_matrix
 from ._knn_coverage import (_declaration_code, _observe, _plain_feature_names, _plain_instance_state, _plain_knn_string_comparison, _plain_query_input,
@@ -95,7 +95,9 @@ from ._labels import _check_labeled_data, _label_values, _validate_class_label, 
 from ._neighbors import (_head_query_input, _installed_query_code, _is_integer_index, _knn_needs_original,
                          _native_knn_prediction_methods)
 from ._projection_coverage import _projection_warning_coverage, projection_warning_coverage
+from ._projection_pool import calibration_projection_pool, next_projection_candidate
 from ._search_diagnostics import mark_inactive_refinement, screening_grid_diagnostics
+from ._svm_quality import check_svm
 from .screening import BinaryScreening, _clear_fitted_attributes
 from .validation import (
     _CVDefault, _NATIVE_ID_TYPES, _exact_metadata_promotion, _native_float_key_set, _metadata_keys, _metadata_overlap,
@@ -128,11 +130,32 @@ class _TrackedLogisticRegression(LogisticRegression):
 class _TrackedLinearSVC(LinearSVC):
     """Retain linear-SVM convergence evidence for standalone evaluation."""
 
+    def __init__(self, penalty="l2", loss="squared_hinge", *, dual="auto", tol=1e-4, C=1.0,
+                 multi_class="ovr", fit_intercept=True, intercept_scaling=1, class_weight=None,
+                 verbose=0, random_state=None, max_iter=1000, svm_policy="recover"):
+        super().__init__(penalty=penalty, loss=loss, dual=dual, tol=tol, C=C, multi_class=multi_class,
+                         fit_intercept=fit_intercept, intercept_scaling=intercept_scaling,
+                         class_weight=class_weight, verbose=verbose, random_state=random_state,
+                         max_iter=max_iter)
+        self.svm_policy = svm_policy
+
+    def __setstate__(self, state):
+        if isinstance(state, dict) and "svm_policy" not in state:
+            state = {**state, "svm_policy": "direct"}
+        super().__setstate__(state)
+
     def fit(self, X, y, sample_weight=None):
         _clear_fitted_attributes(self)
         fit = super().fit
+
         try:
+            if type(self) is _TrackedLinearSVC:
+                policy = _validated_svm_policy(self.svm_policy)
             result, messages = _record_warnings(lambda: fit(X, y, sample_weight=sample_weight))
+            if type(self) is _TrackedLinearSVC:
+                _, checks = _record_warnings(lambda: check_svm(
+                    self, X, y, policy=policy, sample_weight=sample_weight, warned=bool(messages)))
+                messages += checks
         except BaseException:
             _clear_fitted_attributes(self)
             raise
@@ -773,6 +796,109 @@ def _record_fitted_coverage(row, estimator):
         phases["training"] = merged_phase_state(phases["training"], stored)
 
 
+def _svm_owner(estimator):
+    if type(estimator) is NMFClassifier or type(estimator) is _TrackedLinearSVC:
+        return estimator
+    if type(estimator) is not Pipeline:
+        return None
+    wrappers, terminal = _stored_query_path(estimator)
+    if ((type(terminal) is NMFClassifier or type(terminal) is _TrackedLinearSVC)
+            and all(type(w) is Pipeline for w in wrappers)):
+        return terminal
+    return None
+
+
+def _add_svm_diagnostics(result, owner):
+    # Only the package-owned fit publishes this record. In particular, never
+    # probe a user estimator's property of the same name.
+    if type(owner) in (NMFClassifier, _TrackedLinearSVC):
+        evidence = getattr_static(owner, "svm_diagnostics_", None)
+        if type(evidence) is dict:
+            result["svm_diagnostics"] = _jsonable(evidence)
+
+
+def _svm_fit_snapshot(estimator, path):
+    owner = estimator
+    if path:
+        for segment in path[1:].split("/"):
+            name = segment.replace("~1", "/").replace("~0", "~")
+            steps = getattr_static(owner, "steps", None) if type(owner) is Pipeline else None
+            if not _plain_sequence(steps):
+                return {}
+            owner = next((pair[1] for pair in steps if _plain_sequence(pair) and len(pair) == 2
+                          and type(pair[0]) in (str, np.str_) and pair[0] == name), None)
+    else:
+        owner = _svm_owner(estimator)
+    if type(owner) not in (NMFClassifier, _TrackedLinearSVC):
+        return {}
+    head = getattr_static(owner, "classifier_", None) if type(owner) is NMFClassifier else owner
+    result = {}
+    _add_svm_diagnostics(result, owner)
+    if (type(head) not in (LinearSVC, _TrackedLinearSVC)
+            or getattr_static(head, "svm_diagnostics_", None) is not getattr_static(owner, "svm_diagnostics_", None)):
+        return result
+    result["fitted_classifier_type"] = f"{type(head).__module__}.{type(head).__qualname__}"
+    result["svm_input_width"] = _jsonable(getattr_static(head, "n_features_in_", None))
+    limit = _jsonable(getattr_static(head, "max_iter", None))
+    result["svm_max_iter"] = int(limit) if type(limit) is bool else limit
+    # Freeze the number actually retained separately from the repair.
+    # Some class-weight keys cannot be reconstructed from their JSON display.
+    shape = result.get("svm_diagnostics", {}).get("repair_shape")
+    if type(shape) is list and len(shape) == 2:
+        result["svm_positive_rows"] = shape[0]
+    source = "classifier_" if type(owner) is NMFClassifier else ""
+    target = "" if type(estimator) is _TrackedLinearSVC else "classifier_"
+    for name in ("n_iter", "converged", "convergence_warnings"):
+        result[target + name] = _jsonable(getattr_static(owner, source + name + "_", None))
+    return result
+
+
+def _record_svm_fit(row, estimator, report, expected, caught):
+    if not expected:
+        return
+    # Freeze the evidence before prediction, scoring or diagnostic getters
+    # can mutate a fitted owner. Check cached Pipeline transformers as well.
+    snapshots = {path: _svm_fit_snapshot(estimator, path) for path in expected}
+    stop = len(caught)
+    forwarded = (str(w.message) for w in caught[:stop] if issubclass(w.category, ConvergenceWarning))
+    identity = report["identity"]
+    counts = report["class_counts"]
+    if "fold" in row:
+        validation = identity["validation_class_counts"][row["fold"]]
+        counts = tuple(n - v for n, v in zip(counts, validation))
+    try:
+        for path, declaration in expected.items():
+            messages = _check_svm_head(snapshots[path], identity, declaration, sum(counts), counts, report["class_labels"])
+            if any(message not in forwarded for message in messages):
+                raise ValueError("SVM classifier warnings were not observed during training.")
+    except Exception:
+        row["rejected_svm_fit"] = snapshots
+        raise
+    row["svm_fit_warning_stop"] = stop
+    if "" in snapshots:
+        row["diagnostics"] = snapshots.pop("")
+    if snapshots:
+        row["svm_prefix_fits"] = snapshots
+
+
+def _record_interrupted_svm(row, estimator, expected):
+    """Keep a completed head from a failed enclosing fit as evidence only."""
+    if (not expected or estimator is None or "svm_fit_warning_stop" in row
+            or "rejected_svm_fit" in row):
+        return
+    snapshots = {path: _svm_fit_snapshot(estimator, path) for path in expected}
+    if any("svm_diagnostics" in item for item in snapshots.values()):
+        row["rejected_svm_fit"] = snapshots
+
+
+def _record_fit_diagnostics(row, estimator, projection=None):
+    diagnostics = _diagnostics(estimator, projection)
+    if "rejected_svm_fit" in row:
+        diagnostics.pop("svm_diagnostics", None)
+    diagnostics.update(row.get("diagnostics", {}))
+    row["diagnostics"] = diagnostics
+
+
 def _add_terminal_fit_phases(result, terminal):
     """Read stored NMF phases without invoking callbacks after prediction."""
     for flag, messages in (("converged", "convergence_warnings"),
@@ -805,6 +931,7 @@ def _add_terminal_fit_phases(result, terminal):
         result["classifier_n_iter"] = iterations
     elif type(iterations) is np.ndarray and iterations.dtype.kind in "iu":
         result["classifier_n_iter"] = iterations.tolist()
+    _add_svm_diagnostics(result, terminal)
 
 
 def _diagnostics(estimator, projection=None, *, input_width=_READ_INPUT_WIDTH, classes_checked=False,
@@ -835,6 +962,10 @@ def _diagnostics(estimator, projection=None, *, input_width=_READ_INPUT_WIDTH, c
     # Constructor settings may have changed since fit. Identify the actual
     # fitted head, including an NMF head's optional scaler pipeline.
     head = estimator.steps[-1][1] if isinstance(estimator, Pipeline) and estimator.steps else estimator
+    svm_owner = _svm_owner(estimator)
+    _add_svm_diagnostics(result, svm_owner)
+    if "svm_diagnostics" in result:
+        head = svm_owner
     head = getattr(head, "classifier_", head)
     if isinstance(head, Pipeline) and head.steps:
         head = head.steps[-1][1]
@@ -849,8 +980,9 @@ def _diagnostics(estimator, projection=None, *, input_width=_READ_INPUT_WIDTH, c
         if hasattr(estimator, "named_steps"):
             selector = estimator.named_steps.get("screen", selector)
     if isinstance(estimator, Pipeline) and estimator.steps:
-        final_classifier = estimator.steps[-1][1]
-        if type(estimator) is Pipeline and type(final_classifier) is NMFClassifier and final_classifier is fit_terminal:
+        final_classifier = svm_owner if "svm_diagnostics" in result else estimator.steps[-1][1]
+        if (type(estimator) is Pipeline and type(final_classifier) is NMFClassifier
+                and (final_classifier is fit_terminal or "svm_diagnostics" in result)):
             _add_terminal_fit_phases(result, final_classifier)
         else:
             if hasattr(final_classifier, "n_iter_"):
@@ -878,6 +1010,9 @@ def _diagnostics(estimator, projection=None, *, input_width=_READ_INPUT_WIDTH, c
             scale = getattr_static(estimator, "nmf_input_scale_", None)
             if type(policy) is str and type(scale) is float:
                 result["decomposition"].update(nmf_input_scaling=policy, nmf_input_scale=scale)
+            recovery = getattr_static(estimator, "reconstruction_error_recovery_", None)
+            if type(recovery) is dict:
+                result["decomposition"]["reconstruction_error_recovery"] = _jsonable(recovery)
     return result
 
 
@@ -893,6 +1028,23 @@ def _nonconverged(estimator, caught, projection=None, *, fold_record=None):
         return result
 
     final_classifier = estimator.steps[-1][1] if isinstance(estimator, Pipeline) and estimator.steps else None
+
+    def final_passed():
+        # Keep the immediate child's independent veto. For a nested stock
+        # SVM the classifier also owns its own convergence evidence.
+        flag = "final_classifier_converged"
+        if not passed(flag, getattr(final_classifier, "converged_", True)):
+            return False
+        if type(final_classifier) is Pipeline:
+            leaf = _svm_owner(estimator)
+            if type(leaf) is _TrackedLinearSVC and type(getattr_static(leaf, "svm_diagnostics_", None)) is dict:
+                child_check = flag_checks.get(flag)
+                result = passed(flag, getattr_static(leaf, "converged_", True))
+                if child_check is not None:
+                    flag_checks[flag]["exact_scalar"] &= child_check["exact_scalar"]
+                return result
+        return True
+
     mu_cap = (fold_record is not None and isinstance(projection, _ProjectionCapture)
               and any("last_transform_mu_rowwise_capped_rows" in query.diagnostics
                       for query in projection.mu_queries))
@@ -912,7 +1064,7 @@ def _nonconverged(estimator, caught, projection=None, *, fold_record=None):
     warned = any(issubclass(w.category, ConvergenceWarning) for w in caught)
     failed = (warned or not passed("converged", getattr(estimator, "converged_", True))
               or not passed("classifier_converged", getattr(estimator, "classifier_converged_", True))
-              or not passed("final_classifier_converged", getattr(final_classifier, "converged_", True))
+              or not final_passed()
               or projection_failed)
     if fold_record is not None:
         fold_record["convergence_check"] = {
@@ -1070,6 +1222,11 @@ def _search_identity(estimator, candidates, X, y, cv, seed, threads, refit=True,
             "source_sha256": environment["source_sha256"]}
     if type(estimator) is NMFClassifier:
         identity["mu_rowwise_cap_policy"] = _MU_CAP_POLICY
+    svm_policy, _ = _svm_grid(identity)
+    if svm_policy is not None:
+        identity["svm_policy"] = svm_policy
+        identity["svm_evidence_version"] = _SVM_EVIDENCE_VERSION
+        identity["svm_raw_input_width"] = int(np.shape(X)[1])
     if fit_callbacks:
         identity["registered_fit_callbacks"] = True
     if _sklearn_version in _AUDITED_SOLVER_VERSIONS and type(estimator) is LogisticRegression:
@@ -1445,6 +1602,11 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                        _comparison_recovery=None):
     """Calibrate on training data with complete, resumable per-fold records.
 
+    Fix one ``svm_policy`` across the search and its refit for package-owned
+    primal SVMs. Use separate searches to compare policies. Unqualified
+    SVM fits cannot win a fold or a refit. The report records the native
+    iterations, coefficient source and any refinement separately.
+
     By default, generate five folds using seed zero and one native numerical
     thread. Supplied folds determine the count unless an explicit ``cv`` is
     given, in which case it must match.
@@ -1551,6 +1713,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                                 groups=groups, folds=folds, data_ids=data_ids, scoring=scoring,
                                 _observation=entry_observation, _split_limits=split_limits,
                                 _feature_names=feature_names)
+    svm_heads = _svm_grid(identity)[1] if "svm_policy" in identity else {}
     if identity["software"].get("scikit-learn") not in _AUDITED_TARGET_VERSIONS:
         float_policy = None
     if float_policy is not None:
@@ -1603,7 +1766,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
     if serial_final:
         # Retain writer ownership over the gap between this CV and its refit.
         writer = nullcontext(Path(checkpoint_path) if closed_cv else _comparison_recovery.batch.locks.enter_context(writer))
-    with writer as path:
+    with writer as path, calibration_projection_pool():
         loaded_checkpoint = path is not None and path.exists()
         if closed_cv and not loaded_checkpoint:
             raise ValueError("Missing CV checkpoint after final admission.")
@@ -1749,7 +1912,8 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                 cv_interval["finished_utc"] = cv_interval["started_utc"]
                 start = time.perf_counter()
             with cv_work():
-                for params, candidate in zip(candidates, report["candidates"]):
+                for params, candidate in zip(candidates, report["candidates"], strict=True):
+                    next_projection_candidate()
                     completed = {f["fold"] for f in candidate["folds"]}
                     for fold, (training, validation) in enumerate(folds):
                         if fold in completed:
@@ -1777,6 +1941,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                                 finally:
                                     record["fit_seconds"] = time.perf_counter() - fit_start
                                 _record_fitted_coverage(record, fitted)
+                                _record_svm_fit(record, fitted, report, svm_heads.get(candidate["index"]), caught)
                                 inference_start = time.perf_counter()
                                 try:
                                     fold_X = _named_matrix(X[validation], names)
@@ -1809,6 +1974,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                             except Exception as error:
                                 error_start = len(caught)
                                 record.update(status="failed", error_type=type(error).__name__, error=str(error))
+                                _record_interrupted_svm(record, fitted, svm_heads.get(candidate["index"]))
                         record["warnings"] = _warning_records(caught, classify_convergence=True)
                         if (record["status"] == "failed" and type(estimator) is NMFClassifier
                                 and any(w["is_convergence_warning"] for w in record["warnings"][error_start:])):
@@ -1816,7 +1982,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                         if entry_observation is None:
                             check_configuration()
                         if fitted is not None:
-                            record["diagnostics"] = _diagnostics(fitted, projection)
+                            _record_fit_diagnostics(record, fitted, projection)
                         if projection is not None:
                             projection.add_fold_query_evidence(record)
                         # Diagnostics may call user code. Observe after they finish,
@@ -1926,10 +2092,12 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                 report.pop("coverage_selection_reason", None)
                 checkpoint()
                 for candidate in ranked:
+                    next_projection_candidate()
                     check_configuration()
                     attempt = {"candidate_index": candidate["index"], "parameters": candidate["parameters"],
                                "projection_warning_coverage": {"training": "not_run"}}
                     attempt_start = time.perf_counter()
+                    model = None
                     # Deferred comparison refits run after the CV limit has exited.
                     with warning_state_guard(), warnings.catch_warnings(record=True) as caught:
                         warnings.simplefilter("always")
@@ -1946,7 +2114,8 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                                 with _calibration_phase(attempt, "training"):
                                     model = model.fit(training_X, y)
                             _record_fitted_coverage(attempt, model)
-                            attempt["diagnostics"] = _diagnostics(model)
+                            _record_svm_fit(attempt, model, report, svm_heads.get(candidate["index"]), caught)
+                            _record_fit_diagnostics(attempt, model)
                             nonconverged = _nonconverged(model, caught, fold_record=attempt)
                             attempt["status"] = "nonconverged" if nonconverged else "valid"
                             if not nonconverged and coverage_gap(attempt["projection_warning_coverage"]):
@@ -1959,6 +2128,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                             if serial_final and isinstance(error, _SerialTimingError):
                                 raise
                             attempt.update(status="failed", error_type=type(error).__name__, error=str(error))
+                            _record_interrupted_svm(attempt, model, svm_heads.get(candidate["index"]))
                     attempt["warnings"] = _warning_records(caught, classify_convergence=True)
                     check_configuration()
                     attempt["seconds"] = (attempt.get("fit_timing", {}).get("seconds") if serial_final
@@ -2861,7 +3031,7 @@ def _heldout_diagnostics(estimator, target, same_columns, capture, input_screen,
     terminal = _diagnostics(target, {})
     result = {"final_estimator": terminal}
     for key in ("fitted_classifier_type", "classifier_n_iter", "classifier_converged",
-                "classifier_convergence_warnings"):
+                "classifier_convergence_warnings", "svm_diagnostics"):
         if key in terminal:
             result[key] = terminal[key]
     width = _heldout_input_width(estimator, failed=failed)
@@ -4099,6 +4269,20 @@ def format_evaluation_summary(report):
             phase_warnings.append(f"{label} warning: {message}")
     if phase_warnings:
         lines += ["", *phase_warnings]
+    svm = fit_diagnostics.get("svm_diagnostics")
+    if svm is not None:
+        lines += ["", f"The SVM used the `{svm['policy']}` policy. Its status was `{svm['status']}`. "
+                      f"LIBLINEAR ran {svm['native_iterations']} iterations. "
+                      f"The coefficient source was `{svm['source']}`."]
+        if svm["triggers"]:
+            lines.append("The checks recorded " + ", ".join(f"`{key}`" for key in svm["triggers"]) + ".")
+        repair = svm["repair"]
+        if repair is not None:
+            lines.append(f"The `{repair['method']}` repair took {repair['steps']} steps "
+                         f"with outcome `{repair['outcome']}`.")
+            if repair["method"] == "active_set_lsqr":
+                iterations = sum(r[1] for r in repair["rounds"])
+                lines.append(f"The repair used {iterations} inner iterations and {repair['work']} work units.")
     capped_rows = diagnostics.get("last_transform_mu_rowwise_capped_rows")
     if capped_rows:
         noun = "row" if capped_rows == 1 else "rows"
@@ -4164,7 +4348,7 @@ def _timing_study_lock():
 def comparison_models(*, random_state=0, quick=False, max_iter=20000, tol=1e-4,
                       classifier="knn", logistic_max_iter=1000,
                       logistic_tol=1e-4, logistic_class_weight=None,
-                      svm_max_iter=20000, svm_tol=1e-5, svm_class_weight=None):
+                      svm_max_iter=20000, svm_tol=1e-5, svm_class_weight=None, svm_policy="recover"):
     """Create independent CD/SPA/MU, PCA, screening-only and original baseline grids.
 
     Grids are deliberately modest starting grids. Caller-supplied JSON can expand
@@ -4176,6 +4360,10 @@ def comparison_models(*, random_state=0, quick=False, max_iter=20000, tol=1e-4,
     screening and decompositions are fitted independently within each CV fold.
     ``classifier='linear_svm'`` uses primal squared-hinge L2 linear SVMs and
     genuine margins. It introduces no implicit coordinate scaling.
+    The default ``svm_policy='recover'`` permits bounded, verified refinement
+    of flagged fits under the same objective. Use ``'direct'`` to retain native
+    coefficients with the same training checks. The policy applies to NMF
+    and comparison heads. Unrelated classifiers ignore this setting.
     """
     from sklearn.decomposition import PCA
     from sklearn.neighbors import KNeighborsClassifier
@@ -4196,8 +4384,9 @@ def comparison_models(*, random_state=0, quick=False, max_iter=20000, tol=1e-4,
         nmf_options = {"classifier": classifier, "logistic_max_iter": logistic_max_iter,
                        "logistic_tol": logistic_tol, "logistic_class_weight": logistic_class_weight}
     elif classifier == "linear_svm":
+        svm_policy = _validated_svm_policy(svm_policy)
         nmf_options = {"classifier": classifier, "svm_max_iter": svm_max_iter,
-                       "svm_tol": svm_tol, "svm_class_weight": svm_class_weight}
+                       "svm_tol": svm_tol, "svm_class_weight": svm_class_weight, "svm_policy": svm_policy}
     else:
         nmf_options = {}
     regularization_parameter = "logistic_C" if classifier == "logistic" else "svm_C"
@@ -4212,7 +4401,7 @@ def comparison_models(*, random_state=0, quick=False, max_iter=20000, tol=1e-4,
         if classifier == "linear_svm":
             return [("linear_svm", _TrackedLinearSVC(
                 loss="squared_hinge", penalty="l2", dual=False, max_iter=svm_max_iter,
-                tol=svm_tol, class_weight=svm_class_weight, random_state=random_state))]
+                tol=svm_tol, class_weight=svm_class_weight, random_state=random_state, svm_policy=svm_policy))]
         return [("scale", StandardScaler()),
                 ("logistic", _TrackedLogisticRegression(solver="lbfgs", max_iter=logistic_max_iter,
                                                          tol=logistic_tol, class_weight=logistic_class_weight,

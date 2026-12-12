@@ -12,7 +12,7 @@ import _thread
 import _warnings
 import re
 from threading import get_ident
-from types import BuiltinFunctionType, FunctionType, GetSetDescriptorType, MemberDescriptorType, ModuleType
+from types import BuiltinFunctionType, FunctionType, GetSetDescriptorType, MemberDescriptorType, MethodType, ModuleType
 import warnings
 from weakref import ref
 
@@ -179,6 +179,27 @@ def _projection_warning_coverage(*, observe_stock=None):
 
 def _original_block(block):
     return block
+
+
+def _observing_search_projection(parallel, *, queue=None):
+    """Check the active numerical observation and the parent-side nested task type."""
+    owner = _current_owner()
+    if not any(scope._observe_stock and not scope.incomplete and _includes_owner(scope._owner, owner)
+               for scope in _scopes.get()):
+        return False
+    backend = getattr_static(parallel, "_backend", None)
+    source = "joblib._parallel_backends"
+    if type(backend) is not _joblib_class(source, "LokyBackend"):
+        return False
+    level = getattr_static(backend, "nesting_level", None)
+    if type(level) is not int or level < 0:
+        return False
+    nested = _joblib_class(source, "ThreadingBackend" if level == 0 else "SequentialBackend")
+    if type(nested) is not ABCMeta:
+        return False
+    from ._neighbors import _stock_task_reducers
+    watched = (nested, type(nested), _ProjectionBatchItems)
+    return _stock_task_reducers(watched, (), queue=queue)
 
 
 def _marked_worker_result(marker, block, *args, **kwargs):
@@ -437,6 +458,21 @@ def _installed_method(instance, name, module_name, qualified_name):
     return type(module) is ModuleType and _installed(method, module, qualified_name)
 
 
+def _stock_temp_contexts(workers):
+    manager = getattr_static(workers, "_temp_folder_manager", None)
+    source = "joblib._memmapping_reducer"
+    folders = getattr_static(manager, "_cached_temp_folders", None)
+    if (type(manager) is _joblib_class(source, "TemporaryResourcesManager")
+            and getattr_static(type(manager), "__getattribute__") is object.__getattribute__
+            and getattr_static(type(manager), "__setattr__") is object.__setattr__
+            and getattr_static(type(manager), "_current_context_id", _UNKNOWN_TASK) is _UNKNOWN_TASK
+            and type(folders) is dict and all(type(key) is str for key in folders.copy())
+            and all(_installed_method(manager, name, source, "TemporaryResourcesManager." + name)
+                    for name in ("set_current_context", "register_new_context"))):
+        return folders
+    return None
+
+
 def _stock_batch_callback(parallel, batch, workers):
     from ._knn_execution import _installed
 
@@ -446,25 +482,154 @@ def _stock_batch_callback(parallel, batch, workers):
             or not _installed(callback, module, "Parallel.__call__.<locals>._batched_calls_reducer_callback")
             or callback.__code__.co_freevars != ("self",) or callback.__closure__[0].cell_contents is not parallel):
         return False
-    # The installed callback activates an already registered context. A custom
-    # manager, method or context lookup would run in the feeder before observation.
-    manager = getattr_static(workers, "_temp_folder_manager", None)
-    source = "joblib._memmapping_reducer"
-    folders = getattr_static(manager, "_cached_temp_folders", None)
     context = vars(parallel).get("_id")
-    return (type(manager) is _joblib_class(source, "TemporaryResourcesManager")
-            and getattr_static(type(manager), "__getattribute__") is object.__getattribute__
-            and getattr_static(type(manager), "__setattr__") is object.__setattr__
-            and getattr_static(type(manager), "_current_context_id", _UNKNOWN_TASK) is _UNKNOWN_TASK
-            and type(context) is str and type(folders) is dict
-            and all(type(key) is str for key in folders) and context in folders
-            and all(_installed_method(manager, name, source, "TemporaryResourcesManager." + name)
-                    for name in ("set_current_context", "register_new_context")))
+    folders = _stock_temp_contexts(workers)
+    return type(context) is str and folders is not None and context in folders
+
+
+def _array_transport_reducer(queue):
+    import numpy as np
+
+    reducers = getattr_static(queue, "_reducers", None)
+    if type(reducers) is dict:
+        # Do not run a reducer key's equality against one of the array classes.
+        entries = reducers.copy()
+        if (len(entries) == 2 and all(key is np.ndarray or key is np.memmap for key in entries)
+                and entries[np.ndarray] is entries[np.memmap]):
+            return entries[np.ndarray]
+    return None
+
+
+def _memmapping_reuse(previous, *, timeout=300, initializer=None, initargs=(), env=None,
+                      temp_folder=None, context_id=None, **options):
+    """Match stock Joblib's reuse key without running application equality methods."""
+    if type(env) is not dict or any(type(k) is not str or type(v) is not str for k, v in env.items()):
+        return None
+    requested = dict(options, **env)
+    requested.update(timeout=timeout, initializer=initializer, initargs=initargs)
+    if previous is None:
+        return True
+    if type(previous) is not dict or any(type(key) is not str for key in previous):
+        return None
+    if len(previous) != len(requested):
+        return False
+    for settings in (previous, requested):
+        for key, value in settings.items():
+            # This includes Joblib's usual shared multiprocessing context.
+            # Dict equality skips comparison of identical objects.
+            if previous.get(key) is requested.get(key):
+                continue
+            # An ordinary application initializer is distinct from the stock
+            # factory's None. Comparing these exact types with None cannot
+            # call the initializer or any of its argument or receiver hooks.
+            if (key == "initializer" and initializer is None
+                    and any(type(value) is cls for cls in (FunctionType, BuiltinFunctionType, MethodType, partial))):
+                continue
+            # Comparing any exact tuple to () never examines its elements.
+            if key == "initargs" and type(value) is tuple and type(initargs) is tuple and not initargs:
+                continue
+            if (value is not None and type(value) is not str and type(value) is not int
+                    and type(value) is not float and type(value) is not bool
+                    and not (type(value) is tuple and len(value) == 0)):
+                return None
+    return previous == requested
+
+
+def _owned_projection_arguments(parallel, n_jobs, arguments):
+    """Return effective private factory arguments, or None for ordinary dispatch."""
+    from ._knn_execution import _installed
+
+    reusable_name = "joblib.externals.loky.reusable_executor"
+    process_name = "joblib.externals.loky.process_executor"
+    mapping = "joblib._memmapping_reducer"
+    reusable = sys.modules.get(reusable_name)
+    cls = _joblib_class("joblib.executor", "MemmappingExecutor")
+    select = getattr_static(cls, "get_reusable_executor", None)
+    factory = _joblib_class("joblib._parallel_backends", "get_memmapping_executor")
+    if (type(reusable) is not ModuleType or type(cls) is not type or type(select) is not classmethod
+            or type(factory) is not FunctionType or factory.__globals__.get("MemmappingExecutor") is not cls
+            or not _installed(select.__func__, reusable, "_ReusablePoolExecutor.get_reusable_executor")):
+        return None
+    reuse = _memmapping_reuse(factory.__globals__.get("_executor_args", _UNKNOWN_TASK), **arguments)
+    if reuse is None:
+        return None
+    workers = vars(reusable).get("_executor", _UNKNOWN_TASK)
+    if workers is None:
+        return arguments
+    if type(workers) is not cls and type(workers) is not cls.__base__:
+        return None
+    flags = getattr_static(workers, "_flags", None)
+    if type(flags) is not _joblib_class(process_name, "_ExecutorFlags"):
+        return None
+    queue = getattr_static(workers, "_call_queue", _UNKNOWN_TASK)
+    result_queue = getattr_static(workers, "_result_queue", _UNKNOWN_TASK)
+    if getattr_static(flags, "shutdown", None) is True:
+        # A completely terminated executor cannot supply the next call's queue.
+        return arguments if queue is None and result_queue is None else None
+    size = getattr_static(workers, "queue_size", None)
+    if (type(size) is not int or type(n_jobs) is not int or getattr_static(flags, "shutdown", None) is not False
+            or getattr_static(flags, "broken", _UNKNOWN_TASK) is not None):
+        return None
+    if not reuse or size < n_jobs:
+        # Stock Joblib would stop these workers and make new reducers. Their
+        # queue cannot supply this call; leave unrelated application jobs running.
+        if ("shutdown" not in vars(workers)
+                and _installed_method(workers, "shutdown", process_name, "ProcessPoolExecutor.shutdown")
+                and vars(reusable).get("_executor") is workers):
+            return arguments
+        return None
+    if (type(workers) is not cls or type(queue) is not _joblib_class(process_name, "_SafeQueue")
+            or type(result_queue) is not _joblib_class(process_name, "SimpleQueue")
+            or "submit" in vars(workers) or "put" in vars(queue)
+            or not _installed_method(workers, "submit", reusable_name, "_ReusablePoolExecutor.submit")
+            or not _installed_method(cls.__base__.__base__, "submit", process_name, "ProcessPoolExecutor.submit")
+            or not _installed_method(queue, "put", "multiprocessing.queues", "Queue.put")
+            or not _observing_search_projection(parallel, queue=queue)):
+        return None
+    thread = getattr_static(workers, "_executor_manager_thread", _UNKNOWN_TASK)
+    if thread is not None and (type(thread) is not _joblib_class(process_name, "_ExecutorManagerThread")
+                               or getattr_static(thread, "call_queue", None) is not queue
+                               or getattr_static(thread, "result_queue", None) is not result_queue):
+        return None
+    forward = _array_transport_reducer(queue)
+    backward = _array_transport_reducer(result_queue)
+    manager = getattr_static(workers, "_temp_folder_manager", None)
+    resolver = getattr_static(forward, "_temp_folder_resolver", None)
+    options = vars(parallel).get("_backend_kwargs")
+    memo = getattr_static(forward, "_memmaped_arrays", None)
+    root = getattr_static(manager, "_temp_folder_root", _UNKNOWN_TASK)
+    if (type(forward) is _joblib_class(mapping, "ArrayMemmapForwardReducer")
+            and _installed_method(forward, "__call__", mapping, "ArrayMemmapForwardReducer.__call__")
+            and backward is _joblib_class(mapping, "reduce_array_memmap_backward")
+            and type(backward) is FunctionType and _installed(backward, sys.modules[mapping], "reduce_array_memmap_backward")
+            and _stock_temp_contexts(workers) is not None
+            and all(name not in vars(manager) and _installed_method(manager, name, mapping, "TemporaryResourcesManager." + name)
+                    for name in ("resolve_temp_folder_name", "set_current_context", "register_new_context",
+                                 "register_folder_finalizer", "_clean_temporary_resources"))
+            and type(resolver) is MethodType and resolver.__self__ is manager
+            and resolver.__func__ is getattr_static(manager, "resolve_temp_folder_name")
+            and type(options) is dict and type(getattr_static(forward, "_max_nbytes", None)) is int
+            and (root is None or type(root) is str)
+            and type(getattr_static(manager, "_id", None)) is str
+            and type(getattr_static(manager, "_finalizers", None)) is dict
+            and type(options.get("max_nbytes")) is int and forward._max_nbytes == options["max_nbytes"]
+            and type(getattr_static(forward, "_mmap_mode", None)) is str and forward._mmap_mode == "r"
+            and getattr_static(forward, "_prewarm", None) is False
+            and type(memo) is _joblib_class(mapping, "_WeakArrayKeyMap") and type(getattr_static(memo, "_data", None)) is dict
+            and all(name not in vars(memo) and _installed_method(memo, name, mapping, "_WeakArrayKeyMap." + name)
+                    for name in ("get", "set"))
+            and type(getattr_static(forward, "_temporary_memmaped_filenames", None)) is set
+            and getattr_static(forward, "_unlink_on_gc_collect", None) is True
+            and vars(reusable).get("_executor") is workers):
+        # Joblib omits temp_folder from its reuse key. A compatible executor
+        # keeps its manager's root even if this Parallel requested a different
+        # one. Use that root with our own manager and its unique subfolders.
+        return dict(arguments, temp_folder=root)
+    return None
 
 
 def _stock_projection_batch(parallel, batch):
     """Inspect the actual task envelope immediately before native dispatch."""
-    import numpy as np
     from ._neighbors import _stock_task_reducers
 
     batch_type = _joblib_class("joblib.parallel", "BatchedCalls")
@@ -497,29 +662,26 @@ def _stock_projection_batch(parallel, batch):
     if timeout is not None and type(timeout) is not int and type(timeout) is not float:
         return False
     workers = getattr_static(backend, "_workers", None)
-    if type(workers) is not _joblib_class("joblib.executor", "MemmappingExecutor"):
+    from ._projection_pool import is_owned_projection_executor
+    owned = is_owned_projection_executor(backend, workers)
+    if not owned and type(workers) is not _joblib_class("joblib.executor", "MemmappingExecutor"):
         return False
     queue = getattr_static(workers, "_call_queue", None)
     if type(queue) is not _joblib_class("joblib.externals.loky.process_executor", "_SafeQueue"):
         return False
-    reducers = getattr_static(queue, "_reducers", None)
-    if type(reducers) is not dict:
-        return False
-    # Snapshot the two stock entries. Identity checks avoid hashing or
-    # comparing application-defined keys in an unfamiliar reducer table.
-    entries = reducers.copy()
+    array_reducer = _array_transport_reducer(queue)
     reducer_class = _joblib_class("joblib._memmapping_reducer", "ArrayMemmapForwardReducer")
-    if (len(entries) != 2 or any(key is not np.ndarray and key is not np.memmap for key in entries)
-            or type(entries[np.ndarray]) is not reducer_class or entries[np.ndarray] is not entries[np.memmap]):
+    if array_reducer is None or type(array_reducer) is not reducer_class:
         return False
     reusable = sys.modules.get("joblib.externals.loky.reusable_executor")
     executor_module = "joblib.externals.loky.process_executor"
     process_pool = _joblib_class(executor_module, "ProcessPoolExecutor")
-    if (type(reusable) is not ModuleType or vars(reusable).get("_executor") is not workers
-            or type(process_pool) is not type or not _installed_method(process_pool, "submit", executor_module,
-                                                                        "ProcessPoolExecutor.submit")
-            or not _installed_method(workers, "submit", "joblib.externals.loky.reusable_executor",
-                                     "_ReusablePoolExecutor.submit")):
+    if (type(process_pool) is not type or not _installed_method(process_pool, "submit", executor_module,
+                                                                 "ProcessPoolExecutor.submit")):
+        return False
+    if not owned and (type(reusable) is not ModuleType or vars(reusable).get("_executor") is not workers
+                      or not _installed_method(workers, "submit", "joblib.externals.loky.reusable_executor",
+                                               "_ReusablePoolExecutor.submit")):
         return False
     nested = _nested_projection_backend(getattr_static(batch, "_backend", None))
     items = getattr_static(batch, "items", None)
@@ -530,7 +692,7 @@ def _stock_projection_batch(parallel, batch):
         return False
     watched = (_DispatchedBlock, batch_type, call, nested, type(nested), _ProjectionBatchItems)
     if _stock_task_reducers(watched, (), queue=queue):
-        return queue, watched, entries[np.ndarray]
+        return queue, watched, array_reducer
     return False
 
 
@@ -927,6 +1089,9 @@ def _run_projection_jobs(parallel, jobs):
         # Publish on the caller even if a later block fails. A feeder thread
         # cannot mutate a receipt after its invoking call has unwound.
         if dispatch.incomplete:
+            if observe and not observed:
+                from ._projection_pool import mark_projection_pool_incomplete
+                mark_projection_pool_incomplete(getattr_static(parallel, "_backend", None))
             for scope in active:
                 if observed and scope._observe_stock:
                     scope._worker_observed = True

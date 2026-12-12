@@ -12,16 +12,19 @@ from fractions import Fraction
 from functools import lru_cache
 from itertools import chain, pairwise, permutations
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
 from ._calibration import _validate_scoring
-from ._calibration_coverage import (_KNN_WARNING_POLICY, _PROJECTION_WARNING_POLICY, _PROJECTION_WARNING_POLICIES,
+from ._calibration_coverage import (_KNN_WARNING_POLICY, _DISPATCH_ONLY_POLICY, _PROJECTION_WARNING_POLICIES,
                                     _PROVISIONAL, check_coverage_leader, check_phase_coverage, merged_phase_state)
 from ._calibration_parameters import (
     _check_display, _complex_coordinate, _exact_numpy_text, _extended_display, _matches_infinity, _numpy_bool,
     _refinement_key, _string_items,
 )
+from ._svm_quality import _MAX_STEPS, qualification_warning, repair_budget
+from ._svm_wide import validate_wide, wide_eligible
 
 
 def _json_digest(value):
@@ -1544,7 +1547,384 @@ def _recorded_inactive_modes(report, estimator, declarations):
     return selected
 
 
-_TRACKED_HEADS = {"supervised_nmf.evaluation._TrackedLogisticRegression", "supervised_nmf.evaluation._TrackedLinearSVC"}
+_TRACKED_SVM = "supervised_nmf.evaluation._TrackedLinearSVC"
+_RANK_TRANSFORMS = (_NMF_CLASSIFIER, "supervised_nmf.decomposition.FeatureSPA",
+                    "sklearn.decomposition._pca.PCA")
+_TRACKED_HEADS = {"supervised_nmf.evaluation._TrackedLogisticRegression", _TRACKED_SVM}
+_SVM_POLICIES = ("direct", "recover")
+_SVM_EVIDENCE_VERSION = 3
+_SVM_HEAD_FIELDS = frozenset(("svm_diagnostics", "svm_input_width", "svm_max_iter", "svm_positive_rows"))
+_SVM_FIT_FIELDS = frozenset(("svm_fit_warning_stop", "svm_prefix_fits", "rejected_svm_fit"))
+
+
+class _SVMHead(NamedTuple):
+    head: str
+    cap: dict
+    auto: bool
+    width: str | dict | None
+    intercept: int | None
+    weights: dict
+
+
+def _svm_declarations(estimator, overrides, prefix="", terminal=True, route="", width="n_features_in"):
+    """Yield stock heads and return the width available to the next step."""
+    if estimator["kind"] != "estimator":
+        if estimator["kind"] == "none" or _text_choice(estimator, ("passthrough",)) == "passthrough":
+            return width
+        return
+    kind = estimator["implementation"]["type"]
+    if kind not in _RANK_TRANSFORMS and kind not in (_TRACKED_SVM, "sklearn.pipeline.Pipeline"):
+        return
+    base = _string_items(estimator["parameters"])
+    if base is None:
+        return
+    if kind == "sklearn.pipeline.Pipeline":
+        steps = overrides.get(prefix + "steps", base["steps"])
+        if steps["kind"] not in ("list", "tuple") or not steps["items"]:
+            return
+        for i, pair in enumerate(steps["items"]):
+            if pair["kind"] not in ("list", "tuple") or len(pair["items"]) != 2:
+                width = None
+                continue
+            key, child = pair["items"]
+            name = key.get("key_text") if key["kind"] == "numpy_scalar" else key.get("value")
+            if type(name) is not str:
+                width = None
+                continue
+            path = prefix + name
+            if steps["kind"] == "list":
+                child = overrides.get(path, child)
+            # Use JSON Pointer escaping for the evidence key. Even an
+            # empty step name must remain distinct from the terminal "".
+            child_route = route + "/" + name.replace("~", "~0").replace("/", "~1")
+            # Return the last proven width even across nested pipelines.
+            # An unknown transform clears it. Only the outer stock
+            # screen has a separately observed support count.
+            width = yield from _svm_declarations(
+                child, overrides, path + "__", terminal and i == len(steps["items"]) - 1, child_route, width)
+            if (not prefix and name == "screen" and child["kind"] == "estimator"
+                    and child["implementation"]["type"] == _BINARY_SCREEN):
+                width = "n_selected_features"
+        return width
+    output = None
+    if kind in _RANK_TRANSFORMS:
+        # A stock NMFClassifier returns its coordinates from fit_transform
+        # regardless of which classifier it fits on those coordinates.
+        rank = overrides.get(prefix + "n_components", base.get("n_components"))
+        if rank is not None and (rank["kind"] == "int" or _numpy_integer(rank)):
+            output = rank
+        if kind != _NMF_CLASSIFIER:
+            return output
+    if "svm_policy" not in base:
+        return output  # Historical fit, predating qualification.
+    settings = {name: overrides.get(prefix + name, value) for name, value in base.items()}
+    auto = False
+    if kind == _NMF_CLASSIFIER:
+        if _text_choice(settings["classifier"], ("linear_svm",)) != "linear_svm":
+            return output
+        head = "sklearn.svm._classes.LinearSVC"
+        cap = settings["svm_max_iter"]
+        width, intercept, weights = settings["n_components"], 1, settings["svm_class_weight"]
+    else:
+        dual = settings["dual"]
+        auto = _text_choice(dual, ("auto",)) == "auto"
+        if not (auto or dual == {"kind": "bool", "value": False}
+                or dual["kind"] == "numpy_scalar" and dual["dtype"]["str"] == "|b1" and not _numpy_bool(dual)):
+            return
+        if any(_text_choice(settings[key], (option,)) != option for key, option in
+               (("penalty", "l2"), ("loss", "squared_hinge"), ("multi_class", "ovr"))):
+            return
+        head = kind
+        cap = settings["max_iter"]
+        intercept = _literal_iteration_limit(settings["fit_intercept"])
+        weights = settings["class_weight"]
+    policy = _text_choice(settings["svm_policy"], _SVM_POLICIES)
+    if policy not in _SVM_POLICIES:
+        raise ValueError("svm_policy must be 'direct' or 'recover'.")
+    yield policy, "" if terminal else route, _SVMHead(head, cap, auto, width, intercept, weights)
+    return output
+
+
+def _svm_grid(identity):
+    """Freeze one policy before CV, including grids that replace a Pipeline step."""
+    if identity["estimator"] not in (_NMF_CLASSIFIER, _TRACKED_SVM, "sklearn.pipeline.Pipeline"):
+        return None, {}
+    config = _string_items(identity["structural_configuration"])
+    heads = {}
+    policy = None
+    for index, candidate in enumerate(config["candidates"]["items"]):
+        overrides = {}
+        for key, value in candidate["items"]:
+            name = key.get("key_text") if key["kind"] == "numpy_scalar" else key.get("value")
+            if type(name) is str:
+                overrides[name] = value
+        for current, path, declaration in _svm_declarations(config["estimator"], overrides):
+            if policy is not None and policy != current:
+                raise ValueError("Fix one svm_policy before calibration. Use separate searches for direct and recover.")
+            heads.setdefault(index, {})[path] = declaration
+            policy = current
+    return policy, heads
+
+
+def _weight_keys(labels, sklearn_version):
+    # The audited compute_class_weight converts even text like "01" to
+    # int first. Do not guess that convention for other implementations.
+    keys = []
+    for label in labels:
+        if type(label) not in (str, float, int, bool):
+            return None
+        try:
+            key = int(label)
+        except ValueError:
+            key = str(label)
+        if key != label and sklearn_version != "1.9.1":
+            return None
+        keys.append(key)
+    return keys
+
+
+def _weight_mapping_key(node, keys):
+    if node["kind"] == "str":
+        return node["value"]
+    literal = _literal_iteration_limit(node)
+    if literal is not None:
+        return literal
+    # A NumPy key can have only a dtype and byte digest. Test equivalent
+    # scalar representations of the actual class keys, including -0.0.
+    for key in keys:
+        if type(key) is str and _exact_numpy_text(node, key):
+            return key
+        if type(key) is int:
+            if _numpy_integer(node) and _matches_iteration_limit(node, key):
+                return key
+            if _ordinary_numpy_float(node) and abs(key) <= 2**53:
+                values = (0., -0.) if key == 0 else (float(key),)
+                for value in values:
+                    try:
+                        _check_display(node, value)
+                    except ValueError:
+                        continue
+                    return key
+    return None
+
+
+def _repair_rows(weights, total, counts, labels, sklearn_version, version):
+    # Calibration supplies no per-row weights. A zero class weight drops a
+    # complete class. Even when the keys are opaque, a partial class cannot
+    # be used to claim a larger work budget.
+    if weights["kind"] == "none" or _text_choice(weights, ("balanced",)) == "balanced":
+        return (total,)
+    if weights["kind"] == "dict":
+        items = [(key, _nonzero_real(value)) for key, value in weights["items"]]
+        if all(positive is True for _, positive in items):
+            return (total,)
+        keys = _weight_keys(labels, sklearn_version) if counts else None
+        if (keys is not None and all(flag is not None for _, flag in items)
+                and (version == _SVM_EVIDENCE_VERSION
+                     or all(key["kind"] in ("str", "float", "int", "bool") for key, _ in items))):
+            known = {_weight_mapping_key(key, keys): flag for key, flag in items}
+            if None not in known and (known.keys() <= set(keys) or set(keys) <= known.keys()):
+                # Missing entries in a valid partial mapping default to one.
+                retained = sum(n for n, key in zip(counts, keys) if known.get(key, True))
+                if not retained:
+                    raise ValueError("SVM repair requires positive-weight rows.")
+                return (retained,)
+    # Some legacy reports lack the class counts.
+    return (*sorted(counts), total) if counts else range(1, total + 1)
+
+
+def _check_svm_repair(info, expected, possible_rows, width, cap, version, arithmetic_failure):
+    """Bind solver work to the retained rows and augmented width where known."""
+    rank = expected.width if isinstance(expected.width, dict) else None
+    intercept = expected.intercept
+    repair = info["repair"]
+    if type(repair) is not dict or not {"method", "steps", "outcome"} <= repair.keys():
+        raise ValueError("Invalid SVM repair evidence.")
+    native = info["native_iterations"]
+    steps, outcome = repair["steps"], repair["outcome"]
+    if ((outcome == "verified") != (info["status"] == "recovered")
+            or arithmetic_failure and outcome != "unverified"):
+        raise ValueError("Invalid SVM repair outcome.")
+    minimum, maximum = 0, _MAX_STEPS
+    if "repair_shape" in info:
+        shape = info["repair_shape"]
+        if (type(shape) is not list or len(shape) != 2 or any(type(v) is not int or v < 1 for v in shape)
+                or shape[0] not in possible_rows):
+            raise ValueError("Invalid SVM repair dimensions.")
+        rows, columns = shape
+        biases = (0, 1) if intercept is None else (intercept,)
+        if (rank is not None and all(_matches_iteration_limit(rank, columns-b) is False for b in biases)
+                or width is not None and columns-width not in biases
+                or columns <= (intercept or 0)):
+            raise ValueError("SVM repair dimensions contradict the declared head.")
+        if version == _SVM_EVIDENCE_VERSION and wide_eligible(rows, columns):
+            if repair["method"] != "active_set_lsqr":
+                raise ValueError("SVM repair method disagrees with the wide design.")
+            inner = validate_wide(repair, rows, columns, remaining=_literal_iteration_limit(cap) - native,
+                                  arithmetic_failure=arithmetic_failure)
+            # Each matrix-free round can consume many native iterations.
+            used_cap = _at_iteration_cap(cap, native + inner, "SVM")
+            if outcome == "iteration_limit" and not used_cap and steps < _MAX_STEPS:
+                raise ValueError("SVM wide repair contradicts its iteration allowance.")
+            return
+        minimum = maximum = repair_budget(rows, columns)
+    else:
+        # Bound the most and least expensive feasible legacy designs.
+        # The actual number of retained positive-weight rows can be unknown.
+        if rank is not None and width is None:
+            width = _literal_iteration_limit(rank)
+            if _numpy_integer(rank):
+                _, values = _small_integer_caps(rank["dtype"]["str"])
+                width = values.get(rank["content"])
+                if width is None:  # Positive rank above 256 exceeds the width guard.
+                    maximum = 0
+        if type(width) is int and width > 0:
+            maximum = repair_budget(possible_rows[0], width + (intercept or 0))
+            minimum = repair_budget(possible_rows[-1], width + (1 if intercept is None else intercept))
+    if set(repair) != {"method", "steps", "outcome"} or repair["method"] != "active_set_svd":
+        raise ValueError("Invalid SVM repair evidence.")
+    refused = outcome == "size_limit"
+    if (type(steps) is not int or not 0 <= steps <= _MAX_STEPS
+            or outcome not in ("verified", "unverified", "size_limit", "ill_conditioned", "no_progress", "iteration_limit")
+            or not arithmetic_failure and (steps == 0) != refused):
+        raise ValueError("Invalid SVM repair outcome or step count.")
+    used_cap = _at_iteration_cap(cap, native + steps, "SVM")
+    # Older writers could save just the byte digest of a NumPy cap. The
+    # SVD step bound permits testing each integer crossed by the repair.
+    if _numpy_integer(cap) and any(_matches_iteration_limit(cap, i) for i in range(native, native + steps)):
+        raise ValueError("SVM repair exceeds its native iteration allowance.")
+    if (steps > maximum or (refused and minimum > 0) or (not refused and maximum == 0)
+            or outcome == "iteration_limit" and used_cap is False and steps < minimum):
+        raise ValueError("SVM repair contradicts the recorded size or work limit.")
+
+
+def _check_svm_head(diagnostics, identity, expected, training_rows, counts=None, labels=()):
+    head, cap, auto = expected.head, expected.cap, expected.auto
+    version = identity.get("svm_evidence_version")
+    info = diagnostics.get("svm_diagnostics")
+    if info is None:
+        raise ValueError("Missing SVM diagnostics for a fitted package head.")
+    fields = {"policy", "source", "status", "triggers", "native_iterations", "repair"}
+    if auto:
+        fields.add("auto_shape")
+    if version is not None and type(info) is dict and info.get("repair") is not None:
+        fields.add("repair_shape")
+    if (type(info) is not dict or set(info) != fields
+            or info["policy"] != identity["svm_policy"] or diagnostics.get("fitted_classifier_type") != head):
+        raise ValueError("SVM diagnostics disagree with the declared classifier or policy.")
+    prefix = "" if identity["estimator"] == _TRACKED_SVM else "classifier_"
+    native, status, triggers = info["native_iterations"], info["status"], info["triggers"]
+    if (type(native) is not int or native < 0 or type(diagnostics[prefix + "n_iter"]) is not int
+            or native != diagnostics[prefix + "n_iter"]):
+        raise ValueError("SVM native iterations disagree with the classifier.")
+    width = diagnostics.get(expected.width) if isinstance(expected.width, str) else None
+    if width is not None and (type(width) is not int or width < 1):
+        raise ValueError("Invalid SVM input width.")
+    if expected.width == "n_selected_features" and "selected_feature_indices" in diagnostics:
+        indices = diagnostics["selected_feature_indices"]
+        if type(indices) is not list or len(indices) != width:
+            raise ValueError("SVM input width disagrees with screening.")
+    if version == _SVM_EVIDENCE_VERSION:
+        # A transform can hide the terminal width, and a NumPy cap can
+        # have only a digest in the declaration. Bind both fitted values
+        # before checking the solver, remaining iterations and work.
+        observed = diagnostics.get("svm_input_width")
+        limit = diagnostics.get("svm_max_iter")
+        if (type(observed) is not int or observed < 1 or width is not None and observed != width
+                or expected.width == "n_features_in" and observed != identity["svm_raw_input_width"]
+                or isinstance(expected.width, dict) and _matches_iteration_limit(expected.width, observed) is False):
+            raise ValueError("SVM dimensions disagree with the fitted input width.")
+        if type(limit) is not int or limit < 0 or _matches_iteration_limit(cap, limit) is False:
+            raise ValueError("SVM iteration allowance disagrees with the declared head.")
+        if ("svm_positive_rows" in diagnostics) != (info["repair"] is not None):
+            raise ValueError("SVM retained-row evidence disagrees with the repair.")
+        width = observed
+        cap = {"kind": "int", "value": str(limit)}
+    elif "svm_input_width" in diagnostics or "svm_max_iter" in diagnostics or "svm_positive_rows" in diagnostics:
+        raise ValueError("Unexpected SVM repair dimensions or iteration allowance.")
+    at_cap = _at_iteration_cap(cap, native, "SVM")
+    dual = False
+    if auto:
+        shape = info["auto_shape"]
+        if (type(shape) is not list or len(shape) != 2 or any(type(v) is not int or v < 1 for v in shape)
+                or shape[0] != training_rows or (width is not None and width != shape[1])
+                or isinstance(expected.width, dict) and _matches_iteration_limit(expected.width, shape[1]) is False):
+            raise ValueError("Invalid SVM automatic solver dimensions.")
+        width = shape[1]
+        dual = shape[0] < shape[1]
+    checks = (["descent"], ["sensitivity"], ["descent", "sensitivity"])
+    allowed = {"native_warning": (["iteration_limit"], ["upstream"])}
+    if dual:
+        allowed["dual"] = ([],)
+    else:
+        allowed["native"] = ([],)
+        allowed["recovered"] = checks
+        allowed["unqualified"] = checks + (["unverifiable"],) + tuple(t + ["unverifiable"] for t in checks)
+    if (type(status) is not str or triggers not in allowed.get(status, ())
+            or at_cap is not None and at_cap != (triggers == ["iteration_limit"])):
+        raise ValueError("SVM status disagrees with its checks or iteration limit.")
+    recovered = status == "recovered"
+    repair = info["repair"]
+    attempted = (info["policy"] == "recover" and status in ("recovered", "unqualified")
+                 and triggers != ["unverifiable"])
+    arithmetic_failure = len(triggers) > 1 and triggers[-1] == "unverifiable"
+    if (info["source"] != ("refinement" if recovered else "liblinear")
+            or attempted != (repair is not None) or (recovered or arithmetic_failure) and not attempted):
+        raise ValueError("SVM coefficient source disagrees with its recovery outcome.")
+    if repair is not None:
+        possible = _repair_rows(expected.weights, training_rows, counts, labels,
+                                identity.get("software", {}).get("scikit-learn"), version)
+        if version == _SVM_EVIDENCE_VERSION:
+            retained = diagnostics["svm_positive_rows"]
+            if type(retained) is not int or retained not in possible:
+                raise ValueError("SVM retained rows disagree with the training weights.")
+            possible = (retained,)
+        _check_svm_repair(info, expected, possible, width, cap, version, arithmetic_failure)
+    messages = diagnostics[prefix + "convergence_warnings"]
+    if (type(messages) is not list or any(type(m) is not str for m in messages)
+            or diagnostics[prefix + "converged"] is not (not messages)
+            or bool(messages) != (status in ("unqualified", "native_warning"))
+            or status == "unqualified" and messages[-1] != qualification_warning(triggers, legacy=version in (None, 1))
+            or version == _SVM_EVIDENCE_VERSION and status == "unqualified" and len(messages) != 1
+            or status == "native_warning" and any(m.startswith("Linear SVM fit not qualified: ") for m in messages)
+            or triggers == ["iteration_limit"] and
+            "Liblinear failed to converge, increase the number of iterations." not in messages):
+        raise ValueError("SVM classifier convergence disagrees with its fit warnings.")
+    return messages
+
+
+def _check_svm_fit(row, identity, expected, training_rows, counts, labels):
+    """Bind each stock SVM to its training warnings before using a fold or refit."""
+    diagnostics = row.get("diagnostics", {})
+    if identity.get("svm_evidence_version") == _SVM_EVIDENCE_VERSION:
+        if (not expected and not _SVM_FIT_FIELDS.isdisjoint(row)
+                or "" not in (expected or {}) and not _SVM_HEAD_FIELDS.isdisjoint(diagnostics)):
+            raise ValueError("Unexpected SVM evidence without a declared fit.")
+    if not expected:
+        return
+    prefixes = row.get("svm_prefix_fits", {})
+    if "svm_fit_warning_stop" not in row:
+        if (row["status"] in ("valid", "nonconverged", _PROVISIONAL) or "score" in row
+                or not _SVM_HEAD_FIELDS.isdisjoint(diagnostics) or prefixes):
+            raise ValueError("Missing SVM training evidence.")
+        return  # Fit failed, was rejected before scoring, or was interrupted.
+    stop = row["svm_fit_warning_stop"]
+    warnings = row["warnings"]
+    checked = row.get("convergence_check", {}).get("warnings_checked", len(warnings))
+    if (type(stop) is not int or not 0 <= stop <= checked <= len(warnings)
+            or type(prefixes) is not dict or set(prefixes) != expected.keys() - {""}
+            or "rejected_svm_fit" in row):
+        raise ValueError("Invalid SVM fit or training warning boundary.")
+    # Older fold records omit the category marker. Their archived classifier
+    # messages and flags still have to agree with the training warning text.
+    legacy = "fold_evidence_version" not in identity
+    forwarded = (w["message"] for w in warnings[:stop] if w.get("is_convergence_warning", legacy) is True)
+    for path, declaration in expected.items():
+        evidence = prefixes[path] if path else diagnostics
+        messages = _check_svm_head(evidence, identity, declaration, training_rows, counts, labels)
+        if (messages and row["status"] in ("valid", _PROVISIONAL)
+                or any(message not in forwarded for message in messages)):
+            raise ValueError("SVM classifier warnings disagree with the recorded training phase.")
 
 
 def _tracked_head(estimator, declaration):
@@ -1649,6 +2029,29 @@ def _check_legacy_winner(candidates, winner, estimator, declarations):
                          "and decision boundary used to determine convergence.")
 
 
+def _checked_candidate_grid(report):
+    """Bind every candidate to the request before ranking or reusing any fold."""
+    identity = report["identity"]
+    config = _string_items(identity["structural_configuration"])
+    if config is None or config.keys() != {"estimator", "candidates"}:
+        raise ValueError("Invalid structural calibration configuration.")
+    estimator = config["estimator"]
+    if (not isinstance(estimator["kind"], str) or not isinstance(identity["estimator"], str)
+            or estimator["kind"] == "estimator" and estimator["implementation"]["type"] != identity["estimator"]):
+        raise ValueError("Estimator disagrees with the calibration identity.")
+    grid = config["candidates"]
+    candidates = report["candidates"]
+    if (grid["kind"] != "list" or type(grid["items"]) is not list or type(candidates) is not list
+            or len(grid["items"]) != len(candidates)):
+        raise ValueError("Candidate count disagrees with the declared grid.")
+    float_finiteness = {}
+    for index, (candidate, declaration) in enumerate(zip(candidates, grid["items"], strict=True)):
+        if declaration["kind"] != "dict" or type(candidate["index"]) is not int or candidate["index"] != index:
+            raise ValueError("Invalid structural candidate declaration or index.")
+        _check_display(declaration, candidate["parameters"], report["class_labels"], float_finiteness)
+    return estimator, grid
+
+
 def _validate_outcomes(report):
     identity = report["identity"]
     if "fold_evidence_version" in identity and (type(identity["fold_evidence_version"]) is not int
@@ -1667,17 +2070,8 @@ def _validate_outcomes(report):
         if not {"dtype_has_metadata", "has_unique_cache", "opaque_unique_cache"} <= identity["class_label_evidence"].keys():
             raise ValueError("Balanced accuracy is missing its target label-cache observations.")
     other = "balanced_accuracy" if scoring == "accuracy" else "accuracy"
-    config = _string_items(identity["structural_configuration"])
-    if config is None or config.keys() != {"estimator", "candidates"}:
-        raise ValueError("Invalid structural calibration configuration.")
-    estimator = config["estimator"]
-    if (not isinstance(estimator["kind"], str) or not isinstance(identity["estimator"], str)
-            or estimator["kind"] == "estimator" and estimator["implementation"]["type"] != identity["estimator"]):
-        raise ValueError("Estimator disagrees with the calibration identity.")
-    grid = config["candidates"]
+    estimator, grid = _checked_candidate_grid(report)
     candidates = report["candidates"]
-    if grid["kind"] != "list" or type(grid["items"]) is not list or len(grid["items"]) != len(candidates):
-        raise ValueError("Candidate count disagrees with the declared grid.")
     if identity.get("fold_evidence_version", 0) >= 5:
         recorded_modes = _recorded_inactive_modes(report, estimator, grid["items"])
 
@@ -1687,11 +2081,7 @@ def _validate_outcomes(report):
     balanced = [set() for _ in sizes] if scoring == "balanced_accuracy" else None
     extra_label_scores = [set() for _ in sizes] if balanced is not None else None
     eligible = []
-    float_finiteness = {}
     for candidate, declaration in zip(candidates, grid["items"]):
-        if declaration["kind"] != "dict":
-            raise ValueError("Invalid structural candidate declaration.")
-        _check_display(declaration, candidate["parameters"], report["class_labels"], float_finiteness)
         settings = _stock_settings(estimator, declaration, candidate["parameters"], candidate["folds"],
                                    identity.get("software", {}).get("scikit-learn"))
         plain = settings is not None and all(_plain_setting(value) for value in settings.values())
@@ -3156,6 +3546,34 @@ def _check_coverage_checkpoint_contents(report, *, checked_outcomes=False):
     identity = report["identity"]
     candidates, attempts = report["candidates"], report["final_fit_attempts"]
     pending = report.get("pending_final_fit")
+    svm_policy, svm_heads = _svm_grid(identity)
+    if identity.get("svm_policy") != svm_policy:
+        raise ValueError("Calibration SVM policy disagrees with the declared candidates.")
+    if "svm_evidence_version" in identity and (not svm_heads or type(identity["svm_evidence_version"]) is not int
+                                                or identity["svm_evidence_version"] not in (1, 2, _SVM_EVIDENCE_VERSION)):
+        raise ValueError("Unsupported SVM evidence version.")
+    if identity.get("svm_evidence_version") == _SVM_EVIDENCE_VERSION:
+        raw_width = identity.get("svm_raw_input_width")
+        if type(raw_width) is not int or not 1 <= raw_width <= sys.maxsize:
+            raise ValueError("Invalid raw input width for SVM calibration.")
+        if not checked_outcomes:
+            _checked_candidate_grid(report)
+        if pending is not None and (not _SVM_FIT_FIELDS.isdisjoint(pending)
+                                    or not _SVM_HEAD_FIELDS.isdisjoint(pending.get("diagnostics", {}))):
+            raise ValueError("Pending refit cannot contain completed SVM evidence.")
+    elif "svm_raw_input_width" in identity:
+        raise ValueError("Unexpected SVM calibration width without version 3 evidence.")
+    if svm_heads:
+        totals, labels = report["class_counts"], report["class_labels"]
+        validation = identity.get("validation_class_counts")
+        for index, candidate in enumerate(candidates):
+            for fold in candidate["folds"]:
+                i = fold["fold"]
+                rows = len(report["folds"][i]["training_indices"])
+                counts = tuple(n - v for n, v in zip(totals, validation[i])) if validation else None
+                _check_svm_fit(fold, identity, svm_heads.get(index), rows, counts, labels)
+        for attempt in attempts:
+            _check_svm_fit(attempt, identity, svm_heads.get(attempt.get("candidate_index")), sum(totals), totals, labels)
     mu_policy = identity.get("mu_rowwise_cap_policy")
     if ("mu_rowwise_cap_policy" in identity and
             (mu_policy not in _MU_POLICIES or identity["estimator"] != _NMF_CLASSIFIER)):
@@ -3185,7 +3603,7 @@ def _check_coverage_checkpoint_contents(report, *, checked_outcomes=False):
         return
     if identity["projection_warning_policy"] not in _PROJECTION_WARNING_POLICIES:
         raise ValueError("Unsupported calibration projection warning policy.")
-    if identity["projection_warning_policy"] != _PROJECTION_WARNING_POLICY:
+    if identity["projection_warning_policy"] == _DISPATCH_ONLY_POLICY:
         folds = (fold for candidate in candidates for fold in candidate["folds"])
         for row in chain(folds, attempts, () if pending is None else (pending,)):
             if ("worker_observed" in row.get("projection_warning_coverage", {}).values()
@@ -3361,6 +3779,11 @@ def load_calibration_report(path, *, expected_sha256=None):
     evidence cannot be verified raises ValueError, including when the digest
     matches. Malformed, inconsistent or unsupported reports also raise
     ValueError. File access errors propagate as OSError.
+
+    SVM repair checks use the recorded positive-weight row count. When
+    class-weight keys cannot be reconstructed, the archive can establish
+    consistency with whole-class counts but cannot identify which class
+    received zero weight independently of the fitted observation.
     """
     try:
         if expected_sha256 is not None and (not isinstance(expected_sha256, str)

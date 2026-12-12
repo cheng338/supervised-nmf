@@ -99,8 +99,8 @@ cross-validation.
 For `GridSearchCV` or `cross_val_score`, see the
 [serial and process-based CV examples](docs/api.md#cross-validation-with-scikit-learn).
 
-Using the training split above, this example searches a small grid. By default,
-`calibration_search` ranks candidates by mean fold accuracy. Set
+Using the training split above, this example searches a small grid without
+writing checkpoints. By default, `calibration_search` ranks candidates by mean fold accuracy. Set
 `scoring="balanced_accuracy"` to give each class equal weight in the score.
 Keep `y_train` fixed throughout the search so every candidate is scored
 against the same labels in each validation fold.
@@ -109,13 +109,13 @@ against the same labels in each validation fold.
 from supervised_nmf.evaluation import calibration_search
 
 result = calibration_search(
-    NMFClassifier(random_state=42),
+    NMFClassifier(random_state=42, projection_workers=1),
     {
         "score_threshold": [0.0, 2.0],
         "n_components": [2, 4],
         "n_neighbors": [3, 5, 9],
     },
-    X_train, y_train, cv=5, seed=42, refit=False,
+    X_train, y_train, cv=5, seed=42, threads=1, refit=False,
 )
 params = result.report["selected_parameters"]
 if params is None:
@@ -123,7 +123,13 @@ if params is None:
 print(params)
 ```
 
-With `refit=False`, the result contains the CV report only. Review warnings,
+For a larger, resumable CV search across several neighbor counts, the
+[shared KNN example](examples/shared_knn_tuning.py) fits each SPA rank once per
+fold and scores all four neighbor counts on those coordinates. It uses one
+projection worker and a fixed seed. Rerun it with the same checkpoint directory
+to reuse the completed folds. Use a fresh directory when changing the data or grid.
+
+With `refit=False`, the result above contains the CV report only. Review warnings,
 failures and winners at the edge of the grid before settling on the settings.
 Then fit the chosen model on all training observations, check its convergence,
 and evaluate it on the reserved test set. Compare with screening alone, PCA
@@ -181,13 +187,32 @@ controls. See [training coordinates](docs/api.md#training-coordinates) and
 [prediction batches](docs/api.md#prediction-batches) when choosing a projection
 policy for repeated or batched predictions.
 
+## Linear SVM fits in the development source
+
+New linear SVMs start with scikit-learn's `LinearSVC`. The default
+`svm_policy="recover"` keeps a satisfactory fit and can correct a flagged
+fit after verifying improvement on the same training objective. Coefficients,
+margins and labels can change. Set `svm_policy="direct"` to keep the native
+coefficients. Both policies check the fit and can change which candidate
+wins. A native convergence warning rules out both correction and selection.
+
+Keep feature units consistent from training through prediction. Use
+`calibration_search` to tune `svm_C` on training folds. Repeat the search
+if you change units or policy. Check `model.svm_diagnostics_` after fitting and
+`result.report["is_fallback"]` after automatic refitting. See
+[linear SVM qualification](docs/api.md#linear-svm-qualification) for costs
+and limits and [model persistence](docs/api.md#model-persistence) for
+refitting older models. The [SPA units examples](docs/api.md#choosing-units-for-spa)
+show how to convert measurements or learn a common scale within each fold.
+
 # Examples and further reading
 
-From a source checkout or unpacked source archive, run a small classification
-example or a grouped tuning study.
+From a source checkout or unpacked source archive, run the classification,
+shared KNN tuning or grouped tuning example.
 
 ```sh
 python examples/quickstart.py
+python examples/shared_knn_tuning.py --checkpoint-dir runs/shared-knn-example
 python examples/grouped_tuning.py --output runs/grouped-example
 ```
 

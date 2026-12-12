@@ -20,12 +20,14 @@ import json
 from pathlib import Path
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from _comparison_cli import add_svm_options, prepare_comparison
 from supervised_nmf.datasets import load_celeba
 from supervised_nmf.validation import _validate_threads
 from supervised_nmf.evaluation import (
     _serial_comparison_batch, _timing_study_lock,
-    comparison_models, new_run_directory, provenance, run_comparison, save_data_manifest, write_json,
+    new_run_directory, provenance, run_comparison, save_data_manifest, write_json,
 )
 
 
@@ -46,12 +48,7 @@ def main():
     parser.add_argument("--logistic-max-iter", type=int, default=1000)
     parser.add_argument("--logistic-tol", type=float, default=1e-4)
     parser.add_argument("--logistic-class-weight", choices=("none", "balanced"), default="none")
-    parser.add_argument("--svm-max-iter", type=int, default=20000,
-                        help="Linear-SVM iteration cap; independent of the NMF cap (default: 20000).")
-    parser.add_argument("--svm-tol", type=float, default=1e-5,
-                        help="Linear-SVM stopping tolerance (default: 1e-5).")
-    parser.add_argument("--svm-class-weight", choices=("none", "balanced"), default="none",
-                        help="Linear-SVM class weighting (default: none). SVM options apply only to linear_svm.")
+    add_svm_options(parser)
     parser.add_argument("--quick", action="store_true", help="Single-candidate correctness smoke; not completed tuning.")
     parser.add_argument("--grid-json", type=Path, help="JSON mapping model names to sklearn parameter grids.")
     parser.add_argument("--output", type=Path, default=Path("runs"))
@@ -67,10 +64,6 @@ def main():
 
 def _run(args):
     logistic_class_weight = None if args.logistic_class_weight == "none" else "balanced"
-    svm_options = {}
-    if args.classifier == "linear_svm":
-        svm_options = {"svm_max_iter": args.svm_max_iter, "svm_tol": args.svm_tol,
-                       "svm_class_weight": None if args.svm_class_weight == "none" else "balanced"}
     configuration = {"data_dir": str(args.dir.resolve()), "attributes": str(args.attributes.resolve()),
                      "partitions": str(args.partitions.resolve()), "attribute": args.attribute,
                      "max_train": args.max_train, "max_validation": args.max_validation,
@@ -79,11 +72,9 @@ def _run(args):
                      "classifier": args.classifier, "logistic_max_iter": args.logistic_max_iter,
                      "logistic_tol": args.logistic_tol, "logistic_class_weight": logistic_class_weight,
                      "grid_override": json.loads(args.grid_json.read_text(encoding="utf-8")) if args.grid_json else {}}
-    configuration.update(svm_options)
+    models = prepare_comparison(args, configuration, args.seed)
     if args.resume:
         run_dir = args.resume
-        if json.loads((run_dir / "configuration.json").read_text(encoding="utf-8")) != configuration:
-            raise ValueError("Resume settings differ from the existing configuration.")
     else:
         run_dir = new_run_directory(args.output, f"celeba-{args.attribute.lower()}-development")
         write_json(run_dir / "configuration.json", configuration)
@@ -100,15 +91,6 @@ def _run(args):
                                         "official_test_loaded": False,
                                         "identity_overlap_checked": False,
                                         "split_policy": "official_image_partitions"})
-    models = comparison_models(random_state=args.seed, quick=args.quick,
-                               max_iter=args.max_iter, tol=args.tol, classifier=args.classifier,
-                               logistic_max_iter=args.logistic_max_iter, logistic_tol=args.logistic_tol,
-                               logistic_class_weight=logistic_class_weight, **svm_options)
-    unknown = set(configuration["grid_override"]) - set(models)
-    if unknown:
-        raise ValueError(f"Unknown grid model names: {sorted(unknown)}")
-    for name, grid in configuration["grid_override"].items():
-        models[name] = (models[name][0], grid)
     with _serial_comparison_batch(_host_reserved=True) as batch:
         run_comparison(models, training.data, training.target, validation.data, validation.target,
                        output_dir=run_dir, seed=args.seed, threads=args.threads,

@@ -11,8 +11,9 @@ from ._projection_coverage import _current_owner
 _KNN_WARNING_POLICY = "observed-knn-validation-v1"
 _PROVISIONAL = "provisional_worker_warning_coverage"
 _GAPS = ("incomplete", "unknown")
-_PROJECTION_WARNING_POLICY = "observed-spa-blocks-v2"
-_PROJECTION_WARNING_POLICIES = ("observed-spa-dispatch-v1", _PROJECTION_WARNING_POLICY)
+_PROJECTION_WARNING_POLICY = "search-owned-spa-blocks-v3"
+_DISPATCH_ONLY_POLICY = "observed-spa-dispatch-v1"
+_PROJECTION_WARNING_POLICIES = (_DISPATCH_ONLY_POLICY, "observed-spa-blocks-v2", _PROJECTION_WARNING_POLICY)
 # A gap in one block or phase outweighs a clean observation from another.
 _PHASE_STATES = ("incomplete", "unknown", "worker_observed", "no_handoff_observed", "not_run")
 

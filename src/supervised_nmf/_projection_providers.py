@@ -6,11 +6,16 @@ from types import FunctionType, ModuleType
 
 import threadpoolctl
 
+from ._knn_execution import _installed
+
 
 _STOCK_NAMES = ("OpenBLASController", "BLISController", "MKLController",
                 "OpenMPController", "FlexiBLASController")
 _STOCK = tuple(vars(threadpoolctl).get(name) for name in _STOCK_NAMES)
 _CONTROLLER = threadpoolctl.ThreadpoolController
+_LIMITER = vars(threadpoolctl).get("_ThreadpoolLimiter")
+_CACHE_CLASS = vars(threadpoolctl).get("_CDLLCache")
+_CACHE = vars(threadpoolctl).get("_CDLL_CACHE")
 _ADAPTER_MODULE = "_dwd_aocl_threadpoolctl"
 
 
@@ -54,6 +59,99 @@ def _provider_bindings():
 _BINDINGS = _provider_bindings()
 
 
+def _discovery_bindings():
+    """Recognize the two reviewed provider lookup paths once per interpreter."""
+    # Both implementations walk the registry. In the cached implementation
+    # that walk is the miss path of the cache, not the controller's own loop.
+    registry_names = {
+        "_realpath", "os", "path", "basename", "lower", "_ALL_CONTROLLERS",
+        "_check_prefix", "filename_prefixes", "endswith", "ctypes", "CDLL",
+        "_RTLD_NOLOAD", "any", "check_symbols", "hasattr",
+    }
+    inventory_names = {"lib_controllers", "append"}
+    if _CACHE_CLASS is None:
+        lookup = registry_names | inventory_names
+        methods = [(_CONTROLLER, "_check_prefix", {"startswith"})]
+    else:
+        if type(_CACHE_CLASS) is not type or type(_CACHE) is not _CACHE_CLASS:
+            return ()
+        lookup = inventory_names | {"_CDLL_CACHE", "create_controller", "filepath"}
+        methods = [
+            (_CACHE_CLASS, "create_controller", registry_names | {"_controller_cache", "get", "_MISSING", "OSError"}),
+            (_CACHE_CLASS, "_check_prefix", {"startswith"}),
+            (_CACHE_CLASS, "get_cdll", {"_cdll_cache", "get", "_MISSING", "ctypes", "CDLL", "_RTLD_NOLOAD"}),
+        ]
+    methods.extend([
+        (_CONTROLLER, "__init__", {"lib_controllers", "_load_libraries", "_warn_if_incompatible_openmp"}),
+        (_CONTROLLER, "_load_libraries", None),
+        (_CONTROLLER, "_make_controller_from_path", lookup),
+    ])
+    return _verified_methods(methods)
+
+
+def _limiter_bindings():
+    # The context manager must limit and restore the supplied inventory.
+    # Even its entry and exit hooks can invoke code with private warning state.
+    init = {"_controller", "_limits", "_user_api", "info", "_original_info", "_set_threadpool_limits"}
+    setter = {"_limits", "_controller", "lib_controllers", "prefix", "user_api", "set_num_threads"}
+    enter = set()
+    exit_names = {"restore_original_limits"}
+    if _CACHE_CLASS is None:
+        init.update(("_check_params", "_prefixes"))
+        parameters = (_LIMITER, "_check_params", None)
+    else:
+        init.add("_check_limiter_params")
+        parameters = (threadpoolctl, "_check_limiter_params", None)
+        setter.add("filepath")
+        enter.update(("CONTROLLING_THREAD_OWNERSHIP", "increment"))
+        exit_names.update(("CONTROLLING_THREAD_OWNERSHIP", "decrement"))
+    return _verified_methods([
+        (_CONTROLLER, "limit", {"_ThreadpoolLimiter"}),
+        (_LIMITER, "__init__", init),
+        (_LIMITER, "__enter__", enter),
+        (_LIMITER, "__exit__", exit_names),
+        parameters,
+        (_LIMITER, "_set_threadpool_limits", setter),
+        (_LIMITER, "restore_original_limits",
+         {"zip", "_controller", "lib_controllers", "_original_info", "set_num_threads"}),
+    ])
+
+
+def _verified_methods(methods):
+    # A replacement can retain the same name or even refer to the registry
+    # while consulting another provider store. Check the installed definition
+    # and its dependencies, then retain the actual code for live checks.
+    bindings = []
+    try:
+        for owner, name, dependencies in methods:
+            if owner is not threadpoolctl and type(owner) is not type:
+                return ()
+            method = vars(owner).get(name)
+            qualified = name if owner is threadpoolctl else f"{owner.__name__}.{name}"
+            if not _installed(method, threadpoolctl, qualified):
+                return ()
+            code = method.__code__
+            if dependencies is not None and set(code.co_names) != dependencies:
+                return ()
+            bindings.append((owner, name, method, code))
+    except Exception:
+        # Reading code can be denied by the interpreter's audit policy.
+        return ()
+    return tuple(bindings)
+
+
+_DISCOVERY = _discovery_bindings()
+_LIMITS = _limiter_bindings()
+
+
+def _intact(bindings):
+    try:
+        return bool(bindings) and all(vars(owner).get(name) is method and method.__code__ is code
+                                      for owner, name, method, code in bindings)
+    except Exception:
+        return False
+
+
 def _known_provider(cls):
     for known in _PROVIDERS:
         if cls is known:
@@ -64,7 +162,8 @@ def _known_provider(cls):
 def observable_native_providers(controller, controller_pid):
     """Inspect discovery inputs or the existing inventory without invoking providers."""
     namespace = vars(threadpoolctl)
-    if not _BINDINGS:
+    if (not _BINDINGS or namespace.get("ThreadpoolController") is not _CONTROLLER
+            or namespace.get("_ThreadpoolLimiter") is not _LIMITER or not _intact(_LIMITS)):
         return False
     for cls, original in _BINDINGS:
         current = vars(cls)
@@ -101,18 +200,23 @@ def observable_native_providers(controller, controller_pid):
     # Cold discovery constructs matching providers before it tests their
     # symbols. These callbacks may run even if the returned inventory is empty.
     registry = namespace.get("_ALL_CONTROLLERS")
-    if type(registry) is not list or any(not _known_provider(cls) for cls in registry):
+    if (not _intact(_DISCOVERY) or type(registry) is not list
+            or any(not _known_provider(cls) for cls in registry)):
         return False
-    if "_CDLL_CACHE" not in namespace:
-        version = namespace.get("__version__")
-        return type(version) is str and version == "3.7.0"
+    if _CACHE_CLASS is None:
+        return "_CDLL_CACHE" not in namespace and "_CDLLCache" not in namespace
     # 3.8 caches the matched provider per path. Removing a registration
     # directly need not remove its prior class from this separate cache.
-    cache = namespace["_CDLL_CACHE"]
-    if type(cache) is not namespace.get("_CDLLCache"):
+    if namespace.get("_CDLLCache") is not _CACHE_CLASS or namespace.get("_CDLL_CACHE") is not _CACHE:
         return False
-    matches = vars(cache).get("_controller_cache")
+    state = vars(_CACHE)
+    if (type(state.get("_cdll_cache")) is not dict
+            or any(name in state for name in ("create_controller", "_check_prefix", "get_cdll"))):
+        return False
+    matches = state.get("_controller_cache")
     return type(matches) is dict and all(
-        type(match) is tuple and len(match) == 3 and (match[0] is None or _known_provider(match[0]))
-        for match in matches.values()
+        type(path) is str and type(match) is tuple and len(match) == 3
+        and (match[0] is None or _known_provider(match[0]))
+        and type(match[1]) is str and type(match[2]) is str
+        for path, match in matches.items()
     )

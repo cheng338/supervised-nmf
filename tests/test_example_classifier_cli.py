@@ -21,7 +21,7 @@ from supervised_nmf import NMFClassifier, datasets, evaluation
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 SCRIPTS = ("compare_simulation.py", "celeba_classification.py")
-SVM_DEFAULTS = {"svm_max_iter": 20000, "svm_tol": 1e-5, "svm_class_weight": None}
+SVM_DEFAULTS = {"svm_max_iter": 20000, "svm_tol": 1e-5, "svm_class_weight": None, "svm_policy": "recover"}
 
 
 class ExampleClassifierCLITests(unittest.TestCase):
@@ -115,7 +115,11 @@ class ExampleClassifierCLITests(unittest.TestCase):
         return json.loads((result.run_dir / "configuration.json").read_text(encoding="utf-8"))
 
     def _assert_no_work(self, result):
-        for mock in (result.factory, result.comparison, result.simulation, result.loader,
+        result.factory.assert_not_called()
+        self._assert_no_data_or_writes(result)
+
+    def _assert_no_data_or_writes(self, result):
+        for mock in (result.comparison, result.simulation, result.loader,
                      result.directory, result.writer, result.provenance):
             mock.assert_not_called()
 
@@ -132,7 +136,7 @@ class ExampleClassifierCLITests(unittest.TestCase):
                     config_path.write_text(json.dumps(legacy), encoding="utf-8")
                     saved = config_path.read_bytes()
                     resumed = self._run(script, options + ["--svm-max-iter", "7", "--svm-tol", ".4",
-                                        "--svm-class-weight", "balanced"], resume=first.run_dir)
+                                        "--svm-class-weight", "balanced", "--svm-policy", "direct"], resume=first.run_dir)
                     self.assertEqual(self._configuration(resumed), legacy)
                     self.assertEqual(config_path.read_bytes(), saved)
                     self.assertFalse(resumed.directory.called)
@@ -142,19 +146,23 @@ class ExampleClassifierCLITests(unittest.TestCase):
 
     def test_svm_defaults_and_custom_controls_are_forwarded_and_persisted(self):
         variants = [([], SVM_DEFAULTS),
-                    (["--svm-max-iter", "3333", "--svm-tol", "3e-6", "--svm-class-weight", "balanced"],
-                     {"svm_max_iter": 3333, "svm_tol": 3e-6, "svm_class_weight": "balanced"})]
+                    (["--svm-max-iter", "3333", "--svm-tol", "3e-6", "--svm-class-weight", "balanced",
+                      "--svm-policy", "direct"],
+                     {"svm_max_iter": 3333, "svm_tol": 3e-6, "svm_class_weight": "balanced", "svm_policy": "direct"})]
         for script in SCRIPTS:
             for flags, expected in variants:
                 with self.subTest(script=script, svm_options=expected):
                     options = ["--classifier", "linear_svm", "--max-iter", "101", "--tol", "2e-4", *flags]
                     first = self._run(script, options)
+                    actual = self._configuration(first)
+                    models = first.comparison.call_args.args[0]
                     configuration = self._legacy_config(script, "linear_svm")
                     configuration.update(expected, max_iter=101, tol=2e-4)
-                    self.assertEqual(self._configuration(first), configuration)
+                    configuration["effective_svm_policy"] = {
+                        name: expected["svm_policy"] for name in models if name != "majority_class_linear_svm"}
+                    self.assertEqual(actual, configuration)
                     for call in first.factory.call_args_list:
                         self.assertEqual({key: call.kwargs[key] for key in expected}, expected)
-                    models = first.comparison.call_args.args[0]
                     self.assertEqual(len(models), 13)
                     nmf_count = pipeline_count = 0
                     for model, _ in models.values():
@@ -166,6 +174,7 @@ class ExampleClassifierCLITests(unittest.TestCase):
                         elif isinstance(model, Pipeline):
                             pipeline_count += 1
                             head = model.named_steps["linear_svm"]
+                            self.assertEqual(head.svm_policy, expected["svm_policy"])
                             self.assertEqual((head.max_iter, head.tol, head.class_weight),
                                              (expected["svm_max_iter"], expected["svm_tol"], expected["svm_class_weight"]))
                     self.assertEqual((nmf_count, pipeline_count), (7, 5))
@@ -177,7 +186,7 @@ class ExampleClassifierCLITests(unittest.TestCase):
             self._configuration(first)
             saved = {p.relative_to(first.run_dir): p.read_bytes() for p in first.run_dir.rglob("*") if p.is_file()}
             for change in (["--svm-max-iter", "101"], ["--svm-tol", ".01"],
-                           ["--svm-class-weight", "balanced"]):
+                           ["--svm-class-weight", "balanced"], ["--svm-policy", "direct"]):
                 with self.subTest(script=script, changed=change[0]):
                     result = self._run(script, ["--classifier", "linear_svm", *change], resume=first.run_dir)
                     self.assertIsInstance(result.error, ValueError)
@@ -186,10 +195,34 @@ class ExampleClassifierCLITests(unittest.TestCase):
                     self.assertEqual({p.relative_to(first.run_dir): p.read_bytes()
                                       for p in first.run_dir.rglob("*") if p.is_file()}, saved)
 
-    def test_invalid_classifier_or_class_weight_rejected_before_work(self):
+    def test_svm_resume_rejects_incomplete_or_changed_policy_records(self):
+        options = ["--classifier", "linear_svm"]
+        for script in SCRIPTS:
+            first = self._run(script, options)
+            config = self._configuration(first)
+            path = first.run_dir / "configuration.json"
+            for field in ("svm_policy", "effective_svm_policy", "raw_linear_svm", "legacy"):
+                with self.subTest(script=script, changed=field):
+                    altered = dict(config)
+                    if field == "raw_linear_svm":
+                        altered["effective_svm_policy"] = dict(config["effective_svm_policy"], raw_linear_svm="direct")
+                    elif field == "legacy":
+                        del altered["svm_policy"], altered["effective_svm_policy"]
+                    else:
+                        del altered[field]
+                    path.write_text(json.dumps(altered), encoding="utf-8")
+                    saved = path.read_bytes()
+                    result = self._run(script, options, resume=first.run_dir)
+                    self.assertIsInstance(result.error, ValueError)
+                    self.assertIn("Resume settings differ", str(result.error))
+                    self._assert_no_data_or_writes(result)
+                    self.assertEqual(path.read_bytes(), saved)
+
+    def test_invalid_classifier_or_svm_choice_rejected_before_work(self):
         for script in SCRIPTS:
             for options in (["--classifier", "unknown"], ["--svm-class-weight", "unknown"],
-                            ["--classifier", "linear_svm", "--svm-class-weight", "unknown"]):
+                            ["--classifier", "linear_svm", "--svm-class-weight", "unknown"],
+                            ["--classifier", "linear_svm", "--svm-policy", "unknown"]):
                 with self.subTest(script=script, options=options):
                     result = self._run(script, options)
                     self.assertIsInstance(result.error, SystemExit)
@@ -245,9 +278,9 @@ class ExampleClassifierCLITests(unittest.TestCase):
     def test_grid_json_overrides_cli_defaults_with_correct_parameter_names(self):
         overrides = {
             "screened_spa_percentile_linear_svm": {"n_components": [2], "percentile": [25.], "svm_C": [.25],
-                "svm_max_iter": [9876], "svm_tol": [8e-6], "svm_class_weight": [None]},
+                "svm_max_iter": [9876], "svm_tol": [8e-6], "svm_class_weight": [None], "svm_policy": ["direct"]},
             "raw_linear_svm": {"linear_svm__C": [.125], "linear_svm__max_iter": [8765],
-                "linear_svm__tol": [9e-6], "linear_svm__class_weight": [None]}}
+                "linear_svm__tol": [9e-6], "linear_svm__class_weight": [None], "linear_svm__svm_policy": ["direct"]}}
         grid_path = self.root / "grid.json"
         for script in SCRIPTS:
             with self.subTest(script=script):
@@ -258,16 +291,22 @@ class ExampleClassifierCLITests(unittest.TestCase):
                 configuration = self._configuration(result)
                 self.assertEqual(configuration["grid_override"], overrides)
                 self.assertEqual(configuration["svm_max_iter"], 4567)
+                self.assertEqual(configuration["svm_policy"], "recover")
                 models = result.comparison.call_args.args[0]
+                self.assertEqual(configuration["effective_svm_policy"], {
+                    name: "direct" if name in overrides else "recover"
+                    for name in models if name != "majority_class_linear_svm"})
                 for name, grid in overrides.items():
                     estimator, actual_grid = models[name]
                     self.assertEqual(actual_grid, grid)
                     effective = clone(estimator).set_params(**next(iter(ParameterGrid(actual_grid))))
                     if isinstance(effective, NMFClassifier):
+                        self.assertEqual(effective.svm_policy, "direct")
                         self.assertEqual((effective.svm_C, effective.svm_max_iter, effective.svm_tol, effective.svm_class_weight),
                                          (.25, 9876, 8e-6, None))
                     else:
                         head = effective.named_steps["linear_svm"]
+                        self.assertEqual(head.svm_policy, "direct")
                         self.assertEqual((head.C, head.max_iter, head.tol, head.class_weight), (.125, 8765, 9e-6, None))
                 unchanged, grid = models["unscreened_cd_nmf_linear_svm"]
                 self.assertEqual((unchanged.svm_max_iter, unchanged.svm_tol, unchanged.svm_class_weight), (4567, 5e-5, "balanced"))
@@ -283,6 +322,80 @@ class ExampleClassifierCLITests(unittest.TestCase):
                 self.assertIn("Resume settings differ", str(rejected.error))
                 self._assert_no_work(rejected)
                 self.assertEqual((result.run_dir / "configuration.json").read_bytes(), saved_config)
+
+    def test_svm_grids_require_one_policy_per_search_before_data_access(self):
+        grid_path = self.root / "grid.json"
+        options = ["--classifier", "linear_svm", "--grid-json", str(grid_path)]
+        for script in SCRIPTS:
+            for model, key in (("unscreened_cd_nmf_linear_svm", "svm_policy"),
+                               ("raw_linear_svm", "linear_svm__svm_policy")):
+                for grid in ({key: ["direct", "recover"]}, [{key: ["direct"]}, {}], {key: ["unknown"]}):
+                    with self.subTest(script=script, model=model, grid=grid):
+                        grid_path.write_text(json.dumps({model: grid}), encoding="utf-8")
+                        result = self._run(script, options)
+                        self.assertIsInstance(result.error, ValueError)
+                        self.assertIn("svm_policy", str(result.error))
+                        self._assert_no_data_or_writes(result)
+                with self.subTest(script=script, model=model, inherited="direct"):
+                    grid_path.write_text(json.dumps({model: [{key: ["direct"]}, {}]}), encoding="utf-8")
+                    result = self._run(script, options + ["--svm-policy", "direct"])
+                    self.assertEqual(self._configuration(result)["effective_svm_policy"][model], "direct")
+
+    def test_grid_activated_svm_uses_estimator_defaults_and_checks_resume(self):
+        grid_path = self.root / "grid.json"
+        for script in SCRIPTS:
+            for head in ("knn", "logistic"):
+                with self.subTest(script=script, classifier=head):
+                    options = ["--grid-json", str(grid_path)]
+                    if head == "logistic":
+                        options += ["--classifier", head]
+                    suffix = "" if head == "knn" else "_logistic"
+                    implicit = "unscreened_cd_nmf" + suffix
+                    explicit = "screened_spa_percentile" + suffix
+                    overrides = {implicit: {"classifier": ["linear_svm"], "svm_C": [1]},
+                                 explicit: {"classifier": ["linear_svm"], "svm_policy": ["direct"]}}
+                    grid_path.write_text(json.dumps(overrides), encoding="utf-8")
+                    first = self._run(script, options + ["--svm-policy", "direct"])
+                    expected = self._legacy_config(script, head)
+                    expected["grid_override"] = overrides
+                    expected["effective_svm_policy"] = {implicit: "recover", explicit: "direct"}
+                    self.assertEqual(self._configuration(first), expected)
+                    self.assertFalse(set(SVM_DEFAULTS) & set(first.factory.call_args.kwargs))
+                    for name, policy in expected["effective_svm_policy"].items():
+                        model, grid = first.comparison.call_args.args[0][name]
+                        candidate = clone(model).set_params(**next(iter(ParameterGrid(grid))))
+                        self.assertEqual((candidate.classifier, candidate.svm_policy), ("linear_svm", policy))
+                    resumed = self._run(script, options, resume=first.run_dir)
+                    self.assertEqual(self._configuration(resumed), expected)
+
+                    path = first.run_dir / "configuration.json"
+                    for policies in (None, {implicit: "direct", explicit: "direct"}):
+                        altered = dict(expected)
+                        if policies is None:
+                            del altered["effective_svm_policy"]
+                        else:
+                            altered["effective_svm_policy"] = policies
+                        path.write_text(json.dumps(altered), encoding="utf-8")
+                        saved = path.read_bytes()
+                        result = self._run(script, options, resume=first.run_dir)
+                        self.assertIsInstance(result.error, ValueError)
+                        self.assertIn("Resume settings differ", str(result.error))
+                        self._assert_no_data_or_writes(result)
+                        self.assertEqual(path.read_bytes(), saved)
+
+                    mixed = {implicit: [overrides[implicit], overrides[explicit]]}
+                    grid_path.write_text(json.dumps(mixed), encoding="utf-8")
+                    result = self._run(script, options + ["--svm-policy", "direct"])
+                    self.assertIsInstance(result.error, ValueError)
+                    self.assertIn("svm_policy", str(result.error))
+                    self._assert_no_data_or_writes(result)
+
+                    inactive = {implicit: {"n_components": [2]}}
+                    grid_path.write_text(json.dumps(inactive), encoding="utf-8")
+                    legacy = dict(self._legacy_config(script, head), grid_override=inactive)
+                    first = self._run(script, options)
+                    self.assertEqual(self._configuration(first), legacy)
+                    self.assertEqual(self._configuration(self._run(script, options, resume=first.run_dir)), legacy)
 
     def test_unknown_grid_model_is_rejected_before_comparison(self):
         grid_path = self.root / "unknown-grid.json"

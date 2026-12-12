@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from functools import update_wrapper
 from inspect import getattr_static
+import math
 from numbers import Integral, Real
 from operator import index
 import sys
@@ -35,6 +36,7 @@ from ._knn_coverage import _observe, run_knn_query
 from ._knn_execution import call_nmf_knn_head, check_knn_query, knn_may_set_native_limits
 from ._labels import _label_values, _validate_class_label, _validate_class_labels
 from ._mu import transform_mu
+from ._mu_dispatch import _REALS
 from ._mu_rowwise import _STOCK_ROWWISE_MU, transform_mu_rowwise
 from ._projection import (
     _ProjectionScope, _current_projection_counts, _projection_operation,
@@ -45,8 +47,9 @@ from ._calibration_pipeline_coverage import (
     declared_training_transform, observe_subclass_training_transform, record_training_transform,
 )
 from ._projection_coverage import _current_owner, _UNKNOWN_TASK, _projection_warning_coverage
-from ._residual import reconstruction_error
+from ._residual import reconstruction_error, recover_overflowed_norm
 from ._set_output import _OutputOwnership
+from ._svm_quality import check_svm
 from .screening import BinaryScreening, _binary_data, _clear_fitted_attributes, _nonnegative_array
 
 
@@ -687,6 +690,73 @@ def _record_warnings(operation, *, diagnostics=None, mu_query=None):
     return result, messages
 
 
+def _check_nmf_output(values, quantity, stage, decomposition, dtype, units):
+    """Check returned CD/MU results independently of sklearn's input checks."""
+    array = np.asarray(values)
+    if array.size >= 8192 and array.flags.forc:
+        # For nonnegative native IEEE floats, unsigned bits sort in value
+        # order. A maximum below +inf certifies the whole array in one pass.
+        # Any sign bit (even -0) goes through the ordinary check below.
+        if array.dtype == np.float32 and array.view(np.uint32).max() < 0x7f800000:
+            return
+        if array.dtype == np.float64 and array.view(np.uint64).max() < 0x7ff0000000000000:
+            return
+    if np.logical_and.reduce(np.isfinite(array), axis=None):
+        return
+    if stage == "query projection":
+        advice = ("Try a float64 query in the original input units." if dtype == np.float32
+                  else "Check that query and training units agree.")
+    else:
+        options = []
+        if dtype == np.float32:
+            options.append("float64 inputs")
+        if units == "raw":
+            options.append("nmf_input_scaling='training_mean'")
+        advice = "Check the range of the training data."
+        if options:
+            advice += " Consider refitting and recalibrating with " + " or ".join(options) + "."
+    raise FloatingPointError(
+        f"{decomposition.solver.upper()} {stage} produced nonfinite {quantity} "
+        f"(solver input dtype {dtype}, nmf_input_scaling='{units}'). {advice}"
+    )
+
+
+def _checked_training_error(error, X, W, decomposition, units, stage, recovery):
+    kind = type(error)
+    if kind is float or kind is np.float32 or kind is np.float64:
+        finite = math.isfinite(error)
+    else:
+        finite = np.isfinite(error)
+    if finite:
+        return error
+    # A final norm cannot repair earlier MU stopping comparisons. With
+    # tol=0 the iteration budget is fixed. CD uses coordinate violations.
+    projected = stage == "training projection"
+    report_only = projected
+    if not projected and type(decomposition.solver) is str:
+        report_only = decomposition.solver == "cd"
+        if decomposition.solver == "mu":
+            # Caller-defined comparisons cannot establish a fixed budget.
+            tol = decomposition.tol
+            report_only = any(type(tol) is t for t in _REALS) and tol == 0
+    if error == np.inf and report_only:
+        corrected = recover_overflowed_norm(X, W, decomposition.components_)
+        if corrected is not None:
+            key = "training_projection" if projected else "factorization"
+            recovery[key] = dict(original="+inf", method="scaled_float64",
+                                 dtype=np.result_type(X, W, decomposition.components_).name,
+                                 value=corrected)
+            return corrected
+    _check_nmf_output(error, "reconstruction error", stage, decomposition, X.dtype, units)
+
+
+def _validated_svm_policy(value):
+    policy = str.__str__(value) if isinstance(value, str) else None
+    if policy not in ("direct", "recover"):
+        raise ValueError("svm_policy must be 'direct' or 'recover'.")
+    return policy
+
+
 def _head_supports(method):
     """Use fitted capabilities until refit, including after set_params."""
     def check(estimator):
@@ -1028,6 +1098,10 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
     The classifier reports its basis and errors in the original feature units.
     Its nested sklearn ``decomposition_`` uses the fitted solver units, including
     its components, reconstruction error and direct transform/inverse transform.
+    When a squared residual overflows during reporting, a verified replacement
+    norm is used in those same units. Only recovered fits have
+    ``reconstruction_error_recovery_``, with the original and corrected
+    diagnostics by stage. Joint MU recovery requires ``tol=0``.
     Set ``nmf_input_scaling='raw'`` for the earlier input convention. SPA uses
     raw units with either setting.
     A fixed ``random_state`` does not guarantee identical CD/MU factors or
@@ -1095,6 +1169,20 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
     ``classes_[0]``. ``predict_with_decision_function`` shares one projection
     between labels and margins. Probability methods are unavailable for SVM,
     and a non-None ``decision_threshold`` is rejected before factorization.
+
+    ``svm_policy='direct'`` checks the native fit and keeps its coefficients.
+    The default ``'recover'`` also attempts bounded refinement of flagged
+    fits under the same weighted loss and penalized intercept. A verified
+    correction can change margins and predictions. ``svm_diagnostics_`` on the
+    fitted model and its head records the coefficient source, triggers, native
+    iterations and any additional steps at fit time. For a repair attempt,
+    ``repair_shape`` gives positive-weight rows and the number of parameters
+    including the penalized intercept. Manually editing or
+    refitting the exposed head can make this record stale. Native warnings
+    and unresolved checks exclude the fit from selection. Passing a check
+    does not certify optimality or guarantee labels at near ties. Fix the
+    policy before CV, use consistent training and prediction units and
+    recalibrate C on training data whenever those units change.
 
     ``decision_threshold=None`` preserves the final classifier's own decision
     rule. An explicit threshold predicts ``positive_label`` exactly when its
@@ -1217,7 +1305,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                  logistic_C=1.0, logistic_max_iter=1000,
                  logistic_tol=1e-4, logistic_class_weight=None,
                  svm_C=1.0, svm_max_iter=20000, svm_tol=1e-5,
-                 svm_class_weight=None,
+                 svm_class_weight=None, svm_policy="recover",
                  decision_threshold=None, positive_label=None,
                  projection_solver="auto", projection_workers=1,
                  projection_batch_size=256, projection_native_threads=1):
@@ -1247,6 +1335,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         self.svm_max_iter = svm_max_iter
         self.svm_tol = svm_tol
         self.svm_class_weight = svm_class_weight
+        self.svm_policy = svm_policy
         self.decision_threshold = decision_threshold
         self.positive_label = positive_label
         self.projection_solver = projection_solver
@@ -1307,6 +1396,10 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         # that setting on clone/refit and leave any edited fitted head intact.
         if isinstance(state, dict) and "knn_n_jobs" not in state:
             state = {**state, "knn_n_jobs": None}
+        # A pre-qualification fit has no diagnostic evidence. Preserve its
+        # coefficients and require an explicit opt-in to repair on refit.
+        if isinstance(state, dict) and "svm_policy" not in state:
+            state = {**state, "svm_policy": "direct"}
         # States written before the unit policy fitted every CD/MU in raw
         # units. Preserve both that fit and the historical choice on refit.
         if isinstance(state, dict) and _NMF_UNIT_FIELDS.isdisjoint(state):
@@ -1390,6 +1483,8 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                 raise ValueError("knn_n_jobs must be None or a nonzero integer.")
         if self.classifier == "linear_svm" and threshold is not None:
             raise ValueError("decision_threshold requires probabilities and is unavailable for linear_svm.")
+        if self.classifier == "linear_svm":
+            svm_policy = _validated_svm_policy(self.svm_policy)
         if self.classifier in {"logistic", "linear_svm"}:
             prefix = "logistic" if self.classifier == "logistic" else "svm"
             for name in (f"{prefix}_C", f"{prefix}_tol"):
@@ -1480,13 +1575,27 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         if input_scaling == "training_mean":
             input_scale = training_mean(X_selected)
             X_selected = convert_units(X_selected, input_scale)
+        recovery = {}
         if self.solver == "spa":
             # Calling fit_transform here would already project training data.
             # Fit only the anchors/basis, then project once in the stage below.
             _, fitting_warnings = _record_warnings(lambda: _with_projection_counts(
                 projection_counts or None, decomposition, _SPA_FIT, decomposition.fit, X_selected))
         else:
-            W, fitting_warnings = _record_warnings(lambda: decomposition.fit_transform(X_selected))
+            def factorize():
+                # Check the joint W even when a training projection will replace it.
+                # A norm can overflow independently of either factor.
+                joint = decomposition.fit_transform(X_selected)
+                _check_nmf_output(joint, "coordinates (W)", "factorization", decomposition,
+                                  X_selected.dtype, input_scaling)
+                _check_nmf_output(decomposition.components_, "basis entries (H)", "factorization",
+                                  decomposition, X_selected.dtype, input_scaling)
+                decomposition.reconstruction_err_ = _checked_training_error(
+                    decomposition.reconstruction_err_, X_selected, joint, decomposition, input_scaling,
+                    "factorization", recovery)
+                return joint
+
+            W, fitting_warnings = _record_warnings(factorize)
         factorization_seconds = time.perf_counter() - stage
         stage = time.perf_counter()
         projection_warnings = ()
@@ -1498,8 +1607,12 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                 nonlocal training_coverage
                 scope = _projection_warning_coverage() if type(decomposition) is FeatureSPA else nullcontext()
                 with scope as training_coverage:
-                    return _project_coordinates(projection_transform, decomposition, X_selected,
-                                                projection_counts or None)
+                    coordinates = _project_coordinates(projection_transform, decomposition, X_selected,
+                                                       projection_counts or None)
+                    if type(decomposition) is NMF:
+                        _check_nmf_output(coordinates, "coordinates", "training projection",
+                                          decomposition, X_selected.dtype, input_scaling)
+                    return coordinates
 
             W, projection_warnings = _record_warnings(project_training)
         training_projection_seconds = time.perf_counter() - stage
@@ -1538,8 +1651,14 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                 C=self.svm_C, penalty="l2", loss="squared_hinge", dual=False,
                 max_iter=self.svm_max_iter, tol=self.svm_tol,
                 class_weight=self.svm_class_weight, random_state=self.random_state)
-            _, classifier_warnings = _record_warnings(lambda: classifier.fit(W, y))
+
+            _, native = _record_warnings(lambda: classifier.fit(W, y))
+            _, checks = _record_warnings(
+                lambda: check_svm(classifier, W, y, policy=svm_policy, warned=bool(native)))
+            classifier_warnings = native + checks
             classifier_n_iter = int(classifier.n_iter_)
+            if hasattr(classifier, "svm_diagnostics_"):
+                self.svm_diagnostics_ = classifier.svm_diagnostics_
         classifier_seconds = time.perf_counter() - stage
         selected_basis = decomposition.components_
         if input_scaling == "training_mean":
@@ -1577,6 +1696,12 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         self.reconstruction_err_ = (reconstruction_error(X_selected, W, decomposition.components_)
                                     if training_coordinates_mode == "transform"
                                     else decomposition.reconstruction_err_)
+        if training_coordinates_mode == "transform" and type(decomposition) is NMF:
+            self.reconstruction_err_ = _checked_training_error(
+                self.reconstruction_err_, X_selected, W, decomposition, input_scaling,
+                "training projection", recovery)
+        if recovery:
+            self.reconstruction_error_recovery_ = recovery
         if input_scaling == "training_mean":
             self.factorization_reconstruction_err_ = original_error(self.factorization_reconstruction_err_, input_scale)
             self.reconstruction_err_ = original_error(self.reconstruction_err_, input_scale)
@@ -1710,7 +1835,8 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
             projection_transform = (transform_mu_rowwise
                                     if self.mu_projection_ == "rowwise"
                                     else transform_mu)
-            def project():
+
+            def project_coordinates():
                 operation = _project_coordinates
                 if projection_transform is _STOCK_ROWWISE_MU and operation is _STOCK_PROJECT_COORDINATES:
                     if diagnostics is not None:
@@ -1721,6 +1847,15 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                         return receipt.project(binding, operation, projection_transform, decomposition,
                                                X_selected, projection_counts or None)
                 return operation(projection_transform, decomposition, X_selected, projection_counts or None)
+
+            def project():
+                coordinates = project_coordinates()
+                # The stock NMF path may already have widened or retried a projection.
+                # Keep custom dispatch and SPA outside this check.
+                if basis is not None:
+                    _check_nmf_output(coordinates, "coordinates", "query projection",
+                                      decomposition, X_selected.dtype, input_scaling)
+                return coordinates
 
             rowwise = projection_transform is _STOCK_ROWWISE_MU and _project_coordinates is _STOCK_PROJECT_COORDINATES
             if (diagnostics is not None and capture.fold_warnings is not None

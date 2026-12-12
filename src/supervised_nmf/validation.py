@@ -507,7 +507,9 @@ def build_cv_folds(X, y, *, cv=_CVDefault.OMITTED, seed=0, groups=None, folds=No
         with warning_state_guard():
             folds = list(folds)
     if cv is _CVDefault.OMITTED:
-        cv = _validate_cv_count(len(folds))
+        cv = len(folds)
+        if cv < 2:
+            raise ValueError("folds must contain at least two splits.")
         if counts.min() < cv:
             raise ValueError("Every class must have at least cv samples.")
         if group_count is not None and group_count < cv:

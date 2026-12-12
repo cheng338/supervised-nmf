@@ -1,7 +1,7 @@
 # API reference
 
-This reference describes version 0.6.7. See the [release notes](releases/release-0.6.7.md)
-for guidance on upgrading from 0.6.6.
+This reference describes the development source after version 0.6.7. The
+[0.6.7 release notes](releases/release-0.6.7.md) describe that release.
 
 Per-observation MU projection was added as an option in 0.4.0. Newly fitted MU
 models select it through `mu_projection="auto"`. Version 0.3.3 introduced optional QR
@@ -118,6 +118,7 @@ classifier = NMFClassifier(
     svm_max_iter=20000,
     svm_tol=1e-5,
     svm_class_weight=None,
+    svm_policy="recover",       # "direct" keeps the native coefficients
     max_iter=20000,
     tol=1e-4,
     random_state=42,
@@ -226,6 +227,50 @@ fixed-basis MU projection rules apply in the solver's working units.
 Changing the constructor option takes effect on refit. See
 [model persistence](#model-persistence) for earlier fitted models.
 
+Under both unit policies, `NMFClassifier` checks the joint CD or MU
+coordinates and basis before any training projection or classifier fit.
+It also checks the final coordinates from built-in training and query
+projections after any solver recovery. A NaN or infinity in these arrays
+raises `FloatingPointError` identifying the solver, stage and affected output.
+A solver exception or warning promoted to an error that interrupts the
+calculation still reaches the caller.
+
+A reconstruction norm can fit in the working precision even when its square
+overflows. For a returned positive infinity the classifier can recompute
+the joint CD error, the joint MU error with `tol=0`, and the separate
+training-projection error for either solver. Positive-tolerance MU uses
+the joint error to decide when to stop. A nonfinite joint error in that
+case still fails the fit, even with a short iteration budget. Joint
+recovery requires a plain Python solver string. For MU, the zero
+tolerance must also be a standard Python or NumPy number. Custom
+comparisons cannot establish that stopping was disabled.
+
+Recovery uses the same data and factors, float64 products and scaled norms.
+It requires finite nonnegative operands, finite products, and a representable
+norm large enough to establish overflow of its square in the original
+precision. A check on rounding uncertainty excludes severe cancellation
+and ambiguous cases near the overflow threshold. Unresolved nonfinite
+errors raise `FloatingPointError`. A recovered fit can now participate
+in model selection if it passes the other checks. Recovery leaves the
+iterates, warnings and convergence flags unchanged. It cannot certify
+earlier solver arithmetic.
+
+Only recovered fits have `reconstruction_error_recovery_`. Its
+`factorization` and/or `training_projection` entries record `original`
+as `"+inf"`, the original `dtype`, the method `"scaled_float64"`
+and the corrected `value` in solver units. Direct classifier reports
+include the same mapping under
+`diagnostics.decomposition.reconstruction_error_recovery`. The nested
+`decomposition_.reconstruction_err_` uses the corrected joint error.
+The classifier continues to report both errors in original input units.
+
+For a failed query, check the units and try supplying float64 values in
+the original input units. For a failed fit, check the training range and
+consider float64 inputs or `nmf_input_scaling="training_mean"` for raw data.
+Repeat calibration if you change the training precision or unit policy.
+These steps can help with extreme inputs. Finite outputs alone do not
+establish numerical accuracy or convergence.
+
 ### Classifier heads
 
 `classifier="knn"` with `knn_normalization="none"` preserves Euclidean KNN on
@@ -268,21 +313,22 @@ The logistic iteration limit and tolerance are separate from the NMF
 numerical controls to obtain qualified fits. KNN's `n_neighbors` and `weights`
 do not tune logistic regression.
 
-`classifier="linear_svm"` fits scikit-learn `LinearSVC` directly on the unscaled
+`classifier="linear_svm"` starts with scikit-learn `LinearSVC` on the unscaled
 training coefficients, with `penalty="l2"`, `loss="squared_hinge"` and
-`dual=False`. There is no hidden standardization or probability calibration.
+`dual=False`. The default [SVM policy](#linear-svm-qualification) can correct
+the fitted coefficients. There is no standardization or probability calibration.
 `svm_C=1.0` is the positive inverse regularization strength and interacts with
 the coordinate units. `svm_max_iter=20000` and `svm_tol=1e-5` control the head's
 primal solve independently of `max_iter` and `tol` for factorization.
 `svm_class_weight` accepts `None`, `"balanced"` or finite nonnegative weights
-keyed by training class labels. Weighting changes the SVM loss, not screening
-or the representation.
+keyed by training class labels. Weighting affects only the SVM loss.
 
 ```python
 svm = NMFClassifier(
     classifier="linear_svm", svm_C=0.1, random_state=42,
 ).fit(X_train, y_train)
 labels, margins = svm.predict_with_decision_function(X_new)
+print(svm.svm_diagnostics_)
 ```
 
 The binary margin is oriented toward `classes_[1]`: a margin strictly greater
@@ -320,6 +366,215 @@ the original feature mask. `classifier_` is a bare KNN for unscaled KNN, a
 pipeline named `scale`/`knn` for SD KNN, a pipeline named `scale`/`logistic` for
 logistic regression, or a bare `LinearSVC` for SVM. `knn_normalization_` records
 the fitted KNN metric and is `None` for other heads.
+
+### Linear SVM qualification
+
+Choose one policy before tuning. Both policies check the native LIBLINEAR
+fit on training data alone. They apply to the package's binary primal L2
+squared-hinge SVMs in `NMFClassifier` and `comparison_models`. This includes
+an automatic primal solve when the training row count equals or exceeds the
+feature count. Dual solves, other objectives and user-supplied estimators
+are outside the primal check. KNN and logistic regression ignore `svm_policy`.
+
+| Policy | What happens to the native coefficients |
+| --- | --- |
+| `"recover"` (default for new estimators) | Keep a satisfactory fit. For a detected error, attempt a bounded correction when possible. Publish only a verified improvement. |
+| `"direct"` | Keep the native slopes, intercept and predictions. Skip the correction. Qualification still affects warnings and selection. |
+
+Both policies preserve C, class and applicable sample weights, the penalty
+on the fitted intercept coefficient and the zero-margin tie rule. Rescaling
+the SVM inputs changes the slope penalty relative to the intercept penalty.
+Changing C alone generally cannot undo this. Use consistent units for
+training and prediction. Repeat [training-only calibration](#selection-objective-and-report-fields)
+in a fresh search when changing units or policy. Corrections can change
+margins and labels even at ordinary scales. Held-out accuracy can decrease.
+See [choosing units for SPA](#choosing-units-for-spa) for two worked options.
+
+One check looks for a direction that would materially reduce the training
+objective. Another checks whether a step in the intercept would change
+a training decision beyond rounding uncertainty. It uses the scale of
+scores on rows with positive loss. When those scores are all close to
+zero, a separate check can detect a sign change from a slope adjustment
+even if the intercept is stationary. The diagnostic tolerance
+uses the smaller of the requested tolerance and 0.01, with roundoff guards.
+LIBLINEAR receives the requested tolerance. Passing the checks cannot
+establish optimality or guarantee the sign of every near-zero margin.
+
+Large correlated features can hide a useful simultaneous change in
+several slopes. When the gradient leaves room for material improvement,
+the checker can try a short LSQR search of at most 12 iterations on the
+rows with positive loss. It accounts for rows that could start incurring
+loss along that direction. When scores nearly collapse and an intercept
+is fitted, it can also check a slope and offset together on up to 16
+columns. It evaluates the actual representable alternatives. These
+bounded searches can miss directions.
+
+When large terms nearly cancel, a weighted error screen can request a
+row-by-row check. For ambiguous rows within the product budget, it sums
+the stored binary values as exact fractions. A material loss of a training
+sign in ordinary arithmetic can make the fit unverifiable even at an
+optimum. Very small positive weights still participate in this check.
+
+For these additional native checks, a decrease must exceed both the
+squared diagnostic tolerance and the square root of float64 machine
+epsilon (about 1.49 × 10⁻⁸), as fractions of the objective at zero
+coefficients. Solver stopping flags alone never establish a decrease.
+
+**Warnings and corrections.** A native convergence warning or exhausted
+iteration cap disqualifies the fit and prevents correction. For eligible
+fits with up to 128 penalized coefficients, recovery solves successive
+least-squares problems by singular value decomposition (SVD). It scales
+the design and penalty rows together.
+
+On eligible wider designs both policies can run a longer matrix-free
+LSQR search when the cheaper checks leave a material decrease possible.
+Each round solves for an increment using the active observations and
+the original penalty. A line search accounts for hinge crossings. A
+failed optional probe alone supplies no evidence of an error. Once a
+decrease is established, `direct` retains the native model and warns.
+The `recover` policy can reuse the search to propose a correction.
+
+Verification in the original units requires a strict objective decrease,
+a smaller scaled gradient residual within tolerance and no remaining
+trigger. Wide corrections also require a conditioning check and a small
+primal-dual gap with rounding allowances. Ill-conditioning, a resource
+limit or failed verification after a trigger leaves the native coefficients
+in place. Unresolved or unverifiable fits carry a `ConvergenceWarning`
+and cannot qualify for selection or refit. An otherwise successful
+standalone evaluation keeps the metrics with status
+`provisional_nonconvergence`. Nonfinite native coefficients fail the fit.
+
+**Work and memory.** Both policies make extra passes over the training
+data. On dense native fits with at most 12 penalized coefficients and
+at most a million training rows times parameters, a small linear system
+can propose nonnegative dual weights. A separate gap check can rule out
+the need for LSQR. Verification bypasses this shortcut.
+
+For `n` positive-weight rows and `p` coefficients including any fitted
+intercept, correction requires `(n + p) * p <= 1,000,000`. Each method
+allows up to 24 rounds and caps its work estimate at 128 million units.
+
+- For `p <= 128`, each SVD step costs `(n + p) * p²` units and consumes
+  one remaining SVM iteration. Only this small correction can convert
+  a sparse design to a dense matrix.
+- For `p > 128`, each longer LSQR round uses at most `2*p + 2` inner
+  iterations. When fewer than `p` observations are active, a new active
+  count initially receives at most `floor(3*p/4)` iterations. If the count
+  persists the next round can use the full allowance. A truncated step
+  cannot qualify the solution. Every inner iteration of this longer search
+  counts against the remaining SVM limit. The short diagnostic probe is
+  separate. The work estimate reserves the initial and final checks and
+  charges setup, active products, vector updates and backtracking.
+  Sparse designs stay sparse. Dense solves can allocate weighted active
+  rows. The regularizer stays implicit. Format conversion and combining
+  duplicate sparse entries can require a copy of the original input before
+  the retained design is known.
+
+Work estimates limit algorithmic effort. Temporary arrays and library
+workspace require additional memory. Actual elapsed time varies.
+Additional checks can be expensive for difficult wide problems even
+under `direct`. If a fit remains unqualified, an explicitly smaller
+`svm_tol`, for example `1e-7`, can help some native solves at the cost
+of more iterations. Recalibrate from scratch and inspect the warnings.
+Tighter tolerance cannot fix all cases of cancellation or lost precision.
+
+**Reading the fit.** Inspect `svm_diagnostics_` on the fitted NMF model
+or its SVM head, or on a comparison pipeline's `named_steps["linear_svm"]`.
+The record describes the fit at training time. Manually editing or refitting
+the exposed head can invalidate it.
+
+| Field | Interpretation |
+| --- | --- |
+| `policy`, `source` | Policy used for this fit and coefficient source (`liblinear` or `refinement`). |
+| `status` | `native` or `recovered` for a passing primal fit, `native_warning` or `unqualified` for a warning, or `dual` for an automatic dual solve without a warning. |
+| `triggers` | Reasons for the warning or correction, retained even after successful recovery. |
+| `native_iterations` | LIBLINEAR iterations, also reported by the head's `n_iter_` and NMF's `classifier_n_iter_`. |
+| `repair` | `None` or a separate record of the method, additional steps and outcome. For `active_set_lsqr`, each entry in `rounds` gives active rows, inner iterations and backtracks. `work` includes the reserved checks. A size refusal can have zero steps. |
+| `auto_shape` | Training rows and features when the comparison head uses `dual="auto"`. |
+| `repair_shape` | For each attempted correction, the retained positive-weight row count and parameter count including the synthetic intercept if fitted. These dimensions determine the size and work limits checked again on checkpoint load and resume. |
+
+### Choosing units for SPA
+
+Fix a unit convention before calibration. Changing all measurements by
+a factor `s > 0` scales the SPA coordinates by the same factor in exact
+arithmetic when the same features and anchors are chosen. Keeping the
+same scores then divides the slopes by `s`. Their squared penalty falls
+by a factor of `s²` while the intercept penalty stays fixed. This explains
+why the raw linear SVM can legitimately change its decision at fixed C.
+
+For example, use one feature, one component, no screening, C = 1, eight
+negative observations at 1 and four positive observations at 3. The
+exact optimum scores a query at 3 as +0.8448. Divide all measurements
+and the query by 16 and the optimal score becomes -0.216. Neither score
+is a tie. A more accurate solve cannot restore the original decision
+without a change in the inputs or the model.
+
+**Known conversion.** Convert to one reference unit before screening,
+fitting and prediction. If the reference unit is metres and the incoming
+measurements are in millimetres, divide them by 1,000. Use the appropriate
+conversion for each source, including a query supplied in different units.
+
+```python
+import numpy as np
+
+from supervised_nmf import NMFClassifier
+from supervised_nmf.evaluation import calibration_search
+
+model = NMFClassifier(solver="spa", n_components=4,
+                      classifier="linear_svm", random_state=42)
+grid = {"screening": ["none", "absolute"],
+        "svm_C": [0.01, 0.1, 1., 10., 100.]}
+X_ref = np.asarray(X_train_mm, dtype=np.float64) / 1000.
+Q_ref = np.asarray(X_query_mm, dtype=np.float64) / 1000.
+fit = calibration_search(model, grid, X_ref, y_train, cv=3, seed=42, threads=1)
+if fit.report["is_fallback"]:
+    raise RuntimeError("Inspect the fold and refit warnings before use.")
+predictions = fit.estimator.predict(Q_ref)
+```
+
+**A scale learned from training data.** If you want a model defined
+relative to the overall size of the training measurements, fit one
+positive divisor inside each fold. This changes the interpretation of C.
+Use this convention consistently for every candidate. For ordinary dense,
+nonnegative floating-point arrays with a representable positive mean,
+the following example learns the mean of all entries before screening.
+Place the class in an importable Python file when saving a fitted pipeline.
+
+```python
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.pipeline import Pipeline
+
+class TrainingMean(TransformerMixin, BaseEstimator):
+    def fit(self, X, y=None):
+        if not np.isfinite(X).all() or (X < 0).any():
+            raise ValueError("Expected finite nonnegative measurements.")
+        self.divisor_ = float(np.mean(X, dtype=np.float64))
+        if not np.isfinite(self.divisor_) or self.divisor_ <= 0:
+            raise ValueError("Expected a positive finite training mean.")
+        self.n_features_in_ = X.shape[1]
+        return self
+
+    def transform(self, X):
+        return np.divide(X, self.divisor_, dtype=np.float64).astype(X.dtype, copy=False)
+
+pipeline = Pipeline([("units", TrainingMean()), ("model", model)])
+params = {"model__" + key: values for key, values in grid.items()}
+fit = calibration_search(pipeline, params, X_train, y_train,
+                         cv=3, seed=42, threads=1)
+if fit.report["is_fallback"]:
+    raise RuntimeError("Inspect the fold and refit warnings before use.")
+predictions = fit.estimator.predict(X_query)
+```
+
+The second example assumes the training and query arrays use the same
+units. The fitted pipeline reuses its stored divisor even for a single
+query. Repeating the workflow with both arrays multiplied by the same
+positive constant cancels that factor in exact arithmetic. Rounding,
+near ties, range loss and feature-specific unit changes can still matter.
+Keep the fitted pipeline and record the input convention with it.
+Use a separate test set to evaluate the chosen model. A better training
+objective alone cannot ensure better predictions.
+
 
 ### Class-label domain
 
@@ -482,6 +737,16 @@ setting. A model saved before the CD/MU input-unit option loads with
 otherwise loads successfully. To adopt training-mean units, set the option
 and fit the model again. For an older model, use the implementation and dependencies that
 created it, or refit from the original training data after upgrading.
+
+An otherwise loadable `NMFClassifier` or package comparison SVM without
+`svm_policy` uses `"direct"` for cloning and subsequent fits. Loading keeps
+the fitted coefficients, predictions, warnings and any recorded policy.
+It adds no retrospective qualification. A policy queued with `set_params`
+applies on the next fit and can differ from `svm_diagnostics_["policy"]`.
+To adopt recovery, set `svm_policy="recover"` on the NMF estimator or
+`linear_svm__svm_policy="recover"` on the baseline pipeline and recalibrate
+C on training data. Reproducing a historical selection requires its original
+implementation because direct mode now checks qualification too.
 
 ### Prediction dtype
 
@@ -1594,7 +1859,9 @@ prediction, including first-use startup, before opting into more workers.
 
 Blocks contain at most `projection_batch_size=256` rows. With
 `projection_workers>1`, queries of at least 512 rows and two full blocks use
-joblib's reusable loky process pool. Smaller queries execute in the caller.
+Joblib's Loky workers. Ordinary projection uses the application's reusable pool.
+Eligible SPA projections during calibration use workers owned by the search.
+Smaller queries execute in the caller.
 For many small in-memory blocks, Joblib can send several blocks to a worker
 in one submission. The solver still processes each block separately and returns
 the coordinates in input row order.
@@ -1943,10 +2210,11 @@ can override the surrounding limit, so `threads` is not a global concurrency
 ceiling. Budget both levels explicitly; see
 [SPA projection execution](#spa-projection-execution).
 
-For a staged training-only workflow, start with the
-[quickstart tuning guide](../README.md#training-only-tuning) and pass
-`refit=False` to `calibration_search`. That mode returns `estimator=None` plus
-the CV report; it does not fit a final model or access final evaluation data.
+The [quickstart tuning guide](../README.md#training-only-tuning) uses
+`calibration_search(..., refit=False)` for independent candidate fits. It
+returns the CV report with `estimator=None`. For a resumable CV ranking across
+several neighbor counts, the [shared KNN example](../examples/shared_knn_tuning.py)
+scores each count on the same fold-specific representation.
 Review numerical qualification and boundary/refinement diagnostics, complete
 the declared training-only search, and freeze settings before final evaluation.
 Constructor defaults and the small grids below are illustrative starting values.
@@ -2672,6 +2940,19 @@ after the conversion scope closes.
 For ordinary SPA projections, calibration can qualify a fold or full-data
 refit while using the requested worker processes. Each eligible numerical
 block returns its own convergence-warning observation with its coordinates.
+During a search, the first eligible process projection starts a private Loky
+pool. Compatible projections can reuse it across folds and refit. An unrelated
+job's previous convergence warning in the application's pool therefore does
+not disqualify these candidates. The search releases its workers when it exits.
+Two simultaneous searches can each allocate their requested workers.
+
+Setup performed only inside an existing application worker, including a local
+solver patch or warning filter, does not carry over to a newly started search
+worker. Startup configuration in the new worker and warnings during the actual
+projection still affect coverage. A direct fit or prediction outside calibration
+continues to use the ordinary projection route. To observe projection in the
+calling process, set `projection_workers=1`.
+
 For ordinary NumPy file mappings, eligible calibration work sends the values
 visible in each projection block to the workers. This also works with NumPy
 integer byte offsets and mappings for which NumPy records no filename, such
@@ -2727,6 +3008,17 @@ handling can call an application callback or logger. The block still runs
 with its requested limits, and the callback keeps its usual warning behavior. A gap
 in any required block takes precedence over clean observations from other
 blocks.
+
+On first use in a worker, the observer checks how `threadpoolctl` finds native
+providers. It recognizes the direct registry lookup used in 3.7.0 and the
+cached lookup used in 3.8.0 from the installed methods and their bindings.
+Changing the reported patch version alone does not exclude a candidate.
+Cached matches can still refer to a provider removed from the registry, so
+the observer checks those matches during discovery. When reusing a controller
+in the same process, it checks the active libraries and thread limiter.
+If the installed definitions are unavailable or the observer cannot verify
+a required method, the block still runs and its coverage remains incomplete.
+Later clean blocks cannot qualify that earlier work.
 
 An otherwise valid scored fold with incomplete or unknown applicable SPA
 coverage retains its individual score and receives the status
@@ -2789,10 +3081,36 @@ For logistic regression, pass `NMFClassifier(classifier="logistic", screening="a
 Each fold fits its own screening, NMF, scaler and classifier. A logistic
 convergence warning disqualifies a candidate just as a factorization warning
 does; raising the logistic cap requires a recorded numerical configuration.
-For linear SVM, use `NMFClassifier(classifier="linear_svm", screening="absolute")` and the grid key
-`svm_C`. Its cap and tolerance qualify the primal solve; they are not substitutes
-for tuning C. SVM warnings are retained and disqualify candidates in the same
-way. Optional KNN SD scaling is fitted separately within each training fold.
+Optional KNN SD scaling is fitted separately within each training fold.
+
+For linear SVM, use `calibration_search` with
+`NMFClassifier(classifier="linear_svm")` and the grid key `svm_C`. Keep
+one [SVM policy](#linear-svm-qualification) across all candidates, folds
+and the final refit. Use separate searches to compare policies. A failed
+or unqualified fold excludes its candidate under either policy. If the
+leading candidate fails to qualify on all training data, calibration tries
+the remaining qualified candidates in rank order. Check `final_fit_attempts`
+and `is_fallback` before using the result.
+
+The report records the effective policy in `identity["svm_policy"]` for
+supported SVM searches. Fold and refit records keep the prediction head's
+`diagnostics["svm_diagnostics"]`. A standard pipeline can also fit an SVM
+inside an earlier `NMFClassifier` transformation. This head must follow the
+same policy and qualify too. Its evidence appears in `svm_prefix_fits`
+under the step's JSON Pointer path. Standalone held-out evaluation reports
+the prediction head. If an enclosing fit fails after fitting a head,
+`rejected_svm_fit` can preserve that evidence without qualifying the attempt.
+Loading and resuming check the recorded policy, warnings and repair evidence,
+including size limits where the saved dimensions establish a contradiction.
+For example, a stock rank-one NMF step followed by an SVM with a fitted
+intercept requires two parameters. The check uses the effective grid rank
+through nested pipelines and passthrough steps. An intervening transform
+of unknown output width prevents this inference.
+New SVM evidence uses version 3. The reader validates the correction
+method against the fitted dimensions and checks work and iteration
+counts against the limits. Earlier reports retain their original width
+restrictions and warning definitions. Start a new checkpoint after
+changing the policy, tolerance or package source.
 
 ### Resuming a calibration search
 
@@ -3348,7 +3666,7 @@ The commands below exercise a paired development comparison:
 ```powershell
 python examples/compare_simulation.py --quick --output runs
 python examples/compare_simulation.py --scenario xor --seeds 1 2 3 --output runs
-python examples/compare_simulation.py --quick --classifier linear_svm --output runs
+python examples/compare_simulation.py --quick --classifier linear_svm --svm-policy recover --output runs
 ```
 
 `--quick` is a correctness smoke test. The ordinary grids are starting points
@@ -3385,32 +3703,53 @@ is `[0.01, 0.1, 1.0, 10.0, 100.0]`; the quick grid is `[1.0]` and is only a
 smoke check. Logistic model names have a `_logistic` suffix; the raw-feature
 model is `raw_logistic`. NMF estimators use the grid key `logistic_C`, while
 the standard sklearn baseline pipelines use `logistic__C`.
+
 `comparison_models(classifier="linear_svm")` provides the same representation
 paths with unscaled primal squared-hinge SVMs and a separate C grid.
-Names use `_linear_svm`, including `raw_linear_svm`. The grid keys are
-`svm_C` for `NMFClassifier` and `linear_svm__C` for baseline pipelines.
-The ordinary and quick C grids match those listed above; `svm_max_iter`,
-`svm_tol` and `svm_class_weight` configure the SVM numerical/risk policy.
-`comparison_models()` retains the original KNN choices.
+Names use `_linear_svm`, including `raw_linear_svm`. The ordinary and quick
+C grids match those listed above. Set C in the grid. Use `svm_max_iter` and
+`svm_tol` to obtain qualified fits and `svm_class_weight` to weight the loss.
 
-The simulation and CelebA comparison CLIs expose this head through
-`--classifier linear_svm`. Both accept `--svm-max-iter` (default `20000`),
-`--svm-tol` (default `1e-5`), and `--svm-class-weight` (`none` or `balanced`,
-default `none`, converted to Python `None`). These options apply only when
-`linear_svm` is selected and supply constructor defaults; a per-model
-`--grid-json` override retains precedence for each candidate. There is no
-separate CLI C flag: use the head-specific grid keys above. No scaler or
-probability conversion is added.
+| Model | C grid key | Policy grid key |
+| --- | --- | --- |
+| `NMFClassifier` | `svm_C` | `svm_policy` |
+| Baseline pipeline | `linear_svm__C` | `linear_svm__svm_policy` |
 
-SVM selections save these three settings alongside the full grid overrides in
-`configuration.json`; changing them rejects an incompatible resume. KNN and
-logistic selections retain their historical configuration fields, including
-when inactive SVM options are supplied. Existing estimator, candidate, data,
-source and runtime fingerprint checks also remain in force. A changed grid
-does not silently reuse previously completed results.
+The [simulation](../examples/compare_simulation.py) and
+[CelebA](../examples/celeba_classification.py) examples both accept
+`--classifier linear_svm` with `--svm-policy recover` (default) or
+`--svm-policy direct`. The other SVM options are `--svm-max-iter` (default
+`20000`), `--svm-tol` (default `1e-5`) and `--svm-class-weight` (`none` or
+`balanced`, default `none`, converted to Python `None`). KNN and logistic
+runs ignore these options and keep their existing configuration fields.
 
-Set `max_iter` and `tol` to numerically qualify
-the intended method; do not select them to exploit unconverged fits.
+A per-model `--grid-json` entry replaces that model's grid. Its parameter
+values take precedence over the constructor defaults supplied on the command
+line. An omitted policy inherits the command-line choice. All branches for
+one model must resolve to a single policy. Different models can use different
+policies. For example, to keep native coefficients on the raw baseline only,
+use `--svm-policy recover` with this grid file.
+
+```json
+{
+  "raw_linear_svm": {
+    "linear_svm__C": [0.01, 0.1, 1.0, 10.0, 100.0],
+    "linear_svm__svm_policy": ["direct"]
+  }
+}
+```
+
+For SVM runs, `configuration.json` saves the command-line `svm_policy`,
+the other SVM settings, `grid_override` and the per-model
+`effective_svm_policy` map. A missing policy or changed configuration
+prevents resume. The estimator, candidate, data, source and runtime
+fingerprint checks also remain in force.
+
+If an NMF grid switches a KNN or logistic comparison to a linear SVM,
+that search also appears in `effective_svm_policy`. Its SVM policy defaults
+to `recover` unless the grid specifies `direct`. The SVM command-line
+defaults apply only with `--classifier linear_svm`. Configurations without
+any SVM search retain their previous fields.
 
 A completed declared grid is evidence for that grid, not proof that tuning is
 finished. Inspect boundary winners and nearby intervals on training CV, record
@@ -3419,6 +3758,10 @@ freeze. The [CelebA study plan](../research/celeba-study.md) describes the four 
 parameters and the attribute-specific evaluation requirements.
 
 ## Explicit grids with shared representations
+
+The [runnable SPA/KNN example](../examples/shared_knn_tuning.py) compares two
+ranks and four neighbor counts with one projection worker per fit. It ranks
+candidates by balanced accuracy on the training folds.
 
 ```python
 from supervised_nmf.study import calibration_knn_grid
@@ -3448,9 +3791,11 @@ candidate. Computational accounting counts the shared fit once. Representation
 random states must be fixed integers. Supported estimators are `NMFClassifier`,
 raw `KNeighborsClassifier`, and standard sklearn pipelines ending in KNN;
 other KNN settings stay fixed within this grid.
-An `NMFClassifier` using logistic regression or linear SVM is not supported by
-this helper; use `calibration_search` instead. For SD KNN, the fitted training-fold
-scaler is reused across K values and applied once to each validation representation.
+Use `calibration_search` for logistic regression or linear SVM, including
+pipelines that fit an SVM in a transformation before the final KNN. The
+shared KNN helper does not enforce SVM policy across pipeline steps.
+For SD KNN, the fitted training-fold scaler is reused across K values and
+applied once to each validation representation.
 `knn_normalization` stays fixed within one shared grid; changing the metric
 requires a separate declared comparison.
 

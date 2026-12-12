@@ -15,6 +15,62 @@ _BLOCK_ROWS = 128
 _MAX_BLOCK_ELEMENTS = 162112 * 4096
 
 
+def recover_overflowed_norm(X, coordinates, components):
+    """Qualify a returned +inf from an otherwise report-only Frobenius norm.
+
+    Recompute from the same factors in solver units. A finite recomputation
+    alone is insufficient evidence that squaring the residual overflowed.
+    """
+    if not all(isinstance(a, np.ndarray) and a.ndim == 2 and a.size
+               and a.dtype in (np.float32, np.float64)
+               and np.isfinite(a).all() and a.min() >= 0
+               for a in (X, coordinates, components)):
+        return None
+    n, p = X.shape
+    rank = coordinates.shape[1]
+    if coordinates.shape[0] != n or components.shape != (rank, p):
+        return None
+    dtype = np.result_type(X, coordinates, components)
+    limit = float(np.finfo(dtype).max)
+    largest = float(X.max())
+    norms = []
+    try:
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            for start in range(0, n, _BLOCK_ROWS):
+                block = slice(start, start + _BLOCK_ROWS)
+                w = coordinates[block]
+                product = w @ components
+                if not np.isfinite(product).all():
+                    return None
+                # Distinguish overflow of the product from overflow of
+                # squared residuals. Widen before multiplying float32 factors.
+                if product.dtype == np.float32:
+                    product = np.matmul(w, components, dtype=np.float64)
+                    if product.max() > np.finfo(np.float32).max:
+                        return None
+                largest = max(largest, float(product.max()))
+                product -= X[block]
+                scale = float(np.max(np.abs(product)))
+                if scale:
+                    product /= scale
+                    norms.append(scale * float(np.linalg.norm(product)))
+    except FloatingPointError:
+        return None
+    norm = math.hypot(*norms)
+    if not math.sqrt(limit) < norm <= limit:
+        return None
+    # Nonnegative operands bound dot-product roundoff by the product's
+    # magnitude. Include the scaled sum of squares and final hypot rounding.
+    # Reject ambiguity at either end, including a norm rounded down to max.
+    eps = np.finfo(np.float64).eps
+    uncertainty = (rank + 2) * eps * math.sqrt(X.size) * (largest / norm)
+    uncertainty += (min(n, _BLOCK_ROWS) * p + 8) * eps
+    margin = min(norm - math.sqrt(limit), limit - norm)
+    if uncertainty > math.sqrt(eps) or margin <= uncertainty * norm:
+        return None
+    return norm
+
+
 def _use_blocks(X, coordinates, components, *, extended=False):
     # Keep small, high-rank, strided and multithreaded workloads on their
     # existing GEMM path. No copy is made merely to enter this acceleration.

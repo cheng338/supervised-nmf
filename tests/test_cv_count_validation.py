@@ -136,12 +136,23 @@ def test_invalid_count_class_support_and_split_length_are_distinct(api, data, tm
 
 
 @pytest.mark.parametrize("api", APIS)
-def test_omitted_count_rejects_too_few_splits_and_incomplete_partitions(api, data, tmp_path):
+@pytest.mark.parametrize("container", [list, tuple, iter])
+@pytest.mark.parametrize("length", [0, 1])
+def test_too_few_supplied_splits_identify_the_argument(api, container, length, data, tmp_path):
+    X, y = data
+    pairs = list(StratifiedKFold(2).split(X, y))[:length]
+    destination = tmp_path / "search"
+    with pytest.raises(ValueError, match=r"^folds must contain at least two splits\.$"):
+        run_folds(api, X, y, destination, folds=container(pairs))
+    with pytest.raises(ValueError, match=r"^Explicit folds must contain exactly cv splits\.$"):
+        run_folds(api, X, y, destination, cv=2, folds=container(pairs))
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("api", APIS)
+def test_omitted_count_rejects_incomplete_partitions(api, data, tmp_path):
     X, y = data
     pairs = list(StratifiedKFold(3).split(X, y))
-    for length in (0, 1):
-        with pytest.raises(ValueError, match=r">= 2|at least (two|2)"):
-            run_folds(api, X, y, tmp_path / "search", folds=iter(pairs[:length]))
     with pytest.raises(ValueError, match="Validation folds must partition the rows exactly once"):
         run_folds(api, X, y, tmp_path / "search", folds=pairs[:2])
 

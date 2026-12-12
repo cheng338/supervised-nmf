@@ -131,10 +131,59 @@ def test_joint_descent_behind_large_columns(monkeypatch, layout, hidden):
     slack = np.maximum(0., 1.-(2*y-1)*recovered.decision_function(X))
     theta = np.r_[recovered.coef_[0], recovered.intercept_]
     assert .5*(theta @ theta) + slack @ slack < .5*(witness @ witness)
+    # The rational solution of (I + 4 D.T D) theta = 4 D.T y for the
+    # three distinct augmented rows D has all six hinges active.
     if hidden == "pair":
-        # Independently solved on the stored integer design with rational arithmetic.
         exact = [0.9701493731343354, 0.9701491343283652, -0.9402985074627009]
-        np.testing.assert_allclose(recovered.decision_function(X), exact*2, atol=4.e-9, rtol=0.)
+    else:
+        exact = [0.9562043871809908, 0.9562043871809909, -0.9124087451649016]
+    np.testing.assert_allclose(recovered.decision_function(X), exact*2, atol=4.e-9, rtol=0.)
+
+
+@pytest.mark.parametrize("layout", [np.asarray, sparse.csr_matrix])
+@pytest.mark.parametrize("case", ["correctable", "one_step", "persistent", "rank_loss"])
+def test_cancelling_svm_columns_require_a_verified_increment(monkeypatch, layout, case):
+    X = layout(np.tile([[5000000., 2000000., 7000002.], [3000000., 6000000., 9000002.],
+                        [4000000., 4000000., 7999998.]], (2, 1)))
+    y = np.tile([1, 1, 0], 2)
+    head = LinearSVC(dual=False, tol=1.e-5).fit(X, y)
+    initial = np.array([1./18.e6, 1./36.e6, 0.])
+    head.coef_[0], head.intercept_[0] = initial, 0.
+    native = int(head.n_iter_)
+    head.max_iter = native + (1 if case == "one_step" else 2)
+    solve = quality.lstsq
+    rhs = []
+
+    def perturbed(B, b, **kwargs):
+        rhs.append(b.copy())
+        z, residual, rank, singular = solve(B, b, **kwargs)
+        if len(rhs) == 1 or case == "persistent":
+            # Change the scaled solution without changing hinge membership.
+            z[0] += 3.e-8
+        elif case == "rank_loss":
+            rank -= 1
+        return z, residual, rank, singular
+
+    monkeypatch.setattr(quality, "lstsq", perturbed)
+    if case == "correctable":
+        quality.check_svm(head, X, y, policy="recover")
+        assert head.svm_diagnostics_["status"] == "recovered"
+        np.testing.assert_array_equal(head.predict(X), y)
+        expected = [0.9562043871809908, 0.9562043871809909, -0.9124087451649016]
+        np.testing.assert_allclose(head.decision_function(X), expected*2, atol=4.e-9, rtol=0.)
+    else:
+        with pytest.warns(ConvergenceWarning, match="descent"):
+            quality.check_svm(head, X, y, policy="recover")
+        assert head.svm_diagnostics_["status"] == "unqualified"
+        np.testing.assert_array_equal(head.coef_[0], initial)
+        assert head.intercept_[0] == 0.
+    repair = head.svm_diagnostics_["repair"]
+    assert int(head.n_iter_) == native
+    assert repair["steps"] == len(rhs) == (1 if case == "one_step" else 2)
+    assert repair["outcome"] == {"correctable": "verified", "rank_loss": "ill_conditioned"}.get(case, "unverified")
+    assert not rhs[0][-4:].any()
+    if len(rhs) == 2:
+        assert np.any(rhs[1][-4:])  # The increment retains the original penalty.
 
 
 def _correlated_stop():

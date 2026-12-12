@@ -424,7 +424,10 @@ coefficients. Solver stopping flags alone never establish a decrease.
 iteration cap disqualifies the fit and prevents correction. For eligible
 fits with up to 128 penalized coefficients, recovery solves successive
 least-squares problems by singular value decomposition (SVD). It scales
-the design and penalty rows together.
+the design and penalty rows together. When large terms cancel, the first
+solution can put every observation on the correct side of the hinge and
+still miss the residual limit. If the budget permits, the solver can use
+another step to correct the residual while retaining the original penalty.
 
 On eligible wider designs both policies can run a longer matrix-free
 LSQR search when the cheaper checks leave a material decrease possible.

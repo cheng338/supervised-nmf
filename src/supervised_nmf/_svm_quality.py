@@ -16,6 +16,7 @@ from ._svm_wide import (_MAX_COLUMNS, _MAX_ELEMENTS, _MAX_STEPS, _MAX_WORK,
                         new_trial, stable_wide, wide_eligible, wide_proposal)
 
 _EPS = np.finfo(np.float64).eps
+_RESIDUAL_LIMIT = 1.e-9
 
 
 def qualification_warning(issues, *, legacy=False):
@@ -490,6 +491,25 @@ def repair_budget(n, p):
     return min(_MAX_STEPS, _MAX_WORK//(size*p))
 
 
+def _refinement_scores(X, y, alpha, f, bias, target):
+    """Return raw scores if the first solve still misses the residual limit."""
+    w = target[:X.shape[1]]
+    intercept = bias*target[-1] if bias else 0.
+    linear = np.asarray(X @ w).ravel()
+    rms = _column_rms(X, alpha)
+    scores = _checked_scores(X, w, intercept, linear, rms, alpha, True)
+    signed = alpha*y*np.maximum(0., 1. - y*scores)
+    grad = (f*w)*f - np.asarray(X.T @ signed).ravel()
+    if np.any(np.abs(grad)/np.hypot(f, rms) > _RESIDUAL_LIMIT):
+        return scores
+    if bias:
+        denom = np.hypot(f, bias)
+        g = (f*target[-1])*(f/denom) - (bias/denom)*signed.sum()
+        if abs(g) > _RESIDUAL_LIMIT:
+            return scores
+    return None
+
+
 def _refine(X, y, alpha, f, bias, initial, remaining, report):
     """Solve low-dimensional active quadratics in equilibrated coordinates.
 
@@ -508,9 +528,11 @@ def _refine(X, y, alpha, f, bias, initial, remaining, report):
         D = np.column_stack((D, np.full(n, bias)))
     root = np.sqrt(alpha)
     current = initial
+    residual_scores = None
     for step in range(1, budget+1):
         report["steps"] = step
-        scores = D @ current
+        scores = D @ current if residual_scores is None else residual_scores
+        residual_scores = None
         # Include equality when a short step lands on an entering
         # hinge. Its squared loss and first derivative are both zero.
         active = (y*scores <= 1.) & (alpha > 0.)
@@ -539,6 +561,14 @@ def _refine(X, y, alpha, f, bias, initial, remaining, report):
         # The squared hinge and its derivative both vanish at equality.
         # Either quadratic is valid there. Never extend this to a band.
         if np.all((margin_at_target == 1.) | (active == ((margin_at_target < 1.) & (alpha > 0.)))):
+            # Large opposing terms can cancel even when every hinge is
+            # correct. The scaled columns have unit norm, so ||z||_1
+            # bounds the size of their contributions before cancellation.
+            if step == 1 and budget > 1 and (p+8)*_EPS*np.abs(z).sum() > _RESIDUAL_LIMIT:
+                residual_scores = _refinement_scores(X, y, alpha, f, bias, target)
+                if residual_scores is not None:
+                    current = target
+                    continue
             return target
         # The current active-set solution need not minimize across regions.
         direction = target - current
@@ -573,7 +603,7 @@ def _refine(X, y, alpha, f, bias, initial, remaining, report):
 
 def _verified(X, y, alpha, f, bias, original, candidate, tol, old_rho, old_scores, triggers):
     """Verify stationarity, raw margins and actual improvement before publication."""
-    limit = min(1.e-9, max(tol, 256*_EPS))
+    limit = min(_RESIDUAL_LIMIT, max(tol, 256*_EPS))
     # A smaller residual alone can leave a resolved sign error at tiny
     # scores. Require substantial contraction and near-roundoff stationarity.
     if "sensitivity" in triggers:

@@ -76,28 +76,88 @@ def test_extended_metadata_resume_preserves_structural_candidates_and_scoring(tm
 
 
 def test_spa_fit_transform_projects_once_and_uses_released_batched_cross_reuse():
-    rng = np.random.default_rng(419)
+    for seed in (419, 4):
+        _check_spa_cross_reuse(seed)
+
+
+def _check_spa_cross_reuse(seed):
+    rng = np.random.default_rng(seed)
     coordinates = rng.uniform(.1, 1, (64, 3))
     basis = np.column_stack([np.eye(3), rng.uniform(.1, 1, (3, 37))])
     X, y = coordinates @ basis, np.arange(64) % 2
     model = NMFClassifier(screening="none", n_components=3, n_neighbors=3,
                           projection_solver="batched", random_state=7, max_iter=1000)
     original_transform, original_qualification = FeatureSPA.transform, _nnls._qualified_rows
-    projected, qualification_crosses = [], []
+    original_batch, original_stability = _nnls._batched_block, _nnls._stable_batch_rows
+    projected, batches = [], []
+    pending = retry = None
 
     def transform(estimator, values):
         projected.append(len(values))
         return original_transform(estimator, values)
 
+    def batch(design, targets, *args, **kwargs):
+        nonlocal pending
+        assert pending is None and retry is None
+        candidate, converged, cross = original_batch(design, targets, *args, **kwargs)
+        pending = design, targets, candidate, converged, cross, cross.tobytes(), kwargs["matmul"]
+        return candidate, converged, cross
+
     def qualify(design, targets, coefficients, **kwargs):
-        qualification_crosses.append(kwargs.get("cross_scale"))
+        nonlocal pending, retry
+        if pending is not None:
+            a, b, z, converged, cross, saved, product = pending
+            assert design is a and targets is b and coefficients is z
+            assert kwargs["matmul"] is product
+            assert kwargs["cross_scale"] is cross and cross.tobytes() == saved
+            checked = original_qualification(design, targets, coefficients, **kwargs)
+            batches.append((a, b, product, converged & checked))
+            pending = None
+            return checked
+
+        if "basis_previous" in kwargs:
+            # A changed anchor identity is qualified after the complete
+            # basis solve, independently of the primary cross products.
+            assert retry is None and len(batches) == 1 and not projected
+            a, _, product, _ = batches[0]
+            assert design is a and kwargs["matmul"] is product
+            assert kwargs.get("cross_scale") is None
+            previous = kwargs["basis_previous"]
+            assert previous.shape == coefficients.shape
+            assert (previous != coefficients).any(axis=0).all()
+            axes = coefficients.argmax(axis=0)
+            np.testing.assert_array_equal(coefficients, np.eye(design.shape[1])[:, axes])
+            np.testing.assert_array_equal(targets, design[:, axes])
+            checked = original_qualification(design, targets, coefficients, **kwargs)
+            assert checked.all()
+            return checked
+
+        # A retry uses a compact target matrix, which can have a
+        # different width and native reduction order.
+        assert retry is not None and kwargs.get("cross_scale") is None
+        a, b, product, _ = batches[-1]
+        assert design is a and kwargs["matmul"] is product
+        np.testing.assert_array_equal(targets, b[:, retry])
+        retry = None
         return original_qualification(design, targets, coefficients, **kwargs)
 
+    def stability(*args):
+        nonlocal retry
+        stable, independent = original_stability(*args)
+        if stable is not True:
+            additional = batches[-1][3] & ~stable
+            if additional.any():
+                retry = additional
+        return stable, independent
+
     with (patch.object(FeatureSPA, "transform", transform),
+          patch.object(_nnls, "_batched_block", batch),
+          patch.object(_nnls, "_stable_batch_rows", stability),
           patch.object(_nnls, "_qualified_rows", qualify)):
         actual = model.fit_transform(X, y)
     assert projected == [len(X)]
-    assert qualification_crosses and all(value is not None for value in qualification_crosses)
+    assert pending is None and retry is None
+    assert [b.shape for _, b, _, _ in batches] == [X.shape, X.T.shape]
     expected = np.vstack([nnls(model.selected_components_.T, row, maxiter=1000)[0] for row in X])
     np.testing.assert_allclose(actual, expected, rtol=2e-10, atol=2e-10)
     np.testing.assert_array_equal(actual, model.training_coordinates_)

@@ -3,6 +3,8 @@
 import numpy as np
 from scipy import sparse
 
+from ._svm_tall import admit_centered
+
 
 _EPS = np.finfo(float).eps
 _TINY = np.finfo(float).tiny
@@ -106,13 +108,14 @@ def _current_gain_bound(X, alpha, bias, params):
     return 2.*(1.+8.*(n+p+16)*_EPS)*(rms+uncertainty) + np.sqrt(_TINY)
 
 
-def centered_descent(X, y, alpha, f, bias, params, threshold):
+def centered_descent(X, y, alpha, f, bias, params, threshold, *, tall=None):
     """Return a witnessed lower bound on sqrt((F(current)-F(trial))/F(0)).
 
     Only used at collapsed scores with a fitted intercept. As in the main
     diagnostic, rows have positive normalized weights and labels ±1.
     The size gate precedes sparse conversion and column reductions. Both
     screening and the combined row visits of all rays are O(n*p).
+    Return None if a required verification cannot fit the work budget.
     """
     n, p = X.shape
     if not bias or n < 2 or n*(p+1) > _MAX_ELEMENTS:
@@ -121,6 +124,8 @@ def centered_descent(X, y, alpha, f, bias, params, threshold):
         return 0.
     if np.any(alpha < _TINY):
         return 0.
+    if tall is not None and not admit_centered(tall, n, p+1):
+        return None
     # A range failure on an optional proposal supplies no evidence.
     with np.errstate(all="ignore"):
         current = None

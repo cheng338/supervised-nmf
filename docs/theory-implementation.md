@@ -210,6 +210,11 @@ does not prove that projected coordinates carry no signal: the fitted basis
 uses all retained columns. In correlated settings, features outside the
 designated generating support can be useful for conditional prediction.
 
+The same rank can therefore yield different representations in the training
+folds and the full refit. The [worked SPA refit check](spa-refit.md) shows
+how to compare their screening widths, inspect the final anchors and detect a
+loss of training accuracy before using reserved data.
+
 The present implementation and defaults are unchanged. A different anchor rule
 would require separate methodological and empirical justification. Multiplying
 a column by a positive screening weight before L1 normalization cancels exactly:
@@ -298,10 +303,16 @@ account for its approximation.
 ## Mapping the final results to current package policies
 
 The current SPA classifier and standalone `FeatureSPA.fit_transform` use a
-common fixed-basis NNLS policy for training and new observations. Uniform
-Euclidean KNN, unscaled coordinates and native binary voting are defaults.
-Recoding `classes_[1]` as 1, native uniform voting gives the theorem's strict
-`q > 0.5` rule, with a tied vote assigned to `classes_[0]`. After fixing the
+common fixed-basis NNLS policy for training and new observations. The
+classifier defaults to uniform Euclidean KNN on unscaled coordinates.
+Omitting `knn_policy` keeps stock voting with a migration warning.
+Select `"stock"` explicitly to keep that rule or `"checked"` to verify
+Euclidean neighborhoods and votes. The explicit `"auto"` option uses
+checked voting for KNN and leaves logistic regression and linear SVM unchanged.
+
+Recoding `classes_[1]` as 1, uniform voting on a given neighborhood uses
+the theorem's strict `q > 0.5` rule, with a tied vote assigned to
+`classes_[0]`. After fixing the
 feature set/settings, basis fitting and the optional KNN scaler use selected
 feature values; labels enter the KNN votes. These choices align with the
 structural form of Theorem 7.4.4. The population, selection-complexity, local-bias
@@ -309,9 +320,9 @@ and numerical conditions still need to be established in a particular use.
 
 | Package option | Scope of the final theory |
 | --- | --- |
-| Uniform KNN, common coefficient map, native binary decision | Matches the classifier form in Theorem 7.4.4 after binary recoding, subject to its other assumptions. |
+| Uniform KNN, common coefficient map, strict majority decision | Matches the classifier form in Theorem 7.4.4 after binary recoding, subject to its other assumptions. |
 | Positive diagonal KNN coordinate scaling learned from selected training features | Allowed by the general reused-sample framework; Corollary 7.4.1 includes the inverse scale in its neighbor-distance term. |
-| Distance-weighted or callable KNN weights | Supported software options, but the displayed equal-vote bound is not a weighted-vote theorem. An extension needs its own concentration/local-bias analysis. |
+| Distance-weighted or callable KNN weights | Only stock KNN accepts callable weights. Either weighting extension needs its own concentration and local-bias analysis. |
 | A changed decision threshold | Supported software option; the stated theorem uses 0.5 and does not supply the same bound verbatim for another decision rule. |
 | CD/MU with automatic training-coordinate policy | Retains joint-fit training coefficients. `training_coordinates="transform"` requests the common fixed-basis policy for training and prediction; the numerical qualification above still applies. |
 | Logistic regression or linear SVM | Separate classifier extensions. The general risk decomposition can retain an appropriate classifier-error term, but their estimation/approximation guarantees do not follow from the uniform-KNN result. |
@@ -331,6 +342,289 @@ explicit option. Theorem 7.4.4 allows arbitrary training-based selection, so
 choosing settings by balanced accuracy does not by itself violate that
 selection condition. Its conclusion remains about ordinary 0–1/Bayes risk,
 not balanced accuracy, AUC or average precision.
+
+### Numerical neighborhood selection
+
+Stock KNN, whether implicit or explicit, uses a 256-fold scale check for
+extreme queries. For in-range queries, cancellation in a squared-distance
+calculation can still reverse a unanimous vote even when the exact distance
+gap at the cutoff is positive. The checked option addresses this numerical
+error.
+
+For [checked KNN](api.md#checked-knn), let \(z_i\) and \(z\) be the training
+and query coordinates as represented after any fitted SD scaling. On success,
+the neighborhood consists of the first \(k\) pairs in lexicographic order of
+\((\sum_j (z_{ij}-z_j)^2, i)\), with \(i\) the training row position.
+This tie rule is label independent when the row order is label independent.
+For some large batches the portable classifier first estimates squared
+distances from norms and inner products. Cancellation can give a finite
+negative estimate even for distinct points. Such an estimate can help
+establish membership because the error bound is absolute. It never
+establishes an exact match or supplies an inverse weight. The classifier
+checks hits and computes weights from the coordinates. Nonfinite estimates
+require direct refinement. The estimates alone establish membership only
+when the gap between the last included and first excluded distances exceeds a
+bound on their combined absolute error, including underflow. The bound
+uses the query norm and the largest training norm. Within one vote,
+several query blocks can share the training norms and a private
+transposed copy of the training coordinates. The same error bound
+applies to either reduction order.
+
+For a single tile of 16–64 queries with 8–32 coordinates, at least 4,096
+training rows and at most eight neighbors, the classifier can first
+compare binary32 estimates of \(\|z_i\|^2-2 z_i^T z\). Omitting the query
+norm shifts all scores equally. Write \(C\) for the binary64 sum of the
+query squared norm and the largest training squared norm. This step
+requires \(2^{-38}<C<2^{100}\) for each query. The classifier can bypass
+this step when sampled training rows show little spread or many similar
+norms. For queries near the origin, the classifier checks all training
+norms for a cluster near the minimum that could require a second pass.
+If every query is identical, one vote can serve the whole tile. When
+most sampled norms are nearly equal, the first half of the
+coordinates can help distinguish separated points on a sphere from
+repeated sites. Sampling never excludes a row.
+
+The sum of absolute terms is bounded by twice the sum of the two
+squared norms. Allowing for conversion, products and reduction, each
+term incurs at most \(d+4\) binary32 roundings for dimension \(d\).
+The test requires a strict gap larger than
+\(4(d+5)2^{-23}C+2^{-64}\), covering errors at both endpoints,
+binary64 norm rounding and underflow. Otherwise the search retains
+all rows within that bound of the estimated cutoff, rounding the upper
+limit outward. Direct binary64 differences can certify a smaller set.
+If all possible competitors at a tied cutoff have identical coordinates
+and the same computed distance, a stable sort keeps the earliest copies.
+The comparison includes every row within the direct error bound, even
+if its computed distance differs slightly. For a pool of identical rows
+or one whose first \(k\) rows match the query, the first \(k\) rows win.
+In unresolved cases the search retains the possible ties in training
+order for further refinement or repeats the full search at higher
+precision. Only the stored coordinates enter the final vote.
+
+An exact duplicate after the first \(k\) copies of a training point
+cannot be selected. At least \(k\) earlier rows tie it for every query.
+The classifier can remove such copies while keeping the surviving rows
+and labels in their original order. This preserves the selected neighbors
+even if the first excluded distance changes.
+
+In two dimensions the classifier can bound distances to rectangular cells.
+The smallest upper bound for a full cell covers all its members. If a
+neighborhood needs more than one 32-row cell, the second smallest upper
+bound covers two disjoint full cells, enough for up to 64 neighbors.
+A short final cell contributes candidates but cannot supply those bounds.
+Only a strict gap after accounting for rounding permits excluding a cell.
+
+All rows remaining in a scan participate in finding the cutoff. For a large table, the
+classifier can group the computed distances and retain the \(k+1\)
+groups with the smallest minima, together with any ungrouped rows.
+Every omitted distance has at least \(k+1\) retained distances no larger
+than itself. This preserves both computed cutoff values, including
+multiplicities. Tied candidates remain eligible in training order.
+The classifier computes direct coordinate differences for
+uncertain queries and for the selected distances used to bound a weighted
+vote. With inverse weights, coordinate equality can settle the vote using
+the first \(k\) exact hits or all exact hits if there are fewer. Uniform
+weights require all \(k\) neighbors. When uncertain membership still matters
+to the vote, the classifier compares the remaining eligible rows using
+exact integer squared distances. Clearing a common
+power-of-two denominator preserves the ranking and
+multiplies all nonzero inverse distances by a common factor.
+
+For larger four-coordinate tables, the classifier can add the four
+squared differences one coordinate at a time. The order can change the
+last bits of an estimate. The same error bound covers all three additions,
+so an uncertain cutoff still requires refinement. Once membership is
+certified, a weighted query whose selected neighbors all have the same
+label has probability one for that class. This also holds when only
+exact hits vote. The classifier can skip the weight calculation for
+these queries while evaluating the remaining votes individually.
+
+For each uncertain query, the computed kth direct distance supplies at
+least \(k\) witnesses. A training row can be excluded if its lower bound
+strictly exceeds the upper bound for those witnesses. Rows at the cutoff
+stay eligible. Queries can share a pool containing the union of their
+eligible rows. When all coordinates in a pool fit a common exact integer
+grid and the squared sums fit signed 64-bit integers, the classifier can
+merge consecutive blocks in training order. A discarded row already has
+at least \(k\) predecessors. If any block fails the grid check, the
+classifier discards the entire provisional selection. A failed whole-table
+attempt can still use a compact grid for a smaller pool.
+
+In short two-coordinate searches, consecutive identical training rows
+can be reduced before evaluating distances. A sample schedules this
+check. The cumulative count of coordinate changes must agree at two
+rows \(k\) positions apart to discard the later row. This proves that
+the entire run between them is constant. The first \(k\) copies have
+priority over every later copy, even if labels differ.
+If the run check leaves the table intact, a sample of short blocks
+can identify frequent locations even when their copies are scattered.
+For each such location the voter compares both coordinates across the
+table and keeps at least the first \(k\) occurrences if that many exist.
+A missed location only affects how much work the voter can save.
+
+If one coordinate is constant on the remaining rows, only the other
+coordinate affects their order. Outside its range the coordinate itself
+orders the rows, in reverse above the maximum. This selection is reusable
+within the vote for the same eligible rows on the same side of the range.
+Inside the range, rounding absolute differences is monotone. A strict
+comparison with the kth rounded difference keeps all possible ties.
+If many rows remain, their order on each side is monotone in the
+coordinate itself. Each side need only supply the closest \(k\) rows
+including cutoff ties. At any one location, the first \(k\) copies
+suffice. The final comparison between sides uses exact distances.
+Both coordinates still enter the final weights.
+
+A common exact multiplication by
+\(2^{600}\) can prevent squared underflow when all magnitudes are below
+\(2^{-100}\). The smallest possible nonzero difference then has magnitude
+at least \(2^{-474}\), and the sum of two squares is below \(2^{1003}\).
+This scaling leaves order, ties and normalized inverse weights unchanged.
+
+When a squared estimate overflows or the cutoff is near underflow, the
+short search can first compare maximum absolute coordinate differences.
+Let \(h\) be the kth such computed maximum and \(u=2^{-53}\). At least
+\(k\) true Euclidean distances are at most \(\sqrt{2}h/(1-u)\). A
+computed maximum strictly above the rounded value of \(1.5h\) exceeds
+the exact \(1.5h\), so the corresponding distance exceeds
+\(1.5h/(1+u)\). Subnormal differences are exact. An overflowing difference
+also exceeds the witness bound when the threshold is finite. An infinite
+threshold excludes nothing.
+
+If many rows remain, a power of two can bring a positive finite \(h\)
+into \([1/2,1)\). With a finite threshold, the remaining scaled
+differences have magnitude below two. For a distant query or an infinite
+threshold, the alternative comparison uses
+\((\lVert x\rVert^2-2x\cdot z)/(XQ)\), where \(x\) is a training row,
+\(z\) is the query, and the powers of two \(X\leq Q\) bound coordinate
+magnitudes in the training table and in both arrays respectively.
+Removing the common query norm preserves order. The calculation uses
+\(x/X\), \(z/Q\) and the ratio \(X/Q\), so the comparison lies in
+\([-4,6]\) even when the original distances would overflow.
+
+In both comparisons, each scaled component has absolute error at most
+\(2u\) plus the smallest positive normal value. Rounding two products
+and their sum, and in the centered case combining the two sums, leaves
+absolute error below \(32\) binary64 epsilons per comparison. The search
+requires a strict gap of more than \(128\) epsilons above the computed
+kth value to cover both errors and threshold rounding. These comparisons
+only exclude rows. Exact ranking still uses the retained coordinates in
+training order.
+
+The centered comparison also applies to finite squared distances when
+a query is large relative to the remaining training rows. The search
+can recompute the scale after strict exclusions and omit any cross term
+that is constant on the whole remaining set. An eligible set still
+contains every possible neighbor at or below the cutoff.
+
+For a broad tie with nearly equal query magnitudes, the centered dot
+products can themselves lose precision. Write the scaled coordinates
+as \(x,y\) and the scaled query as \(v,w\), reversing the signs of both
+\(y\) and \(w\) if needed so \(v,w\) have the same sign. At least one
+query magnitude is at least \(1/2\) and the magnitudes differ by less
+than \(2^{-20}\), so \(v-w\) is exact. TwoSum splits \(x+y\) exactly into
+a rounded sum \(H\) and its rounding error \(L\). With subscript zero
+denoting the first retained row, the search can compare
+\[
+\frac{(X/Q)(x^2+y^2)-2\big(\rho w+x(v-w)\big)}{R},
+\qquad \rho=(x+y)-(H_0+L_0).
+\]
+This adds a common offset and divides by a positive power of two.
+If the coordinate scaling is exact, the query components agree and
+both parts of every sum agree, the dot product is constant. Comparing
+only the scaled squared norms then suffices for pruning.
+
+The calculation splits the gap \(d=H-H_0\) in half and evaluates
+\((d/2+L)+(d/2-L_0)\). For distinct rounded sums, nearest rounding
+places the exact sums on opposite sides of their midpoint, possibly
+with one on it. The two terms thus have the same sign or are zero.
+For equal rounded sums, only the low parts need subtraction.
+If subtraction of the high parts is inexact, Sterbenz's lemma implies
+\(|H|+|H_0|\leq3|d|\), so \(|\rho|\geq(1-3u/(1-u))|d|\).
+With \(\eta=2^{-1074}\), the rounded half gap differs from \(d/2\)
+by at most \(u|\rho|+\eta/2\). Rounding the two inner sums and their
+addition then leaves absolute error below \(5u|\rho|+2\eta\).
+
+The scale \(R\) bounds the computed residual magnitudes, \(|v-w|\)
+and \(X/Q\) and is at least \(2^{-899}\). Even after rescaling,
+underflow in coordinate normalization contributes less than
+\(2^{-174}\) per coordinate. The normalized residual error stays
+below \(7u\). The two squared terms and their sum contribute less
+than \(6u\) of error, the doubled cross term less than \(26u\) and
+the final subtraction less than \(8u\). This stays within the same
+\(32\)-epsilon error bound per score. The \(128\)-epsilon guard
+therefore applies. These transformations are for membership only.
+The final inverse weights use the original distances or distances
+multiplied by a common positive factor.
+
+Some pools that fail the compact check admit a wider common grid.
+Every scaled coordinate must be an exact integer of magnitude below
+\(2^{62}\), so differences fit signed 64-bit integers. The classifier
+splits their magnitudes into smaller integers before multiplication
+and combines the partial sums using arbitrary precision. It checks the
+entire pool before using this grid. A fractional coordinate or a nonzero
+coordinate lost to underflow disqualifies the grid. Unrestricted integer
+arithmetic remains available for all other unresolved neighborhoods.
+
+In two dimensions, a closed rectangle containing at least \(k\) rows
+provides an upper bound through its farthest corner. A different rectangle
+can be discarded only if the distance to its nearest point exceeds that
+bound after accounting for rounding on both sides. Rows that could tie
+remain eligible in their original order. A dense query can use the full
+scan while other queries in the same block use rectangles. Within that
+block, bit-identical queries can share a result for the current vote.
+For an index with 65,537–131,072 rows, a probe with an overflowing
+upper bound retains all cells for the scan. Other probes keep their
+own bounds. The scan can apply the short search's extreme-distance and
+constant-coordinate tests to the retained rows. Full scans in one vote
+share duplicate removal at the same neighborhood size. Exact common
+power-of-two scaling preserves the retained row positions. Each block
+uses those positions with its own scaled or original coordinates.
+Candidate pools can share an exact search even when disjoint because
+their union only restores rows in original training order.
+Across blocks in the same vote, the scan can reuse completed answers
+for the same probe bytes before any internal rescaling. It retains up
+to 64 entries in insertion order. The remaining probes stay in their
+original distance tiles so that reuse cannot shift unrelated queries
+into the same tile. When reuse shortens a tile of at least four probes,
+an arbitrary-precision integer batch can process a smaller group.
+Its work budget still counts at least four probes, allowing at most
+8,192 candidate rows. Compact integer grids have separate limits.
+
+Within a tile, even one reused answer can change which pools would
+be combined. The indexed scan keeps the groups separate if combining
+them would exceed the integer batch limits and any affected group
+fits those limits alone. When the union covers the entire table, the
+check also counts probes that still require every row. Even within
+budget, the scan avoids a union that would at least double the work
+on restricted pools when all affected groups fit individually
+and the tile has no singleton group. A smaller group can still benefit
+from joining a batch that fits.
+
+For a single unresolved probe, the scan tries the wider compact grid
+when eligible. If needed, it uses an integer batch only when the pool
+averages at least two rows per distinct site. For groups of two or
+three probes, an average below four rows per site favors trying the
+wider grid before the integer batch. The scan counts sites in the
+group's own candidate pool, treating both signs of zero alike. These
+rules schedule the exact calculation. Every retained row keeps its
+multiplicity and its position in the training order.
+
+Uniform counts determine the majority exactly. For some inverse-distance
+votes, rounding scaled coordinates to integers perturbs each coordinate
+difference by at most one unit. The Euclidean distance then changes by
+at most the square root of the coordinate count in those units. Bounds on
+the resulting inverse distances can certify both the winner and the two
+rounded class shares. Exact matches use the original coordinates. Any
+unresolved vote receives further refinement.
+
+For inverse distances a
+strict winner can be established before the class shares are rounded, even
+when both round to one half. A threshold on a rounded share is a separate
+decision rule. Checked KNN guarantees the decision only for the coordinates
+actually supplied to the head. Parallel SPA projection can change those
+coordinates. Projection and scaling errors, including float32 rounding before
+widening, remain. These checks neither establish the common-map assumption
+nor extend the uniform-vote bound to distance weights.
 
 ## What the reference and consistency results require
 

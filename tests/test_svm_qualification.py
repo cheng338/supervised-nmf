@@ -432,7 +432,7 @@ def test_archive_sensitivity_wording_tracks_evidence_version(missed_intercept, t
 
     report = run()
     assert report == load_calibration_report(path) == run()
-    assert report["identity"]["svm_evidence_version"] == 3
+    assert report["identity"]["svm_evidence_version"] == 5
     current = "remaining coefficient error"
     legacy = "remaining intercept error"
     text = json.dumps(report)

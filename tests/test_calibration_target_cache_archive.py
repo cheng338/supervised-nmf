@@ -240,3 +240,10 @@ def test_private_uncached_descriptor_can_acquire_a_target_cache_in_fit(tmp_path,
         assert fold["balanced_accuracy_target_cache"] == "opaque"
         assert fold["balanced_accuracy_confusion_rows"]["rows"] == [[4, 4], [4, 4]]
     _check_read(path, report)
+
+
+@pytest.mark.parametrize("mode", ["control", "opaque", "integer"])
+def test_replay_uses_the_label_cache_observed_at_scoring(tmp_path, mode):
+    path = tmp_path / "changed.json"
+    original = _search(path, mode)
+    assert _search(path, mode) == original

@@ -15,7 +15,10 @@ import sys
 import numpy as np
 from sklearn.model_selection import train_test_split
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from _comparison_cli import add_knn_policy
+from supervised_nmf._knn_policy import migration_operation
 from supervised_nmf.datasets import make_original_simulation
 from supervised_nmf.validation import _validate_threads
 from supervised_nmf.evaluation import (
@@ -34,6 +37,7 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("runs"))
     parser.add_argument("--max-iter", type=int, default=20000, help="NMF/NNLS iteration limit.")
     parser.add_argument("--tol", type=float, default=1e-4, help="CD/MU stopping tolerance.")
+    add_knn_policy(parser)
     parser.add_argument("--logistic-max-iter", type=int, default=1000)
     parser.add_argument("--logistic-tol", type=float, default=1e-4)
     parser.add_argument("--logistic-class-weight", choices=("none", "balanced"), default="none")
@@ -47,6 +51,7 @@ def main():
         _run(args)
 
 
+@migration_operation
 def _run(args):
     class_weight = None if args.logistic_class_weight == "none" else "balanced"
     data = make_original_simulation(n_samples=160 if args.quick else 400,
@@ -58,6 +63,7 @@ def _run(args):
     for classifier in ("knn", "logistic"):
         methods = comparison_models(random_state=args.seed, quick=args.quick,
                                     max_iter=args.max_iter, tol=args.tol, classifier=classifier,
+                                    knn_policy=args.knn_policy,
                                     logistic_max_iter=args.logistic_max_iter,
                                     logistic_tol=args.logistic_tol,
                                     logistic_class_weight=class_weight)
@@ -69,6 +75,7 @@ def _run(args):
         "author": "Chang Cheng", "quick": args.quick, "seed": args.seed,
         "threads": args.threads, "cv": 5, "development_validation_fraction": 0.25,
         "max_iter": args.max_iter, "tol": args.tol,
+        **({"knn_policy": args.knn_policy} if args.knn_policy is not None else {}),
         "logistic_max_iter": args.logistic_max_iter, "logistic_tol": args.logistic_tol,
         "logistic_class_weight": class_weight, "models": list(models),
         "run_kind": "correctness_smoke" if args.quick else "development_pilot",

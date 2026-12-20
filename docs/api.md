@@ -1,7 +1,9 @@
 # API reference
 
-This reference describes version 0.6.8. See the
-[release notes](releases/release-0.6.8.md) for upgrade guidance.
+This reference describes **0.7.0**. Stock KNN remains the default and
+includes a 256-fold extreme-query safeguard. See [checked KNN](#checked-knn)
+for the opt-in voting rule and the [release notes](releases/release-0.7.0.md)
+for the migration warning, refitting and rollback.
 
 Per-observation MU projection was added as an option in 0.4.0. Newly fitted MU
 models select it through `mu_projection="auto"`. Version 0.3.3 introduced optional QR
@@ -81,6 +83,13 @@ because the classifier returns arrays. To label the coordinates from a fitted
 classifier for a pandas query, use
 `pd.DataFrame(model.transform(X), index=X.index, columns=model.get_feature_names_out())`.
 
+For named numeric inputs, calibration recognizes Python and NumPy string
+values for pipeline `"passthrough"`, column transformer `"passthrough"` and
+`"drop"`, and built-in `SimpleImputer` strategies. For example, a grid
+containing `np.array(["passthrough"])` can leave the original names available
+to a following column selector. An active transform that returns an array
+can remove those names.
+
 Calibration and comparison checkpoints include the ordered names when
 present. Resume with the same schema. On a named search, the report's
 `refit_input_container` records how the final estimator was fitted.
@@ -107,9 +116,10 @@ classifier = NMFClassifier(
     percentile=10.0,             # used only by percentile screening
     classifier="knn",            # also "logistic" or "linear_svm"
     n_neighbors=5,
-    weights="uniform",           # equal votes; "distance" or a callable also supported
+    weights="uniform",           # also "distance" or, for stock KNN, a callable
     knn_normalization="none",    # optional "sd", fitted on training coordinates
-    knn_n_jobs=1,                # KNN workers used by the fitted head
+    knn_n_jobs=1,                # required for checked KNN
+    knn_policy=None,             # stock with a FutureWarning for KNN
     logistic_C=1.0,              # inverse L2 regularization strength
     logistic_max_iter=1000,
     logistic_tol=1e-4,
@@ -126,7 +136,7 @@ classifier = NMFClassifier(
     mu_projection="auto",       # MU: "rowwise"; SPA/CD: None; explicit "batch" available
     nmf_input_scaling="training_mean",  # CD/MU default; "raw" for earlier input units
     projection_solver="auto",   # SPA only: "auto", "scipy", "batched", or "qr"
-    projection_workers=1,        # maximum process count for large queries
+    projection_workers=1,        # maximum process count for large SPA projections
     projection_batch_size=256,
     projection_native_threads=1,
     decision_threshold=None,    # probability cutoff: KNN/logistic only
@@ -291,10 +301,50 @@ including decisions under a saved threshold. It can make very close or noisy
 observations more influential; compare it with uniform voting on training-only
 CV together with the coordinate metric and neighbor count. It is not a
 guaranteed accuracy or speed improvement. `weights=None` also means uniform
-voting. A callable may implement a custom distance-to-weight rule: it receives
+voting. For stock KNN, a callable receives
 the distance array and must return weights of the same shape. Custom weighting
 can forgo shared-neighbor acceleration; saving the model also requires a
 serializable callable. These choices affect KNN only and take effect on refit.
+
+Choose `knn_policy` before tuning. The estimator resolves it at fit time.
+
+| `knn_policy` | `classifier="knn"` | Logistic regression or linear SVM |
+| --- | --- | --- |
+| Omitted or `None` (default) | Stock voting with a `FutureWarning` | Unchanged |
+| `"stock"` | Stock voting without the migration warning | Unchanged |
+| `"checked"` | [Checked KNN](#checked-knn) | Rejected because this choice requires KNN |
+| `"auto"` | Checked KNN, including in mixed classifier grids | Unchanged |
+
+Only implicit KNN use triggers the migration warning. The package issues
+it once per public fit or package search, outside fold warning capture.
+An external search such as `GridSearchCV` can call `fit` separately for
+each fold. Python warning filters determine what you see. Inspect
+`knn_policy_` for the fitted decision. On non-KNN heads it reads
+`"stock"` and KNN stays inactive.
+
+The warning points to the first call outside supervised-nmf when Python
+provides the call stack. That can be a wrapper. To catch the warning across
+callers, filter by category and message without restricting the module.
+
+```python
+import warnings
+
+from supervised_nmf import NMFClassifier
+
+with warnings.catch_warnings():
+    warnings.filterwarnings("error", message="^Implicit stock KNN", category=FutureWarning)
+    NMFClassifier().fit(X_train, y_train)
+```
+
+A hidden fit can first reveal implicit KNN inside a callback. In this case
+the package can issue the warning after saving results. Treating it as an
+exception does not undo those writes.
+
+Stock voting retains scikit-learn's automatic algorithm
+selection and the package's [extreme-query safeguard](#saved-decisions).
+Even within the 256-fold scale limit, rounding can change the selected
+neighbors and reverse a unanimous vote. Standalone scikit-learn
+estimators use their own prediction rules.
 
 `classifier="logistic"` uses a pipeline containing `StandardScaler` and
 L2-regularized scikit-learn `LogisticRegression` with the `lbfgs` solver.
@@ -453,14 +503,30 @@ at most a million training rows times parameters, a small linear system
 can propose nonnegative dual weights. A separate gap check can rule out
 the need for LSQR. Verification bypasses this shortcut.
 
-For `n` positive-weight rows and `p` coefficients including any fitted
-intercept, correction requires `(n + p) * p <= 1,000,000`. Each method
-allows up to 24 rounds and caps its work estimate at 128 million units.
+Let `n` count positive-weight rows and `p` count coefficients including any
+fitted intercept. Each method allows up to 24 rounds and caps its work
+estimate at 128 million units. Every SVD step consumes one remaining SVM
+iteration. A rejected correction leaves the native coefficients in place.
 
-- For `p <= 128`, each SVD step costs `(n + p) * p²` units and consumes
-  one remaining SVM iteration. Only this small correction can convert
-  a sparse design to a dense matrix.
-- For `p > 128`, each longer LSQR round uses at most `2*p + 2` inner
+- For `p <= 128` and `(n + p) * p <= 1,000,000`, each SVD step costs
+  `(n + p) * p²` units. The solver can convert the full sparse design to
+  a dense matrix.
+- For `p <= 128` above that size, the solver counts the `m` observations
+  at or inside the margin before each solve. It requires
+  `(m + p) * p <= 1,000,000` and gathers only those rows for the dense
+  SVD. Every positive-weight row still participates in checking the proposed
+  margins. Rows can enter the next solve and exhaust the budget.
+  After native assessment, the solver reserves `n*(40*p + 30)` units for
+  checks. If verification needs the centered probe for near-zero scores
+  with a fitted intercept, the solver charges another `32*n*p` just before
+  screening columns. If this charge would exceed the limit, verification
+  stops and the native fit remains unqualified.
+  Each round costs `(m + p) * p² + n*(2*p + 12)` units, including
+  projections and scans. Each backtrack costs another `n*(2*p + 4)`.
+  A refusal can precede the first solve, including when the initial
+  reservation would exceed the budget.
+- For `p > 128`, correction requires `(n + p) * p <= 1,000,000`.
+  Each longer LSQR round uses at most `2*p + 2` inner
   iterations. When fewer than `p` observations are active, a new active
   count initially receives at most `floor(3*p/4)` iterations. If the count
   persists the next round can use the full allowance. A truncated step
@@ -492,7 +558,7 @@ the exposed head can invalidate it.
 | `status` | `native` or `recovered` for a passing primal fit, `native_warning` or `unqualified` for a warning, or `dual` for an automatic dual solve without a warning. |
 | `triggers` | Reasons for the warning or correction, retained even after successful recovery. |
 | `native_iterations` | LIBLINEAR iterations, also reported by the head's `n_iter_` and NMF's `classifier_n_iter_`. |
-| `repair` | `None` or a separate record of the method, additional steps and outcome. For `active_set_lsqr`, each entry in `rounds` gives active rows, inner iterations and backtracks. `work` includes the reserved checks. A size refusal can have zero steps. |
+| `repair` | `None` or the method, additional steps and outcome. Each entry in `rounds` gives active rows and backtracks for `tall_active_set_svd`, or active rows, inner iterations and backtracks for `active_set_lsqr`. Both report `work` including admitted reserves. For a tall fit, `blocked_rows` gives the active count of a refused solve, otherwise `None`. The `centered` field records whether verification skipped the centered probe (`not_run`), admitted it (`charged`) or ran out of budget before screening (`refused`). |
 | `auto_shape` | Training rows and features when the comparison head uses `dual="auto"`. |
 | `repair_shape` | For each attempted correction, the retained positive-weight row count and parameter count including the synthetic intercept if fitted. These dimensions determine the size and work limits checked again on checkpoint load and resume. |
 
@@ -692,7 +758,8 @@ state remains available. This also applies to the transform stage of
 
 `set_params` changes constructor settings; it does not refit learned objects.
 For `NMFClassifier`, changing the solver, screen, rank, classifier head, KNN
-weights, normalization or `knn_n_jobs`, class weights, thresholds, training-coordinate policy
+weights, normalization, `knn_n_jobs`, `knn_policy`, class weights,
+thresholds, training-coordinate policy
 or MU projection policy takes effect on the next fit. This also applies to
 `max_iter`, `tol`, `random_state` and the head's numerical settings: prediction
 uses the settings already copied into the fitted decomposition and classifier.
@@ -701,8 +768,9 @@ Changing an inactive head- or solver-specific parameter does not activate it.
 The exceptions are the four SPA execution controls: `projection_solver`,
 `projection_workers`, `projection_batch_size` and `projection_native_threads`.
 They affect the next SPA projection without refitting; valid settings remain
-unused by CD/MU. Changing a projection solver can change numerical coordinates
-and predictions, so record execution settings when reproducing results.
+unused by CD/MU projection. Changing projection settings can change numerical
+coordinates and predictions, including with checked KNN. Record execution
+settings when reproducing results.
 
 | Public estimator | Changes requiring a new fit | Changes used by the next transform |
 | --- | --- | --- |
@@ -716,11 +784,17 @@ requires refitting, even for SPA. Neither operation requalifies or modifies
 an existing fitted basis by itself.
 
 For resolved decisions, inspect `nmf_input_scaling_`, `nmf_input_scale_`, `training_coordinates_mode_`, `mu_projection_`,
-`knn_normalization_`, `decision_threshold_` and `positive_label_`, together with
+`knn_normalization_`, `knn_policy_`, `knn_backend_`, `decision_threshold_` and
+`positive_label_`, together with
 the fitted decomposition, feature mask and `classifier_`. `get_params()` may
 describe settings queued for a future fit. Saving/loading with the same
 implementation and dependency versions preserves both those constructor settings
 and the fitted objects; it does not apply a pending refit.
+When evaluating a fitted KNN `NMFClassifier` directly, read
+`report["diagnostics"]["knn_policy"]` for the rule used in that evaluation.
+The checked route also records `knn_decision`. Older reports can omit the
+policy label.
+
 Direct edits to fitted internals or a stateful custom callable are outside this
 parameter-change contract. Do not change settings during an active prediction.
 
@@ -740,6 +814,35 @@ setting. A model saved before the CD/MU input-unit option loads with
 otherwise loads successfully. To adopt training-mean units, set the option
 and fit the model again. For an older model, use the implementation and dependencies that
 created it, or refit from the original training data after upgrading.
+
+An otherwise loadable older model without a KNN policy retains stock voting
+for prediction, cloning and refitting. A model fitted with `knn_policy=None`
+in this version also keeps its fitted stock rule for prediction.
+Changing `knn_policy` after fitting affects the next fit. To adopt checked
+KNN, start with a new `NMFClassifier` or set
+`model.set_params(knn_policy="checked", knn_n_jobs=1)` on a compatible
+KNN estimator. Use [supported weights and settings](#checked-knn).
+To retain legacy KNN behavior in a new analysis, pin `knn_policy="stock"`.
+The stock safeguard itself postdates 0.6.8. Use the original implementation
+to reproduce archived results.
+
+Recalibrate on training data and refit when changing policies. Neighbor
+membership, probabilities, decisions and CV rankings can all change.
+Use new checkpoint files and output directories. Preserve the previous fit
+and its records. Loading an older model does not perform this migration.
+A checked fit contains a marker that readers predating this feature
+cannot load. Inconsistent fitted settings can stop loading or prediction.
+Use matching package and dependency versions for saved models.
+
+For rollback, restore the previous software together with its own fitted
+objects and run directories. Newly saved estimators with a pending
+`"checked"` or `"auto"` choice require a policy-aware reader. This includes
+unfitted templates, stock fits and non-KNN heads that could switch to KNN.
+An older writer can save an unguarded file, allowing a reader such as
+0.6.8 to silently lose that choice during cloning or refitting.
+An older reader may display a newer completed CV report without validating the checked
+voting rule. Inspect reports with the version that wrote them. See the
+[migration notes](releases/release-0.7.0.md).
 
 An otherwise loadable `NMFClassifier` or package comparison SVM without
 `svm_policy` uses `"direct"` for cloning and subsequent fits. Loading keeps
@@ -1397,7 +1500,7 @@ background work that relies on the request's warning state or native limits,
 that work must finish inside the relevant scope. Waiting for a thread that needs
 the same lock can deadlock.
 
-If a stock KNN or logistic classifier needs to return both labels and
+If an NMF KNN or logistic classifier needs to return both labels and
 probabilities, use `labels, probabilities = model.predict_with_probabilities(X)`
 inside the same scope. It projects the input once and keeps both responses
 inside one guarded call. If you call `predict` and `predict_proba` separately,
@@ -1438,28 +1541,30 @@ A newly fitted `NMFClassifier` with `classifier="knn"` uses one KNN worker by de
 workers. Cross-validation can parallelize its folds independently. SPA
 projection and native numerical thread limits have their own controls.
 
-`NMFClassifier.fit` validates `knn_n_jobs` only for the KNN head. It accepts
-`None` or a nonzero Python or NumPy integer and rejects booleans. The logistic
+`NMFClassifier.fit` validates `knn_n_jobs` only for the KNN head. Stock KNN accepts
+`None` or a nonzero Python or NumPy integer and rejects booleans.
+[Checked KNN](#checked-knn) requires a Python or NumPy integer equal to
+`1`, excluding booleans. The logistic
 regression and linear SVM heads ignore this setting. If you switch a fitted
 model to KNN with `set_params(classifier="knn")`, the next fit checks the
 stored value.
 
 For two-worker prediction on an eligible stock Euclidean tree, fit
-with `knn_n_jobs=2`. With ordinary Joblib settings, the package selects Loky
-for the query. Both uniform weighting (including `weights=None`) and
+with `knn_policy="stock", knn_n_jobs=2`. With ordinary Joblib settings, the
+package selects Loky for the query. Both uniform weighting (including `weights=None`) and
 distance weighting support this route. The first query can incur process startup and data
 transfer costs. Repeated queries on eligible large trees can reuse a
 temporary mapping of the four native tree buffers. The package checks
 their contents before reuse. Small queries can be faster with one worker.
 
-To let the calling application choose the backend and worker count, fit
-with `knn_n_jobs=None` and select them for prediction.
+To let the calling application choose the stock backend and worker count,
+fit with `knn_policy="stock", knn_n_jobs=None` and select them for prediction.
 
 ```python
 from joblib import parallel_config
 from supervised_nmf import NMFClassifier
 
-model = NMFClassifier(knn_n_jobs=None).fit(X_train, y_train)
+model = NMFClassifier(knn_policy="stock", knn_n_jobs=None).fit(X_train, y_train)
 with parallel_config(backend="loky", n_jobs=2):
     labels = model.predict(X_test)
 ```
@@ -1483,7 +1588,7 @@ refitting. If the fitted head's count is `None`, use an explicitly selected
 Loky backend for a parallel tree query. To choose one KNN worker on that fitted model, set
 `model.classifier_.set_params(n_jobs=1)` for an unscaled head, or
 `model.classifier_.set_params(knn__n_jobs=1)` for an SD-scaled head. To
-use the new serial default on a restored model, set `knn_n_jobs=1` before refitting.
+use one worker on refit, set `knn_n_jobs=1`. This alone keeps the saved policy.
 For a caller-supplied scikit-learn KNN or pipeline, configure its
 `n_jobs` or step parameter directly. A caller-supplied head set to one
 worker retains its native Joblib configuration callbacks, including their
@@ -1548,7 +1653,8 @@ from joblib import parallel_config
 from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_val_score
 from supervised_nmf import NMFClassifier
 
-model = NMFClassifier(screening="none", projection_workers=1, random_state=42)
+model = NMFClassifier(screening="none", projection_workers=1, random_state=42,
+                      knn_policy="stock")
 splitter = StratifiedKFold(n_splits=3, shuffle=True, random_state=42)
 folds = list(splitter.split(X_train, y_train))
 
@@ -1569,6 +1675,19 @@ process that called `search.fit`. If other threads in that process
 share warning state or native limits, coordinate the search and refit with
 those callers. Each fitted NMF classifier uses its default of one KNN worker.
 Configure a custom KNN separately through its own `n_jobs` parameter.
+
+For an NMF KNN inside a `StackingClassifier`, set the stack's `n_jobs=1`.
+Scikit-learn stacking can use checked KNN. When using the package calibration
+or evaluation helpers with a wrapped KNN, pin `knn_policy="stock"` on the
+NMF estimator.
+A parallel stack can run its internal CV in threads even when the outer
+search uses Loky. If you already use an outer search, you can parallelize
+independent folds there with Loky and set `error_score="raise"`. Otherwise
+keep CV serial. On Ubuntu, repeated retries of the same rejected nested
+configuration left worker semaphores allocated until the application exited.
+Change the worker settings before retrying and use a fresh checkpoint or
+comparison directory for the changed configuration. The package helpers require
+a direct `NMFClassifier` for checked voting.
 
 In three-fold logistic regression grids on Windows and Linux with Python
 3.12, two Loky workers reproduced all 108 serial split scores across SPA, CD
@@ -1725,10 +1844,15 @@ The helper uses normal equations, which square conditioning. Coefficients can
 lose precision near the acceleration limit even when residual and optimality
 checks pass. The acceleration guard is separate from `condition_limit`, and
 the fitted basis must still pass the existing rank and condition checks.
-If the helper raises `FloatingPointError`, basis fitting retries the original
-public column loop on the original inputs, preserving its accepted numerical
-range. Validation and iteration-exhaustion errors propagate. Projection retains
-its own numerical-range behavior described below.
+If reversible common scaling is unavailable before a solve, basis fitting
+retries the public column loop on the original inputs. It checks the results
+using reversible changes of units for each design column and target.
+For eligible two-component fits and flagged higher-rank fits, this route
+also checks the whole basis with exact arithmetic on the original inputs.
+When the conditioning check
+has already returned an exact basis, there is no second refinement.
+Scaling that loses information raises `FloatingPointError`. Projection
+retains its own numerical-range behavior described below.
 
 Basis fitting runs in the calling process and does not use the projection
 execution controls. Explicit iteration caps below three times the rank use
@@ -1736,7 +1860,8 @@ SciPy directly for ordinary-range inputs. Otherwise, a batched attempt is
 bounded by three times the rank before fallback receives the original cap.
 This preserves the objective, not bitwise results or universal stopping parity.
 Loading a current-format model preserves its stored basis; refitting uses
-this implementation. No constructor parameters or fitted-state fields were added.
+this implementation. The constructor is unchanged. New two-component
+fits store a private sensitivity flag for subsequent projections.
 
 ### SPA projection execution
 
@@ -1753,6 +1878,9 @@ These controls apply to both `FeatureSPA` and `NMFClassifier(solver="spa")`.
 They affect fixed-basis projection, including `FeatureSPA.fit_transform` and
 the training projection of newly fitted SPA classifiers. They do not control
 anchor selection or basis fitting. CD/MU ignore valid SPA projection controls.
+Parallel SPA projection is available with [checked KNN](#checked-knn).
+The neighbor query and vote still use one worker. The checks apply only to
+the coordinates the selected projection and any scaling actually produce.
 
 `projection_solver="auto"` attempts batched NNLS for at least 32 query rows.
 `"batched"` also attempts it for smaller queries. Both require a nonnegative,
@@ -1760,11 +1888,342 @@ full-column-rank design with condition number at most 1e4, a conservative
 acceleration guard independent of SPA's existing model condition limit.
 Solutions undergo finite, nonnegative and original-design KKT checks. Failed
 checks, ill-conditioned bases and small explicit iteration caps use public
-SciPy NNLS with the original cap; its errors propagate. Internal batched
-pivot attempts are bounded by the smaller of the supplied cap and three times
-the rank, then fall back. This does not change the NNLS objective. Floating-point
-coefficients need not be bitwise identical. `projection_solver="scipy"` selects
-the public row-wise solver for every query.
+SciPy NNLS with the original cap. Its errors propagate. The usual limit on
+batched pivot rounds is the smaller of the supplied cap and three times the rank.
+
+For fixed-basis projection during training and prediction, the built-in
+string `"auto"` selects at most **two pivot rounds** when the design has
+8–24 components, at most 64 features after screening, an
+estimated condition number of at most 512 and a strictly positive Gram
+matrix (every pair of components overlaps). The 32-row threshold applies
+separately to each worker call and scaling group. Once a group qualifies,
+the same pivot limit applies to its last block, even if that block is short.
+Unresolved rows receive checked SciPy solves with the original iteration
+limit. The two-round policy does not apply to basis fitting, explicit solver
+choices or fallback from `"qr"`.
+
+Stopping early can save work when queries use many different sets of active
+components. If many queries share a set and need more pivots, the separate
+SciPy solves can cost more than continuing to share a factorization. For
+such workloads, try `projection_solver="batched"` to retain the usual pivot
+limit. Use `projection_solver="scipy"` to select the checked row-wise solver
+for every query. All routes preserve the NNLS objective. Floating-point
+coefficients need not be bitwise identical.
+
+In both basis fitting and fixed-basis projection, normal equations can lose
+a small coefficient even when the residual and gradient checks pass. The
+batched solver also checks for small positive coefficients and for zero
+coefficients whose gradient is too close to zero to distinguish a genuine
+bound. It uses the estimated condition of the design and the scale of each
+right-hand side. Affected rows are recomputed by the checked SciPy solver
+with the original iteration cap. These additional retries preserve already
+verified coefficients in independent groups of columns with disjoint
+support. The combined result must still pass the original batch checks
+to replace a previously qualified row. This safeguard reduces sensitivity to
+query count and partial worker blocks. It cannot guarantee exact support
+or identical predictions for arbitrarily close neighbors. Refit previously
+trained models to refresh their bases and stored training coordinates.
+
+Both basis fitting and projection check final SciPy NNLS coefficients for
+finiteness, nonnegativity and first-order optimality using the design and
+target. An incorrect solution can otherwise change a prediction with the
+query batch size. These checks evaluate or bound the residual independently
+of the norm reported by SciPy. They add work to direct solves and fallback rows.
+For an exact copy of an anchor, the distance of the coefficients from
+the corresponding unit vector can bound the residual. A reordered dot
+product can also establish a strict pass when its scales are positive
+and large enough for the rounding allowance to cover both orders,
+including underflow. Uncertain cases use the
+original reduction order.
+
+For bounded positive dense blocks, SPA can verify the gradient without
+storing the full residual. It independently recomputes the Gram and
+cross products from the original design and targets. The acceptance
+threshold reserves room for rounding in both gradient calculations.
+An uncertain result falls back to the explicit residual check on the
+whole block. The separate check for small or lost coefficients still
+applies.
+
+For nonnegative inputs within the common binary scaling range, a large
+coordinate can mask an error in a much
+smaller one. If a coordinate with positive target overlap passes only
+because of the row-wide rounding allowance near a bound, SPA checks that
+row by exact refinement within the limits below. An oversized problem
+can still qualify after splitting it into independent groups. If the row
+cannot be resolved this way, it goes to checked BVLS recovery.
+The same check applies to the recovered answer. An unresolved row raises
+`FloatingPointError`.
+
+Nearly dependent columns can give very different coefficients with almost
+the same residual. This can change a classifier decision even within
+`condition_limit`. SPA screens the actual anchor or projection matrix
+for this risk. It checks designs with estimated condition above 1e5 for
+overlapping columns and for amplification in the original units. With
+`D` the diagonal matrix of column absolute maxima, the second screen
+triggers when `cond(A @ inv(D))**2 * max(D.diagonal()) / min(D.diagonal())`
+exceeds 1e10. These are numerical safeguards, not bounds on the coefficient
+error. Refit existing models to update the basis and training coordinates.
+
+**Sensitivity to the fitted basis.** With at least two anchors, small
+differences between substantial mixing weights can matter even when no
+single weight is small. Opposing query residuals can cancel the common
+part of those weights. For anchor matrix `A`, fitted basis `H` and diagonal
+matrix `D` of anchor lengths, the basis in unit anchor directions is
+`D @ H`. A perturbation of the basis changes the gradient by a term
+proportional to the residual. On a fixed set of positive coefficients,
+solving the normal equations can amplify this term.
+
+SPA requests supplemental checks on the basis and subsequent projections
+when `cond(A) * cond(D @ H)**2 >= 2**26`. This estimates risk. It does
+not guarantee a prediction margin. A bound using `cond(D) <= cond(A)`
+can rule out the trigger without a second condition estimate. If both
+the anchor columns and the fitted basis rows have disjoint supports, this
+test is unnecessary. The original condition limits and verification still
+apply. Refit existing models to obtain this decision.
+
+Two-component SPA applies additional checks to nonnegative problems. Even
+when the residual is small, a near-zero coefficient can affect a decision
+after scaling by a small training standard deviation. For columns normalized
+to unit length, let `rho` be their inner product and `u` their inner products
+with the target. The signs of `u[0] - rho*u[1]` and `u[1] - rho*u[0]` determine
+which coefficients are positive for independent columns. The margin for a
+weak contribution or uncertain sign is `2**-26 * max(u)`. For very tall
+designs with `m` rows, the multiplier increases to `16 * eps * (m + 1)`
+when that is larger, to allow for rounding in the dot products.
+
+**Basis fitting.** SPA checks the scale and spread of the anchors, the
+relative lengths of the fitted columns and the angle between them. A
+length ratio of at least `2**26`, or `1 - rho**2 <= 2**-12` for either
+pair of columns, triggers a full basis check. Other features can mix
+even disjoint anchors. SPA also checks for weak positive contributions
+and uncertain or inconsistent signs, including apparent zero weights.
+One risky feature can trigger refinement of the entire basis. Copies
+of an anchor have a known unit solution and can be corrected directly.
+When the inputs require binary rescaling, all groups of basis features
+are checked together before accepting the correction.
+
+**Training observations.** Distinct observations can project close together
+even when their anchors are well separated or have disjoint support. SPA
+checks both anchor coordinates and estimated training projections, including
+solutions on an axis. Small spread or a close pair of distinct anchors can
+flag the fit directly. Otherwise SPA screens the projected coordinates of
+all training rows. It compares full observations when estimates coincide
+so that exact duplicates alone do not count as distinct neighbors.
+
+Two staggered grids search at a scale of about `2**-26` times the largest
+coordinate. The projection search widens to allow for rounding in long dot
+products and cancellation when solving the two-column system. Nearly
+parallel columns, very unequal lengths or nonfinite estimates can flag the
+fit directly.
+
+When the basis still needs a screening decision, SPA includes proposed
+anchor identities in its estimate. A positive decision stays in force.
+A negative decision can be reused only if the stored basis matches the
+screened basis. Otherwise SPA screens the stored basis. The fitted flag
+applies to training and future projections, including short worker blocks.
+The estimates only select checks. The solver still computes the returned
+coordinates. This search costs at most O(n log n + n p) for n observations
+and p features before refinement.
+
+**Projection.** A sensitive fit or nearly parallel design columns trigger
+checking of both coefficients for every nonnegative row. Otherwise SPA
+checks rows with a weak contribution or an uncertain or inconsistent sign
+where the design and target overlap. A nonsensitive projection with
+disjoint design columns skips this supplemental check.
+
+Full basis refinement requires every feature in every scale group to
+qualify. When only anchor copies need correction, the supplemental checks
+apply to the changed copies. In either case a failed qualification leaves
+the previous basis intact. A feature that is nonzero only where both
+anchors vanish can retain a zero coefficient pair. In this case, the
+squared residual is the sum of the
+squared norms of the feature and its reconstruction, so zero is optimal.
+SPA checks the supports directly because a product can round to zero
+through underflow. All other checks still apply.
+
+These thresholds identify numerical risk. They cannot certify a classification
+margin. New fits record the sensitivity decision. Refit older serialized
+models to obtain it.
+
+The additional checks apply after the required solver succeeds. Even when
+the full two-column design exceeds the work limits below, a selected row
+can still qualify through exact matches or reduction to independent
+groups. If reduction cannot fit the limits, a supplemental check retains
+the previously checked answer. A required check still fails on an
+unresolved row. Iteration limits of one or two leave the previous solve
+unchanged. Limits of three through five retain the capped active-set method.
+With the default or a limit of at least six the two-column solve evaluates
+the possible faces directly. Repeated targets can share exact products
+within one projection call. Reuse across blocks requires a byte-identical
+scaled design. Reusing answers also requires the same distinct targets.
+The solver still checks
+the answers in the original order. The checks can increase prediction time,
+especially near a coordinate boundary or when many rows need refinement.
+Even one sensitive pair can increase both fitting and prediction time for
+the default classifier. A new query can fall near the decision boundary
+between those observations even when it is far from both.
+
+For blocks of zero-or-one targets, the solver can count shared ones when
+the design is also binary. For other eligible designs it sums selected
+integer parts of the design and combines them before rounding. Repeated
+binary rows can share these sums. The solver checks binary targets
+separately from the design, including when a single target spans many
+features. For 8,193 through 65,536 features it can retain one packed
+design and its Gram products across blocks, even when the targets differ.
+Single queries can use the integer parts directly. Multiple queries can
+share float64 copies of the same exact integers.
+This can increase temporary memory while the solver checks a block.
+It can sum selected entries over feature slices without changing
+the groups of rows used for verification. These shortcuts preserve the
+required solver call and the checks on the returned coefficients.
+
+When using packed products, the two-column solver packs at most 262,144
+input values at a time into integer arrays. It can share design products
+across groups of targets or sum exact products over feature slices to stay
+within this limit. Direct counts for fully binary inputs need no such packing.
+When the design fits, a target that cannot be packed losslessly uses
+scalar exact arithmetic. Other eligible targets in the block can still
+share packed products. The solver rounds coefficients in input order.
+Mixed blocks can require additional temporary space for both forms of
+arithmetic. The packing limit bounds the input to each operation. It
+does not cap total memory. Concurrent workers have separate workspaces.
+
+**Checks at higher ranks.** With three or more components,
+SPA checks the inner products of training observations with the fitted
+basis directions. Even widely separated observations can have nearly
+identical projections. A small difference can disappear in a dot product
+even when every projected coefficient is large.
+
+Let `c` be the inner products with the unit directions and `G` their Gram
+matrix. In these units the optimal weights satisfy `0 <= z <= c` and
+`G z >= c`, with equality in the latter wherever the weight is positive.
+Two nearby solutions should therefore have similar inner products on
+their common positive coordinates. Inactive coordinates can differ.
+SPA checks for neighbors separately on each coordinate, using a scale
+of `2**-26` times the largest inner product with an allowance for rounding.
+It removes rows whose remaining upper bounds cannot satisfy the gradient
+conditions, repeating up to three times. Coincident vectors of inner
+products trigger checking if observations differ on the basis support.
+Exact duplicate observations alone do not. SPA compares surviving
+inputs on the basis support to handle different rounding of repeated
+rows. This screen estimates risk. It cannot certify a classification margin.
+
+Even well-separated training projections can be affected by a small error
+in a mixing weight. A large query residual can amplify that error. For
+each fitted feature, SPA multiplies each weight by the length of its
+anchor and compares the contributions with the largest one for that
+feature. It checks small positive contributions and apparent zeros where
+the target overlaps the anchor and the gradient is too small to establish
+inactivity. The threshold is about `2**-26` of the largest contribution,
+with an allowance for rounding. The selected anchors and their exact
+copies have known unit solutions and do not by themselves trigger this
+test. With an allowance of at least three iterations, SPA checks for
+these solutions before screening the fitted basis. All entries must
+match the anchor exactly. A difference of even one representable step
+can carry a mixing weight. The solver must succeed first, and every
+changed copy must pass qualification before SPA accepts the identities.
+For each copy, an exact unit vector and a matching target prove that
+the residual and gradient are zero. Batch checks still apply.
+The training screen can rule out separated observations before a
+full search. When it uses a different product layout, the preliminary
+test widens the distance threshold to cover rounding in both layouts.
+Only identical observations can share a representative in that test.
+Uncertain inputs use the full search in the original layout. A later
+full basis check can retain the qualified anchor corrections.
+
+A positive training screen requests supplemental exact checks for the whole basis
+and each projection, including later queries and worker blocks. These
+checks use the same qualification and basis acceptance rules as the
+two-column checks. Limits of one or two still omit supplemental checks.
+An oversized row that cannot be reduced retains its checked solution
+when only this supplemental check was requested. The required refinement
+for nearly dependent columns still raises on unresolved cases. Refit
+older models to use the screen. Sorting the inner products needs temporary
+arrays proportional to the number of observations times the rank. The
+duplicate check can also copy the training rows that survive the first pass.
+Checking many rows at higher ranks can be substantially slower.
+When no training screen triggers, SPA still checks individual
+nonnegative queries for weak contributions using the fitted basis in
+place of the anchors. Disjoint basis directions need no such check.
+The screen can reuse complete Gram and cross products from a batched
+solve. This can retain additional temporary arrays until screening
+finishes. The original solve and verification are still required.
+
+Even distinct exact solutions can round to the same float64 coordinates.
+A classifier using those coordinates cannot distinguish the observations.
+
+**Exact arithmetic and work limits.** For flagged full-column-rank designs,
+SPA uses exact integer products and rational arithmetic on the stored
+inputs. A positive determinant clears denominators during a face solve.
+In a block, repeated targets can share work when their bytes and initial
+positive coordinates match. Dense blocks can use packed products when
+the inputs fit losslessly. Binary targets can use sums over the selected
+entries, even on a design that cannot be packed. Higher-rank supplemental
+checks can retain the integer design, Gram matrix and face factors across
+blocks of a single call. Reuse requires the same design bytes and can
+increase temporary memory while a block is checked. On the second use of
+an eligible set of positive coordinates, the solver can store its exact
+determinant-scaled inverse to replace repeated substitutions with integer
+products. This applies to sets of 2 through 16 coordinates when the sum
+of the bit lengths of the corresponding integer Gram diagonal entries
+is at most 4,096. At most eight factorizations are cached. Targets and iteration
+allowances remain independent. SPA checks nonnegativity,
+stationarity on positive coordinates and gradient signs on zero coordinates
+before rounding. A verified direct SciPy answer may be retained when every
+coefficient agrees with the rounded answer to relative tolerance 1e-13,
+with zero absolute tolerance. The procedure preserves the NNLS objective.
+It can be substantially slower, especially for many queries.
+
+For a repeated full face, the solver can verify the integer identity
+`G J = D I` once, where `G` is the Gram matrix, `D` its determinant and
+`J` its adjugate. This proves stationarity of `J c / D` for each new
+right-hand side `c`. The same map can solve a face with one variable
+fixed at zero after checking that variable's gradient. Feasibility,
+rounding and final qualification remain specific to each target.
+Packed integer products can use float64 reductions when every partial
+sum is an exactly representable integer.
+
+Exact refinement allows an initial solve and up to three times the rank in
+active-set changes, reduced by a smaller explicit iteration cap. For a
+design with `m` rows and `r` columns, the limits are `r <= 64`,
+`m*r <= 2**21` and `m*r**2 <= 2**25`. Above these limits SPA handles
+zero targets and checks for exact column matches even if the initial
+solution favors another column. For nonnegative problems it can discard
+columns disjoint from the target, then solve independent groups of
+columns separately. Columns sharing any nonzero row belong to the same
+group, even when the target is zero there. Rows outside a group's support
+contribute a constant to its objective. The rank and iteration limits
+apply per group. The entry and product limits apply to the sums over
+the compact groups for each target. Unresolved required checks and
+coefficients outside the supported float64 rounding
+range raise `FloatingPointError`. Increasing the iteration cap cannot
+override the size limits. Consider removing redundant features or reducing
+rank. Exact arithmetic cannot recover information lost before fitting or
+make the solution insensitive to perturbations of the inputs.
+
+Outside exact refinement, if a returned row fails the optimality check,
+SPA attempts one bounded-variable least-squares
+solve (BVLS) for that row. Reversible powers of two change the variable
+units and scale the entire residual uniformly, preserving the objective
+minimizer after mapping back. The result must pass the checks again.
+BVLS uses the supplied iteration limit, or three times the rank by default,
+for its main loop after initialization. Each attempt has its own allowance.
+On a nonnegative problem within the work limits, a successful,
+finite, feasible BVLS answer that fails verification can receive a final
+exact check. This applies to coupled two-column designs and to
+overdetermined problems. If the dense limits are exceeded, exact matches
+and independent groups can still qualify within the limits above.
+A large residual can obscure a small coefficient
+in both floating-point solves, even when the residual has negligible
+overlap with the design. The check requires at least three iterations of
+allowance. When the basis fit cannot use a common scale, it checks the
+replacement in reversibly scaled units and verifies the inverse shift.
+The replacement must independently satisfy the original-space
+optimality test. An unsuccessful or unresolved recovery raises
+`FloatingPointError`.
+Errors raised by the terminal SciPy NNLS call, including iteration
+exhaustion, propagate directly. Numerical checks cannot guarantee exact
+coefficients on ill-conditioned problems or identical decisions near ties.
 
 `projection_solver="qr"` requests a shared economic QR factorization followed
 by public SciPy NNLS solves on the reduced matrix. The original nonnegative
@@ -1787,7 +2246,8 @@ reduced matrix and targets may be signed. They go to the public SciPy solver;
 finite, nonnegative coefficients must pass KKT checks against the original
 design and targets before the QR result is accepted. Ill-conditioned or
 ineligible designs, failed numerical checks and reduced-solver numerical
-failures use the current guarded solver and its public SciPy fallback. Explicit iteration
+failures use the guarded solver with its usual pivot limit and public SciPy
+fallback. The two-round limit for direct `"auto"` calls does not apply. Explicit iteration
 caps below three times the rank retain the current direct SciPy route. Each
 fallback receives the original cap, and reference-solver errors propagate;
 the cap is not a combined work budget across an attempt and its fallback.
@@ -1842,15 +2302,34 @@ improvement. See the [measured benefits, costs and evidence limits](
 [native inventory, transport and import refinement](
 ../research/engineering/development-protocol.md#native-inventory-transport-and-classifier-import-refinement).
 
-Input magnitude is checked before every projection solver.
-Ordinary-range inputs retain their solver path. Extreme inputs use exactly
-reversible common binary scaling of the design and each independent RHS;
-rows with the same scale share execution. The scale preserves the NNLS
-minimizers and does not change conditioning. Nonzero scaled values must have
-binary exponents within [-450, 450]; an input span that cannot meet this
-conservative bound raises `FloatingPointError` before solving any scale group.
-Unsupported range does not mean the mathematical problem has no solution.
-Original iteration caps and reference-solver errors still propagate.
+**Range checks for projection.** Ordinary inputs retain their solver path.
+When needed, SPA scales the design and each target together by a reversible
+power of two. Targets with the same scale share execution. This preserves
+the minimizers and conditioning. The common scale places the binary
+exponents of nonzero entries in the interval [-450, 450] using the
+`frexp` convention, in which 1 has exponent 1.
+
+For a span above 900, a nonnegative projection first drops all-zero
+design rows, which add only a constant to the objective. At least as
+many rows as columns must remain. SPA checks for a common scale again
+for each remaining target. If the span still exceeds 900, it changes
+variable units. This can change the condition number. Reversible powers
+of two bring each nonzero column peak and each nonzero target peak into
+[0.5, 1). The smallest nonzero design exponent must be at least -490.
+Its sum with the smallest nonzero target exponent must be at least -980.
+These bounds protect the products used in verification. For either
+route after removing constant terms, a direct SciPy solve with the
+original cap supplies an initial guess. Bounded exact
+refinement on the stored values is required, followed by an optimality
+check in the scaled units. The returned coefficients use the original
+units. This path can take more time and temporary storage.
+
+Each solver invocation checks the input ranges of all its groups before
+solving any of them. In parallel projection, other worker blocks may
+already have run. Unsupported ranges, irreversible conversions and
+unresolved required checks raise `FloatingPointError`. A range rejection
+does not imply that the mathematical problem has no solution. Original
+iteration caps and reference-solver errors still apply.
 
 Keep the default `projection_workers=1` for small workloads. More processes
 can cost more in startup, transfer and ordered result collection than they save
@@ -1951,9 +2430,9 @@ eligible worker call performs its own QR setup. Numerical admission still
 applies separately inside each worker and scaling group; a final chunk with
 fewer than 32 rows can use the current solver even for a large full query.
 
-Execution controls may change after fitting, for example
-`model.set_params(projection_workers=8)`, without refitting. Outer CV scheduling
-remains the caller's responsibility: budget approximately
+For SPA, you can use `model.set_params(projection_workers=8)` without
+refitting. This changes the projection budget independently of
+`knn_n_jobs`. For outer CV, budget approximately
 `CV workers * projection workers * native threads` simultaneous numerical
 threads. For many concurrent CV fits, keep projection workers at one.
 All counts must be positive integers. NumPy integer scalars work with the same
@@ -1963,20 +2442,81 @@ Current constructors set all four execution controls, and current-format
 persistence retains them. Fit and transform use those attributes directly;
 accessing a missing control raises `AttributeError` instead of silently
 selecting SciPy or default resource limits. Existing input and value validation
-still applies. The `"auto"` constructor default, explicit
-`projection_solver="scipy"` option and numerical fallback behavior are unchanged.
+still applies. The constructor defaults to `"auto"`. Explicit
+`projection_solver="scipy"` selects the direct solver with the numerical
+checks, exact refinement and recovery rules described above.
 Missing projection controls from older releases are not filled during loading. See the
 [persistence support boundary](#model-persistence).
 
 ### Saved decisions
 
-For binary KNN, the native rule is majority voting: more than half of the
+For [checked KNN](#checked-knn) with no explicit threshold, more than half of the
 neighbor votes (or total distance-based voting weight) selects `classes_[1]`.
 Exact ties select `classes_[0]`. Both `weights="uniform"` and
 `weights="distance"` are supported; uniform remains the package default.
 Neither weighting choice changes the nonnegative NMF representation.
 Odd `n_neighbors` avoids binary count ties with uniform votes, but does not
 guarantee the absence of weighted ties or equal-distance neighbor boundaries.
+
+**Extreme queries under the stock policy.** A very distant query can make all computed
+distances round to the same value. For example, both distances from
+`2**80` to the training coordinates 0 and 1 round to `2**80` in float64.
+The nearer point is 1. For a stock dense Euclidean KNN head,
+`NMFClassifier` checks a query row when a nonzero coordinate magnitude
+is at least 256 times the largest training magnitude in that coordinate.
+For a coordinate absent from the training data the comparison uses
+the largest magnitude across all training coordinates. The comparison
+uses the fitted head's units, including SD scaling. This screen targets
+large scale differences. It cannot detect every near tie.
+
+The estimator retains its normal call, including warnings and errors.
+For a flagged row it considers every training point and omits the
+common squared query norm when comparing distances. Coordinates that
+are constant across training points can also be omitted when screening
+neighbors. They still count toward distance weights. Rounding bounds
+can exclude separated points. For large groups of remaining points the
+check can subtract a common distance bound and screen again within
+smaller groups. It resolves uncertain comparisons with
+exact arithmetic on the stored coordinates. Equal distances on these
+rows use training order. This rule is independent of the labels.
+When every training point has one vote, the correction counts the
+classes once for all flagged rows without ranking the points.
+For distance weighting, exact matches take priority. Otherwise the
+calculation narrows bounds on the inverse-distance votes until the
+requested results are certified. Label-only calls can stop once the
+winner is known. Probability-only calls can stop once the rounded
+scores are known. A combined call can reuse the checked winner alongside
+the scores for that same projection. Equal votes retain class order. A strict majority can have a displayed
+probability of 0.5, so an explicit threshold can give a different label.
+
+These checks can add work on distant queries, especially for many
+candidates or nearly equal weighted votes. Shared NMF grids route
+affected batches through the selected head. Direct calls to a standalone
+sklearn classifier or to `classifier_` can produce different answers.
+The check covers stock numeric pandas and Polars transform output,
+including the fitted SD scaler. A tree inherited from a different metric
+keeps that metric even when the receiving classifier reports Euclidean.
+The uniform brute-force path can use a metric changed after fitting.
+When its current and fitted settings disagree on Euclidean distance,
+the estimator retains the native result. Stock string options include
+string enums with ordinary comparisons. Integer neighbor counts can
+use Python or NumPy integers and ordinary integer enums. Custom
+comparisons, conversions, fitted attributes that use properties,
+prediction methods and callable weights keep their native behavior.
+With a custom scaler or output hook, all three prediction methods leave
+the decision to the fitted head. The check happens before the scaler runs.
+
+**In-range brute-force queries under the stock policy.** A large coordinate shared by training
+and query rows can hide differences in another feature. For example,
+adding a common coordinate of `2**30` leaves Euclidean distances
+unchanged, but the squared norms now include `2**60`. Subtracting twice
+the dot product from the sum of those norms can erase the difference
+between squared distances of 16 and 25 in floating point. The 256-fold
+check does not trigger on a shared coordinate alone. Brute-force KNN
+can then return an incorrect probability or even the opposite class
+when the five nearest neighbors agree. For suspected cases, check
+distances by subtracting the coordinates in the fitted head's units
+before squaring.
 
 To compare the weighting choices, tune `weights` jointly with `n_neighbors`
 using training-only CV, keeping screening and factorization inside each fold.
@@ -1986,9 +2526,10 @@ this joint grid; `calibration_knn_grid` requires a fixed weighting choice and
 only varies `n_neighbors` among classifier parameters. Use identical folds for
 separate fixed-weight searches if comparing their scores.
 
-`decision_threshold=None` preserves the final estimator's original prediction
-rule, including KNN ties and logistic decisions whose probabilities round to
-0.5. For KNN and logistic regression, an explicit threshold uses the strict rule
+`decision_threshold=None` applies the fitted decision rule, including
+checked votes, the stock safeguard when applicable and logistic decisions
+whose probabilities round to 0.5. For KNN and logistic regression, an
+explicit threshold uses the strict rule
 `P(positive_label) > threshold`.
 The default positive label is `classes_[1]`; probabilities always retain the
 order in `classes_`. The cutoff must lie in [0, 1], or be exactly
@@ -2004,7 +2545,7 @@ labels and probabilities with one projection. The shared KNN calibration
 helper honors fixed thresholds, but threshold grids require the general
 `calibration_search` helper.
 
-These execution and decision-policy additions were released in version 0.2.0.
+The threshold and positive-label options were released in version 0.2.0.
 They do not revise saved study results or establish an accuracy improvement.
 
 `NMFClassifier` sets `decision_threshold` and `positive_label` during
@@ -2022,6 +2563,161 @@ their order and may fail first. Explicit `decision_threshold=None` and
 default is `"auto"`. Changes to these constructor
 policy settings apply to the next fit, while predictions use fitted policies.
 Diagnostic reports continue to omit unavailable optional metadata.
+
+### Checked KNN
+
+Checked voting is the proposed future default for supported direct KNN
+fits. The warning period starts with the first public release that issues
+the warning. The plan calls for at least one complete minor release series,
+with a target of two public feature releases spanning at least six months.
+A switch requires a separate decision. No date is set.
+
+Omitting `knn_policy` and passing `None` have the same meaning. The next fit
+uses the default of the release performing it, including after loading or
+cloning. Pin an explicit policy if the next fit must use a particular rule.
+An existing fit continues to use its fitted policy.
+
+To opt in now, use `NMFClassifier(knn_policy="checked", knn_n_jobs=1)`.
+Use `knn_policy="auto"` for the same decision rule on KNN in a grid
+that also considers logistic regression or linear SVM. Both choices
+reject unsupported KNN configurations without substituting stock voting.
+Keep `knn_n_jobs=1` as a Python or NumPy integer. [SPA projection
+workers](#spa-projection-execution) and native threads are independent.
+SPA, CD and MU support this rule with
+`knn_normalization="none"` or `"sd"` and `weights="uniform"`, `None` or
+`"distance"`. The policy and checked weight names accept ordinary
+Python and NumPy strings, including choices from a one-dimensional NumPy
+grid. The fitted head uses dense binary Euclidean KNN with
+`algorithm="brute"`. Checked KNN requires the original fitted head.
+Call the **outer** estimator's `predict`, `predict_proba`,
+`predict_with_probabilities` or `score`. Calling `classifier_` directly
+bypasses the checked rule and any fitted threshold.
+
+For callable weights, scikit-learn's automatic tree selection,
+`knn_n_jobs=None` or parallel neighbor queries, choose
+`knn_policy="stock"` before fitting. For [package calibration and
+evaluation](#calibration-and-reporting), pass the checked estimator
+directly or pin any wrapped NMF KNN to stock. Unsupported configurations
+can raise errors even if a particular query would run serially.
+
+The guarantee applies to successful calls on the finite values supplied
+to KNN **after** any SD scaling. Training starts from `training_coordinates_`,
+which can contain joint-fit CD or MU coefficients. Each prediction projects
+once and, for SD, applies the training scaler once. The scaled training
+array can retain float32 while the scaled query is float64. Checked voting
+widens any float32 values to float64 exactly at this point. It cannot
+recover information lost in the inputs, factorization, projection or scaling.
+
+1. Select exactly `n_neighbors` rows by mathematical Euclidean distance.
+   Original training order breaks equal-distance ties, including ties at
+   the cutoff. Reordering tied rows can change the answer.
+2. Count uniform votes or sum inverse distances. For distance weighting,
+   if any selected rows match the query exactly, only those matches vote,
+   with equal weight.
+3. With `decision_threshold=None`, compare the unrounded totals. An exact
+   vote tie selects `classes_[0]`. Each returned class share is independently
+   rounded to the nearest float64, ties to even, in `classes_` order. A
+   strict winner can therefore have the same `[0.5, 0.5]` scores as a tie.
+   With an explicit threshold, select the fitted positive class only if
+   its **rounded** score exceeds the threshold. Equality selects the other
+   class. `predict_proba` uses neither the threshold nor the positive index.
+
+Checked fits record `knn_backend_="portable"` for the implementation.
+For some batches with 8–32 coordinates and up to eight neighbors,
+checked KNN uses float32 estimates to narrow the search. Those estimates
+alone can establish membership only when the gap at the cutoff exceeds
+a conservative error bound. Close candidates receive higher-precision
+checks, with training order resolving exact cutoff ties. Exact matches,
+weights and scores still use the original stored coordinates after any
+scaling. Close cutoffs can require additional work.
+
+For two coordinates and at most 64 neighbors, checked KNN can use a spatial
+index of the stored coordinates. The following thresholds count rows in the
+fitted head and queries in a single prediction call.
+
+| Fitted rows | When the index is built | Smallest batch that can reuse it |
+| --- | --- | --- |
+| 4,096–8,191 | From 64 queries when pruning looks useful, otherwise from 80 | 32 |
+| 8,192–65,536 | During fitting | 1 |
+| 65,537–131,072 | From 24 distinct queries when pruning looks useful, otherwise from 28 queries | 1 |
+
+For early construction, at least half of the probes must show enough
+variation in squared distance to a sample of training points. For the
+larger row range, frequent or consecutive duplicates in a sample can
+defer construction so a short scan can discard repeated rows. The samples
+affect scheduling only. Shared calibration uses the regular thresholds
+of 80 and 28 when it needs a deferred index.
+
+The first qualifying call can cost more than a repeat. A deferred index
+is held outside the model for the lifetime of the fitted head and is
+omitted from saved models. The index uses about 21 additional bytes per row
+plus temporary working space. The batch thresholds are scheduling choices.
+Savings vary with geometry, repeated queries and the cost of exact ties.
+The index skips a group only if its nearest possible member is strictly
+farther than at least `n_neighbors` retained points after accounting for
+rounding. If the coordinates change, the old bounds and row positions are
+never used. At the regular thresholds of 80 and 28 queries, a prediction
+can replace stale data with an index or, in the upper row range, retained
+positions. Restoring the old coordinates can then cost another build.
+If deferred setup runs out of memory or pruning cannot help, a full scan
+remains available. Failure to build the index during fitting raises
+`CheckedKNNError`. Other prediction errors can also stop the call.
+In duplicate-heavy batches, checked KNN may instead
+discard copies of a training point after its first `n_neighbors` occurrences.
+Those earlier rows always precede the discarded copies at equal distance.
+For 65,537–131,072 rows, a prediction can keep the retained row positions
+instead of a spatial index from 28 queries and reuse them from one query.
+Reuse requires identical coordinates in the same order and a neighborhood
+no larger than the one used to select the rows. Each vote reads the
+current labels.
+Shared calibration selects duplicate rows separately for each neighborhood.
+
+For short requests in this upper interval, a group of exact matches can
+settle the vote before ranking. Inverse weights need at least one match
+and uniform weights need a full neighborhood. A coordinate range or a
+code derived from both coordinates can narrow the search. Only equality
+of both coordinates counts as a match. The vote uses the first matching
+rows in training order, up to the requested neighborhood size. If any
+query remains unresolved, the extra checks can add work before ranking.
+Outside shared calibration, a short scan of the full table for 1–27
+queries can keep completed votes and rank each remaining distinct query
+once. A batch of up to 32 queries can group identical probes before
+ranking, even when using the index. If a longer request cannot obtain
+an index, it can scan in blocks of 32. Both signs of zero denote the
+same coordinate. Identical sets of eligible neighbors can share duplicate
+removal within the call. Long runs
+of identical training rows can be shortened to the first requested
+number of neighbors in each run. When one coordinate is constant among
+eligible rows, the other can determine the order. Both coordinates
+still enter the final inverse-distance weights. No query-specific
+selections are retained between calls.
+
+For indexed predictions with 65,537–131,072 training rows, a query
+whose distance bounds overflow or retain too many candidates can use
+the same distance refinements as a short request. Other queries in the
+block can still use the index. Within one vote, rejected queries share
+duplicate removal. The scan keeps at most 64 completed results at a time
+for bitwise identical probes in later blocks. No result survives the call.
+
+Shared checked calibration fits the smallest declared neighborhood once per
+representation and fold. Groups with only counts above 64 skip index construction.
+In mixed groups, counts above 64 bypass the index. A uniform vote over every
+training row needs just one class count per query batch.
+
+Checked decisions require round-to-nearest-even arithmetic with gradual underflow.
+Unsupported arithmetic, failed checks or errors from query diagnostics can
+stop prediction. Checked calls never substitute a stock vote. A full scan can
+be substantially slower than stock tree search on large low-dimensional
+training sets. Near ties, large weighted neighborhoods and requests for
+probabilities can add further work. Use `predict` for labels alone or
+`predict_with_probabilities` to share a projection when you need both.
+For timing comparisons, finish CV first and record its wall time separately.
+Time one complete fit or prediction at a time, with one application worker
+and one native thread. Separate first use from repeated predictions.
+These checks address numerical correctness. Held-out accuracy can rise or
+fall even after retuning. Compare policies on representative data kept out
+of calibration and fitting. Keep training order fixed when comparing votes
+because it determines which neighbors enter at an exact cutoff tie.
 
 ### Screening and anchor details
 
@@ -2230,6 +2926,92 @@ folds or mutate the caller's grid objects. The final full-training refit starts
 fresh. Shared-KNN calibration reuses a representation only within its training
 fold and compatible representation settings.
 
+For [checked KNN](#checked-knn), supply a direct `NMFClassifier` to the
+package helpers. Pin `knn_policy="stock"` on wrapped or subclassed NMF
+KNN estimators. During the warning period, implicit KNN still requests
+stock voting. If a wrapper, an imputer or a search first reveals an
+implicit fit inside a fold, the warning can arrive as the outer search
+returns. After a parallel fit, the caller can also identify implicit KNN
+in retained fitted children and recorded search draws. Work discarded
+in a separate worker can escape detection. Turning warnings
+into errors can then raise after the search has saved work.
+The helpers reject reachable wrapped KNN choices of
+`"checked"` or `"auto"`. They can also detect hidden checked fits and
+predictions in the current execution context, including while converting
+deferred labels. Detection and warning deduplication cannot cover
+arbitrary calls made by custom code in independent contexts, threads or
+processes.
+
+Use one effective policy across the KNN candidates in each search,
+including each model's search in `run_comparison`. A direct classifier
+grid can mix KNN, logistic regression and linear SVM under `"auto"`.
+General calibration applies candidate overrides before resolving the
+policy and uses the selected settings on refit. For shared grids and
+rank searches, set the policy on the estimator and leave it out of the
+grid. `evaluate_classifier` uses the fitted settings
+even after `set_params` queues a different policy for the next fit.
+
+A stock pipeline can include a disabled checked step or an unused checked
+remainder in a `ColumnTransformer`. The preflight uses effective replacements,
+input names, positions and masks. It preserves the input schema through
+`None` and `"passthrough"` steps. Nested bagging carries distinct reachable
+feature counts to the next column selector. For successive halving with
+`max_features` as the resource, ordinary finite grids use the scheduled
+counts, preserving the numeric types of the factor and resource bounds.
+If an outer search varies the schedule, preflight combines the
+reachable widths. A distribution that can change an input width, more
+than 4,096 combinations of schedule settings or more than 4,096 iteration
+powers leave the width uncertain. A distribution that supplies the policy,
+a whole estimator or its search space can also hide a checked choice.
+A sampled resource name can change an inner search's schedule, even
+when the inner grid replaces the estimator. It can also change an iterative imputer's
+`max_iter` from zero to a positive count and enable its estimator.
+Use explicit choices in these cases. For a nested search, use a plain
+dictionary for its grid. Scikit-learn can fit an ordered mapping that the
+package cannot record as a reusable estimator configuration.
+Randomized searches recognize
+declared sampling methods even on lists. An unrelated seed distribution
+leaves the requested number of draws known. A list or tuple subclass
+with custom iteration, indexing or length can hide different choices on
+a policy or estimator axis. Custom grid views, step containers or column
+selections can likewise leave choices unresolved. Use ordinary lists,
+tuples and plain dictionaries for these choices. Custom attribute lookup or
+a conditional method can obscure whether sampling takes place. Preflight
+checks both draw counts when the finite length is known. Otherwise it
+treats the affected choices or counts as uncertain without invoking the
+lookup. If a checked branch may run
+because of an unknown width, a callback or an earlier transformation,
+remove that branch before calibration. Preflight does not run user code to
+predict the selected columns.
+
+An unresolved choice raises a distinct error even if the sampler always
+returns stock estimators. For example, a sampler's configuration alone
+cannot tell preflight what its `rvs` method will return. Preflight leaves
+the random stream untouched. For a nested randomized search over the
+last step of a stock pipeline named `head`, replace a constant estimator
+sampler with a finite grid such as
+`{"head": [NMFClassifier(knn_policy="stock", screening="none", random_state=13)]}`.
+A policy axis can likewise use `{"head__knn_policy": ["stock"]}`.
+If all axes become finite, sampling switches to draws without replacement.
+Revisit the draw count, probabilities and seed when making this change.
+
+Checked searches record `knn_decision` in the checkpoint identity, including
+the rule, backend, implementation and relevant runtime settings. In a
+mixed search, `checked_indices` identifies the checked candidates. Start
+a new checkpoint when these settings change. Completed checked predictions
+record the execution route under `knn_decision` in the fold record or
+evaluation diagnostics. Replay checks the fitted width and
+effective neighbor count independently of their display text. General
+calibration keeps the observed dimensions with each candidate and checks
+them against every recorded fold and the selected evaluation. A checked
+fit converts integral neighbor counts to a Python integer. The integer
+and index conversions must agree when both are available.
+For a categorical rank in a standalone shared grid, the recorded width of
+the fitted representation supplies the dimension during replay. Bounded
+rank searches still require compatible integer and index conversions.
+A checked execution failure interrupts calibration and cannot
+qualify a candidate or trigger a majority-class substitution.
+
 Keep `y` fixed throughout `calibration_search`, including in callbacks or
 other code that shares the target array. For object labels, equality matters
 as well as the displayed value. Replacing a string with a subclass that displays
@@ -2263,6 +3045,12 @@ for estimator-valued parameters are display descriptions, not executable
 estimators to reconstruct from text. Resume uses the supplied original grid.
 
 ### Reading a completed calibration result
+
+**Check the refit before using reserved data.** A valid full-data fit can
+select different features and anchors from the fold fits. In one SPA example
+every fold scored 100%, yet the refitted linear SVM classified only 58.48%
+of its training rows correctly. [Run the training-only refit check](spa-refit.md)
+to compare the two scores and inspect the selected columns.
 
 | Call | Checkpoint argument | How to identify the selection |
 | --- | --- | --- |
@@ -2874,6 +3662,11 @@ have no usable mean; a search without a qualified selection reports a null
 selected mean. Metric-specific aliases name only the metric actually used:
 accuracy scores are never stored under `balanced_accuracy` keys.
 
+For a direct SPA model with a linear SVM, [compare `selected_mean_score`
+with the refit's training score](spa-refit.md) using the same metric.
+The mean describes the validation folds. The full-data refit learns its
+own representation and can perform quite differently.
+
 In the original research workspace, three private helpers requested balanced
 accuracy for both initial calibration and refinement to match the criterion
 used to select winners. The study scripts were `scripts/dataset_search_support.py`,
@@ -2940,6 +3733,8 @@ conversion each have their own observation scope. A context saved during
 The prediction timer ends when `predict` returns. The scoring metric runs
 after the conversion scope closes.
 
+### Calibration workers
+
 For ordinary SPA projections, calibration can qualify a fold or full-data
 refit while using the requested worker processes. Each eligible numerical
 block returns its own convergence-warning observation with its coordinates.
@@ -2948,6 +3743,41 @@ pool. Compatible projections can reuse it across folds and refit. An unrelated
 job's previous convergence warning in the application's pool therefore does
 not disqualify these candidates. The search releases its workers when it exits.
 Two simultaneous searches can each allocate their requested workers.
+
+Calibration checks the options that reach Joblib's executor factory. A
+redundant idle timeout can still use private workers when it matches the
+resolved timeout and the transport is verified. If a backend supplies
+`prewarm=False` during setup, calibration can count the blocks on a
+verified private queue.
+
+Joblib reconstructs projection inputs before the numerical block starts
+observing warnings. On both private and shared workers, calibration checks
+the startup options and the array readers that each batch uses. Arrays
+sent directly and arrays read from temporary files can use different
+readers in the same batch. Reusing a file requires evidence about how it
+was written and a check of the current reader. If the only uncertainty
+concerned a reader, a later transfer in the same managed context can
+qualify after calibration verifies the original file, its supported
+numeric array format and the current reader. This check uses the stored
+snapshot and assumes Joblib retains control of the file throughout the
+read. The earlier observation remains incomplete. A custom serializer
+that can replace a reader during dispatch also leaves coverage incomplete.
+Replacing a reader that the batch never uses does not by itself
+disqualify the result.
+
+A missing observation or an unverified transfer leaves coverage
+incomplete. These checks assume that the inspected bindings stay stable
+during serialization and that workers use matching dependency code.
+
+Explicit worker initializers, their arguments and custom serialization
+settings use Joblib's ordinary dispatch. This includes an explicit
+`initializer=None` or `initargs=()` supplied during backend configuration.
+
+Ordinary dispatch can queue behind busy application jobs or wait for them
+to finish before replacing the shared workers. The application's next
+submission can then run with the replacement workers' startup settings.
+Avoid making those jobs wait for calibration to finish. If they depend on
+the search, use `projection_workers=1` for caller-side projection.
 
 Setup performed only inside an existing application worker, including a local
 solver patch or warning filter, does not carry over to a newly started search
@@ -2986,8 +3816,9 @@ a tool subscribes only to local events under its own ID.
 
 On CPython 3.12 and 3.13, a monitoring tool can release its ID while
 leaving a callback active on a particular function. Calibration checks the
-SPA block, its projection and solver entry points, and SciPy's NNLS function
-and its Python wrappers. A callback on another dependency function can
+SPA block, its projection and solver entry points, and SciPy's `nnls` and
+`lsq_linear` functions and their Python wrappers. A callback on another
+dependency function can
 escape those checks. Clearing the tool's events and callbacks in each worker
 before releasing its ID prevents this leftover state. CPython 3.14 and later
 perform that cleanup when the tool releases its ID.
@@ -3016,6 +3847,12 @@ On first use in a worker, the observer checks how `threadpoolctl` finds native
 providers. It recognizes the direct registry lookup used in 3.7.0 and the
 cached lookup used in 3.8.0 from the installed methods and their bindings.
 Changing the reported patch version alone does not exclude a candidate.
+When the observer first verifies either lookup's `_check_prefix` method,
+it accepts extra trailing names in the compiled name table only if it can
+prove the instructions never use them. Both the installed definition and
+the running method must match the reviewed prefix loop. Replacing the
+method or its code after verification invalidates that observation for
+subsequent discovery.
 Cached matches can still refer to a provider removed from the registry, so
 the observer checks those matches during discovery. When reusing a controller
 in the same process, it checks the active libraries and thread limiter.
@@ -3059,6 +3896,14 @@ The report preserves those scores so the reader can assess that consequence.
 Checkpoints keep the qualification rules and selections recorded by their
 writer. A new-policy search requires compatible phase evidence to resume.
 
+If `coverage_selection_reason` is `"insufficient_cv_warning_coverage"`
+because workers could not verify native provider discovery, run a fresh
+search with `projection_workers=1` to keep SPA projection in the caller.
+This does not change KNN worker settings. After a package source change,
+use a new checkpoint path to recompute eligibility. You can still read a
+compatible completed CV-only report with `load_calibration_report`.
+Its original scores and exclusions are preserved.
+
 Any failed or nonconverged required fold disqualifies its candidate. The report
 retains each attempt, parameters, warnings, folds, selected dimensions, and
 timings. If no candidate qualifies in CV or all qualifying candidates fail
@@ -3071,7 +3916,10 @@ can reuse those CV folds and runs the final refit stage again. With `refit=False
 `selected_parameters=None` identifies the absence of a qualified candidate.
 
 Process-local contention raises `supervised_nmf.ConcurrentOperationError`
-directly. The caller can retry the search after the competing call finishes.
+directly. If an independent call caused the conflict, retry after it
+finishes. If the search itself started concurrent fits in threads, an
+unchanged retry can repeat the conflict. See [cross-validation with
+scikit-learn](#cross-validation-with-scikit-learn).
 
 `CalibrationFallbackWarning` applies only to standalone refitting.
 `run_comparison` returns a report with an `is_fallback` field for each model,
@@ -3109,10 +3957,14 @@ For example, a stock rank-one NMF step followed by an SVM with a fitted
 intercept requires two parameters. The check uses the effective grid rank
 through nested pipelines and passthrough steps. An intervening transform
 of unknown output width prevents this inference.
-New SVM evidence uses version 3. The reader validates the correction
-method against the fitted dimensions and checks work and iteration
-counts against the limits. Earlier reports retain their original width
-restrictions and warning definitions. Start a new checkpoint after
+New SVM evidence uses version 5. The reader checks the correction
+method against the fitted dimensions and reconstructs the work and
+iteration limits from the recorded counts and centered probe decision.
+Counts alone cannot establish which rows were active or whether the
+scores triggered the probe. The reader applies the original rules to
+older reports. Version 4 reserved the centered probe up front whenever
+`n*p <= 1,000,000`, even without an intercept. Version 3 refused SVD
+correction above the full-design limit. Start a new checkpoint after
 changing the policy, tolerance or package source.
 
 ### Resuming a calibration search
@@ -3667,8 +4519,8 @@ rather than probabilities.
 The commands below exercise a paired development comparison:
 
 ```powershell
-python examples/compare_simulation.py --quick --output runs
-python examples/compare_simulation.py --scenario xor --seeds 1 2 3 --output runs
+python examples/compare_simulation.py --quick --knn-policy checked --output runs
+python examples/compare_simulation.py --scenario xor --seeds 1 2 3 --knn-policy checked --output runs
 python examples/compare_simulation.py --quick --classifier linear_svm --svm-policy recover --output runs
 ```
 
@@ -3693,8 +4545,23 @@ explicit grid. Tune unscreened NMF independently, and use the same saved folds
 for paired method comparisons. `comparison_models()` includes independently
 tuned `screened_mu_absolute` and `screened_mu_percentile` alongside the existing
 CD, SPA, PCA and screening-only comparisons. The raw KNN, majority-class and
-unscreened-CD baselines remain available. New CD/MU comparison estimators use
-training-mean units, including `unscreened_cd_nmf`. To compare the earlier
+unscreened-CD baselines remain available. In KNN comparisons,
+`comparison_models()` uses implicit stock voting for the NMF models,
+including `unscreened_cd_nmf`. Use `comparison_models(knn_policy="checked")`
+to opt in or `comparison_models(knn_policy="stock")` to keep stock voting
+explicitly. Raw, screening-only and screened PCA baselines retain native
+scikit-learn KNN.
+
+The simulation and CelebA comparison examples accept `--knn-policy stock`,
+`--knn-policy checked` or `--knn-policy auto` with `--classifier knn`.
+They record explicit choices in `configuration.json`. A per-model grid
+can override the constructor choice. Use `"auto"` for a grid that switches
+between KNN and other heads. The comparison factory ignores the KNN option
+when initialized for logistic regression or linear SVM. If a grid switches
+one of those models to KNN, set `knn_policy` in the grid.
+
+New CD/MU comparison estimators use training-mean units, including
+`unscreened_cd_nmf`. To compare the earlier
 input convention, set `nmf_input_scaling="raw"` on the corresponding estimators
 before tuning. Reproducing a frozen study also requires its archived source,
 split and configuration. CD, SPA and MU, and
@@ -3762,6 +4629,21 @@ parameters and the attribute-specific evaluation requirements.
 
 ## Explicit grids with shared representations
 
+When resuming a shared grid or rank search, the package checks each saved
+neighbor score against its requested metric and validation fold before
+ranking candidates. For example, accuracy on ten rows must be a multiple
+of 0.1. Even a record with a matching checksum can fail this check. The
+Linux completed-work shortcut can defer a nonfinite or extremely small
+positive score to ordinary replay. Ordinary replay raises `ValueError` for
+an invalid score before computing summary statistics. Shared replay uses
+the current class counts to check balanced accuracy. On large folds it can
+examine many ways of distributing correct predictions between classes,
+rounding each recall before taking the mean. For many possible pairs,
+it tries a few spread across the range first. A miss still requires checking
+all remaining possibilities. General calibration reports
+keep a bounded search and can require recorded correct counts. Use a fresh
+checkpoint directory to rerun a corrupted study.
+
 The [runnable SPA/KNN example](../examples/shared_knn_tuning.py) compares two
 ranks and four neighbor counts with one projection worker per fit. It ranks
 candidates by balanced accuracy on the training folds.
@@ -3797,12 +4679,26 @@ other KNN settings stay fixed within this grid.
 Use `calibration_search` for logistic regression or linear SVM, including
 pipelines that fit an SVM in a transformation before the final KNN. The
 shared KNN helper does not enforce SVM policy across pipeline steps.
-For SD KNN, the fitted training-fold scaler is reused across K values and
-applied once to each validation representation.
+For SD KNN, the fitted training-fold scaler is reused across neighbor counts.
 `knn_normalization` stays fixed within one shared grid; changing the metric
 requires a separate declared comparison.
 
-Version 0.3.0 also shares Euclidean neighbor queries among
+**Checked grids** share the fitted training
+coordinates and the validation projection. Each feasible neighbor count
+applies the optional scaler to that projection once and makes its own
+checked decision, including any fixed
+threshold. The same rule applies in rank expansions. With at least 16
+feasible counts below the training size, a fold can sort and reuse
+estimates of squared distance for unchanged coordinates. The temporary
+arrays retain at most 12 MiB per fold. Every count still verifies its own
+neighborhood and vote. A reusable distance table that fits within the
+fold budget takes precedence over a deferred index. Preparation of shared
+estimates or a deferred index is charged to
+`knn_reuse_setup_seconds`. Each count's `prediction_seconds` excludes this
+setup and includes its checks and decision.
+
+**Stock grids** apply any SD scaler once to the shared validation
+representation. Since version 0.3.0 they also share Euclidean neighbor queries among
 compatible fitted KNN heads. Callable weights, other metrics, sparse inputs,
 unknown backends and uncertain distance/vote boundaries use each selected-k
 public estimator on the whole original query batch. This internal adapter
@@ -3846,7 +4742,8 @@ scikit-learn does not expose usable fitted coordinates, calibration raises
 `RuntimeError` and leaves the affected fold available to retry. Completed folds
 can be reused once the coordinates are available under the same source and
 runtime identity. The shared grid fits the pipeline once per representation
-and fold using `n_neighbors=1`. It requires one final KNN fit on the fold
+and fold using `n_neighbors=1` for stock KNN or the smallest declared
+count for checked KNN. It requires one final KNN fit on the fold
 labels after preprocessing. On validation rows it calls each active
 intermediate step's `transform` in prediction order. An intermediate step
 can supply `fit_transform` and `transform` without a separate `fit` method.
@@ -3894,8 +4791,11 @@ endpoint, not a recommendation to choose it: select neighbor counts through
 the declared training-only comparison. The full-training count can differ
 between folds; a count exceeding a fold's training size remains invalid.
 
-Eligible dense Euclidean grids can reuse this result without a redundant
-full-size prediction query. In the fixed shared-grid call sequence, a brute
+**Checked KNN** counts class labels directly for a full uniform vote.
+It still validates each query and performs any required diagnostics.
+
+**Stock KNN** can reuse this result in eligible dense Euclidean grids
+without a redundant full-size prediction query. In the fixed shared-grid call sequence, a brute
 query can request only enough neighbors to serve the smaller counts and their
 boundary checks. A sole full-size head still performs a real one-neighbor
 query before producing the full-training votes. Native input validation,

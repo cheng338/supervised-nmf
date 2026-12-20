@@ -28,7 +28,7 @@ Y = np.array([0, 0, 1, 1])
 
 
 def estimator(solver, **kwargs):
-    return NMFClassifier(n_components=1, n_neighbors=1, random_state=42, solver=solver,
+    return NMFClassifier(knn_policy="stock", n_components=1, n_neighbors=1, random_state=42, solver=solver,
                          max_iter=20, tol=0., screening="none", **kwargs)
 
 

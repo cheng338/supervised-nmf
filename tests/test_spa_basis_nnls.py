@@ -5,6 +5,7 @@ The other cases retain the numerical-domain and failed-refit behavior of the
 public estimator while exercising more than 32 feature columns.
 """
 
+from fractions import Fraction
 import pickle
 
 import numpy as np
@@ -108,10 +109,8 @@ def test_basis_fit_preserves_public_solver_domain_for_wide_exponent_span():
         for column in range(X.shape[1])
     ])
     assert set(model.anchor_indices_) == set(range(4))
-    np.testing.assert_array_equal(model.components_, reference)
-    np.testing.assert_allclose(
-        model.components_[:, model.anchor_indices_], np.eye(4), rtol=0, atol=1e-14
-    )
+    np.testing.assert_array_equal(model.components_[:, 4:], reference[:, 4:])
+    np.testing.assert_array_equal(model.components_[:, model.anchor_indices_], np.eye(4))
     assert model.components_.flags.c_contiguous
     np.testing.assert_array_equal(X, original)
     assert not X.flags.writeable
@@ -129,12 +128,34 @@ def test_ill_conditioned_basis_uses_public_solver_without_normal_equations(monke
         raise AssertionError("ill-conditioned basis must use public NNLS")
 
     monkeypatch.setattr(_nnls, "_batched_block", unexpected_batch)
+    prior = []
+    refine = _nnls._pair_refine
+
+    def observe(design, rows, values, *args):
+        prior.append(values.copy())
+        return refine(design, rows, values, *args)
+
+    monkeypatch.setattr(_nnls, "_pair_refine", observe)
     model = FeatureSPA(2, nnls_max_iter=20000).fit(X)
     assert model.original_anchor_condition_ > 1e4
     reference = np.column_stack([
         nnls(model.fit_coordinates_, column, maxiter=20000)[0] for column in X.T
     ])
-    np.testing.assert_array_equal(model.components_, reference)
+    np.testing.assert_array_equal(prior[0].T, reference)
+    # Orthogonalize the stored anchors independently in rational arithmetic.
+    u, v = [list(map(Fraction, a)) for a in model.fit_coordinates_.T]
+
+    def dot(a, b):
+        return sum(x*y for x, y in zip(a, b, strict=True))
+
+    scale = dot(u, v) / dot(u, u)
+    w = [b - scale*a for a, b in zip(u, v, strict=True)]
+    for col, target in enumerate(X.T):
+        b = list(map(Fraction, target))
+        t = dot(w, b) / dot(w, w)
+        s = dot(u, b) / dot(u, u) - scale*t
+        assert min(s, t) >= 0
+        np.testing.assert_array_equal(model.components_[:, col], [float(s), float(t)])
     np.testing.assert_array_equal(X, before)
 
 

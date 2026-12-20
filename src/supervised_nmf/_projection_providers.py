@@ -117,6 +117,58 @@ def _limiter_bindings():
     ])
 
 
+class _PrefixReference:
+    def _check_prefix(self, library_basename, filename_prefixes):
+        """Compile the reviewed prefix loop on the running interpreter."""
+        for prefix in filename_prefixes:
+            if library_basename.startswith(prefix):
+                return prefix
+        return None
+
+
+def _prefix_with_unused_names(method, qualified, code):
+    """Check the two prefix lookups once, before retaining their live bindings."""
+    import __future__
+    from ._neighbors import _installed_query_code
+
+    if (type(method) is not FunctionType or method.__globals__ is not vars(threadpoolctl)
+            or method.__defaults__ is not None or method.__kwdefaults__ is not None
+            or method.__closure__ is not None):
+        return False
+    # Equality on subclasses can run application code during verification.
+    if (type(code.co_name) is not str or type(code.co_qualname) is not str
+            or type(code.co_filename) is not str or type(code.co_code) is not bytes
+            or type(code.co_linetable) is not bytes or type(code.co_exceptiontable) is not bytes
+            or type(code.co_consts) is not tuple or type(code.co_varnames) is not tuple
+            or any(type(name) is not str for name in code.co_names + code.co_varnames)):
+        return False
+    installed = _installed_query_code(threadpoolctl, all_definitions=True).get(qualified)
+    if installed is None or code.co_names[:len(installed.co_names)] != installed.co_names:
+        return False
+    # The executable instructions have the same operands as this reference.
+    # They can use only the first name. The docstring is never loaded.
+    ref = _PrefixReference._check_prefix.__code__
+    if ref.co_names != ("startswith",) or not code.co_names or code.co_names[0] != "startswith":
+        return False
+    for candidate in (installed, code):
+        if (candidate.co_name != "_check_prefix" or candidate.co_qualname != qualified
+                or candidate.co_names[:1] != ref.co_names
+                or candidate.co_code != ref.co_code
+                or candidate.co_exceptiontable != ref.co_exceptiontable
+                or candidate.co_varnames != ref.co_varnames
+                or candidate.co_freevars or candidate.co_cellvars
+                or candidate.co_argcount != ref.co_argcount or candidate.co_posonlyargcount
+                or candidate.co_kwonlyargcount or candidate.co_stacksize != ref.co_stacksize
+                or candidate.co_flags & ~__future__.annotations.compiler_flag != ref.co_flags
+                or len(candidate.co_consts) != len(ref.co_consts)
+                or any(type(a) is not type(b) for a, b in zip(candidate.co_consts, ref.co_consts))):
+            return False
+    return (code.co_filename == installed.co_filename and code.co_flags == installed.co_flags
+            and code.co_consts == installed.co_consts
+            and code.co_firstlineno == installed.co_firstlineno
+            and code.co_linetable == installed.co_linetable)
+
+
 def _verified_methods(methods):
     # A replacement can retain the same name or even refer to the registry
     # while consulting another provider store. Check the installed definition
@@ -128,10 +180,18 @@ def _verified_methods(methods):
                 return ()
             method = vars(owner).get(name)
             qualified = name if owner is threadpoolctl else f"{owner.__name__}.{name}"
-            if not _installed(method, threadpoolctl, qualified):
+            if type(method) is not FunctionType:
                 return ()
             code = method.__code__
-            if dependencies is not None and set(code.co_names) != dependencies:
+            if name == "_check_prefix" and type(code.co_names) is not tuple:
+                return ()
+            if (name == "_check_prefix" and dependencies == {"startswith"}
+                    and owner is (_CONTROLLER if _CACHE_CLASS is None else _CACHE_CLASS)
+                    and len(code.co_names) > 1):
+                if not _prefix_with_unused_names(method, qualified, code):
+                    return ()
+            elif (not _installed(method, threadpoolctl, qualified)
+                  or dependencies is not None and set(code.co_names) != dependencies):
                 return ()
             bindings.append((owner, name, method, code))
     except Exception:

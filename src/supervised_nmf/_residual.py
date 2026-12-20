@@ -155,4 +155,13 @@ def reconstruction_error(X, coordinates, components):
                         return value
         except FloatingPointError:
             pass
+    if (type(X) is type(coordinates) is type(components) is np.ndarray
+            and X.dtype == coordinates.dtype == components.dtype == np.float64
+            and X.flags.c_contiguous and X.ndim == coordinates.ndim == components.ndim == 2
+            and X.shape == (coordinates.shape[0], components.shape[1])):
+        # The product is private. Keep the full C-order GEMM, difference
+        # and norm reduction without allocating a second residual array.
+        product = coordinates @ components
+        np.subtract(X, product, out=product)
+        return float(np.linalg.norm(product))
     return float(np.linalg.norm(X - coordinates @ components))

@@ -28,7 +28,9 @@ import warnings
 ROOT = Path(__file__).resolve().parents[1]
 _EXPERIMENTAL_SOURCE = ROOT / "scripts" / "experimental_nmf.py"
 _EXPERIMENTAL_ORIGIN = str(_EXPERIMENTAL_SOURCE)
-sys.path.insert(0, str(ROOT / "src"))
+# Spawned workers inherit the package root selected by the coordinator.
+if __name__ != "__mp_main__" and multiprocessing.parent_process() is None:
+    sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import numpy as np
@@ -49,7 +51,7 @@ from supervised_nmf.evaluation import (
 from supervised_nmf.screening import BinaryScreening
 from supervised_nmf.study import (
     _calibration_knn_grid, _checkpoint_lock, _cv_wall_attempt, _cv_work_pending, _evaluation_cv_repairs, _frozen_study_cv,
-    _initialized_provenance, _protocol_cv_chunks, _read_receipt, _replay_frozen_cv, _runtime_identity as _calibration_runtime,
+    _initialized_provenance, _protocol_cv_chunks, _read_receipt, _replay_frozen_cv,
     _seal_study_cv, _time_study_fit, _write_receipt, calibration_knn_grid,
 )
 import profile_celeba_stages as _profile_helper
@@ -103,7 +105,8 @@ def _sources(extra_paths=()):
                 != sources.get("experimental_nmf.py")):
             raise ValueError("Loaded experimental_nmf.py differs from this study source; "
                              "restart the interpreter before continuing this study.")
-    return {"package_source_sha256": environment["source_sha256"],
+    return {"package_root": _profile_helper._package_root(),
+            "package_source_sha256": environment["source_sha256"],
             "runner_source_sha256": sources,
             "extra_sources_sha256": {str(Path(p).resolve()): _file_hash(p) for p in extra_paths},
             "runtime": _runtime_identity(environment)}
@@ -115,6 +118,8 @@ def _check_source(expected):
 
 
 def _validate_protocol(protocol):
+    if protocol.get("knn_policy", "stock") != "stock":
+        raise ValueError("This fixed study requires knn_policy='stock'.")
     if (protocol.get("schema_version") != 1 or protocol.get("author") != "Chang Cheng"
             or protocol.get("cv") != 5 or protocol.get("native_threads") != 1):
         raise ValueError("Protocol requires schema 1, Chang Cheng authorship, five folds and native_threads=1.")
@@ -299,6 +304,8 @@ def _preflight(X, y, seed, thresholds):
 
 
 def _plan(job, grid, preflight):
+    if job.get("knn_policy", "stock") != "stock":
+        raise ValueError("This fixed study requires knn_policy='stock'.")
     method = job["method"]
     is_nmf = method in NMF_METHODS
     rank_key = "n_components" if is_nmf else ("nmf__n_components" if method in EXPERIMENTAL_METHODS else "pca__n_components")
@@ -414,6 +421,8 @@ def _experimental_module(*, verify_source=True):
 
 
 def _estimator(job):
+    if job.get("knn_policy", "stock") != "stock":
+        raise ValueError("This fixed study requires knn_policy='stock'.")
     if job["method"] in EXPERIMENTAL_METHODS:
         if job["method"] == "screened_mu_absolute":
             decomposition = NMF(solver="mu", init="nndsvda", random_state=job["seed"],
@@ -424,7 +433,8 @@ def _estimator(job):
                                     nnls_max_iter=job.get("anls_nnls_max_iter"), nnls_tol=job.get("anls_nnls_tol", 1e-10))
         return Pipeline([("screen", BinaryScreening(screening="absolute")), ("nmf", decomposition),
                          ("knn", KNeighborsClassifier(n_jobs=1))])
-    return comparison_models(random_state=job["seed"], max_iter=job["max_iter"], tol=job["tol"])[job["method"]][0]
+    return comparison_models(random_state=job["seed"], max_iter=job["max_iter"], tol=job["tol"],
+                             knn_policy="stock")[job["method"]][0]
 
 
 def _worker(work, *, reuse_only=False, _frozen_report=None):
@@ -472,10 +482,10 @@ def aggregate_cv(output, configuration, *, require_complete=False):
             calibration = identity["calibration"]
             expected = list(ParameterGrid(chunk["grid"]))
             estimator = _estimator(job)
-            expected_runtime = _calibration_runtime(estimator, 1, expected)
             expected_configuration = configuration_identity({"estimator": estimator,
                                                              "candidates": expected})
-            if (_read_receipt(path.parent / "identity.json") != identity or report["state"] != "cv_completed"
+            if (_digest(_read_receipt(path.parent / "identity.json")) != report["fingerprint"]
+                    or report["state"] != "cv_completed"
                     or report.get("schema_version") != 4 or identity.get("schema_version") != 4
                     or calibration.get("identity_schema") != 2
                     or any(record.get("scoring") != "balanced_accuracy"
@@ -485,7 +495,7 @@ def aggregate_cv(output, configuration, *, require_complete=False):
                     or calibration["threads"] != 1 or calibration["refit"] is not False
                     or calibration.get("implementation_source") != implementation_sources(estimator, expected)
                     or calibration["source_sha256"] != configuration["sources"]["package_source_sha256"]
-                    or identity["runtime"] != expected_runtime
+                    or not _profile_helper._cv_runtime_matches(identity, estimator, expected)
                     or _digest(identity["folds"]) != plan["fold_indices_sha256"]
                     or [row["parameters"] for row in report["candidates"]] != expected):
                 raise ValueError(f"CV checkpoint identity or grid coverage differs: {path}")
@@ -543,7 +553,7 @@ def run_cv(output, configuration, *, workers=None, execution=None):
                                workers=workers, native_threads=1)
     cv_timing = None
     try:
-        with attempt as cv_timing:
+        with attempt as cv_timing, _profile_helper._cv_worker_imports():
             if pins is not None:
                 repairs, repair_pins = _evaluation_cv_repairs(chunks, directories, pins)
                 for _ in _replay_frozen_cv(repairs, repair_pins, _worker, workers):
@@ -589,7 +599,7 @@ def _profile(estimator, X, y, Xv, yv, *, reference, sample_ids):
     model, caught, projection = clone(estimator), [], None
     record = {"status": "failed", "exact_prediction_match": False,
               "timing": {"total_fit_seconds": None, "prediction_seconds": None}, "evaluation": None}
-    with _StageProfiler() as meter:
+    with _StageProfiler(knn_control=True) as meter:
         decomposition_type = type(estimator.named_steps["nmf"])
         if decomposition_type is not NMF:
             meter._wrap(decomposition_type, "fit_transform", {"fit": "decomposition_fit_seconds"})
@@ -716,8 +726,9 @@ def _verified_evaluation_cv(output, configuration):
     chunks, directories = _protocol_cv_chunks(output, configuration)
     pins = _frozen_study_cv(output, configuration, directories)
     repairs, repair_pins = _evaluation_cv_repairs(chunks, directories, pins)
-    for _ in _replay_frozen_cv(repairs, repair_pins, _worker, 1):
-        pass
+    with _profile_helper._cv_worker_imports():
+        for _ in _replay_frozen_cv(repairs, repair_pins, _worker, 1):
+            pass
     cv = aggregate_cv(output, configuration, require_complete=True)
     _seal_study_cv(output, configuration, directories)
     return cv

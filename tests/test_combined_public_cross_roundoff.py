@@ -217,8 +217,9 @@ def test_native_large_rank_zero_and_representability_boundaries(
 
 @pytest.mark.parametrize("height,rank,batch_size", [(37, 9, 17), (61, 20, 21)])
 @pytest.mark.parametrize("layout", ["canonical-full", "c-rows-tail", "strided-target-tail"])
+@pytest.mark.parametrize("solver", ["auto", "batched"])
 def test_actual_public_full_and_tail_blocks_keep_cross_masks_and_fallback_exact(
-        monkeypatch, native_route, height, rank, batch_size, layout):
+        monkeypatch, native_route, height, rank, batch_size, layout, solver):
     rng = np.random.default_rng(51273 + rank)
     design = np.array(rng.uniform(0., .25, (height, rank)) + np.eye(height, rank), order="C")
     count = 37 if layout == "canonical-full" else 2 * batch_size + 9
@@ -239,7 +240,7 @@ def test_actual_public_full_and_tail_blocks_keep_cross_masks_and_fallback_exact(
         batches, admissions, fallback = [], [], []
 
         def solve(a, b, gram, cap, *, matmul):
-            assert cap == 3 * rank and matmul is selected
+            assert cap == (2 if solver == "auto" else 3 * rank) and matmul is selected
             result = batch(a, b, gram, cap, matmul=matmul)
             assert len(result) == 3
             batches.append((a, b, result[2], snapshot(result[2])))
@@ -276,7 +277,7 @@ def test_actual_public_full_and_tail_blocks_keep_cross_masks_and_fallback_exact(
             patch.setattr(_nnls, "_scipy_rows", reference)
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                result = _nnls.project_nnls(design, rows, solver="auto",
+                result = _nnls.project_nnls(design, rows, solver=solver,
                                              maxiter=None, batch_size=batch_size)
         assert [b.shape[1] for _, b, _, _ in batches] == (
             [count] if layout == "canonical-full" else [batch_size, batch_size, 9])

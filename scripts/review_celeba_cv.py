@@ -41,8 +41,10 @@ def _read(path, root, hashes, receipt=False):
 
 def _models_and_chunks(configuration):
     settings = configuration["grid"]
+    if settings.get("knn_policy", "stock") != "stock":
+        raise ValueError("This fixed CelebA study requires knn_policy='stock'.")
     models = comparison_models(random_state=configuration["seed"],
-                               max_iter=settings["max_iter"], tol=settings["tol"])
+                               max_iter=settings["max_iter"], tol=settings["tol"], knn_policy="stock")
     chunks = {}
     for name, (estimator, initial) in models.items():
         grid = {key: settings[key.rsplit("__", 1)[-1]] for key in initial}

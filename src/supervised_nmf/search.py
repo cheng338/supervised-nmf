@@ -14,6 +14,7 @@ from sklearn.decomposition import PCA
 from sklearn.model_selection import ParameterGrid
 from sklearn.pipeline import Pipeline
 
+from ._knn_policy import migration_operation
 from .classifier import NMFClassifier
 from ._calibration import _validate_scoring
 from ._calibration_coverage import _KNN_WARNING_POLICY, set_coverage_leader
@@ -95,6 +96,7 @@ def _physical_limit(estimator, parameters, parameter, candidate, X, folds):
     return min(limits), evidence
 
 
+@migration_operation
 def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
                             cv=_CVDefault.OMITTED, seed=0, threads=1, checkpoint_dir,
                             max_expansions=2, max_rank=None, groups=None,
@@ -144,10 +146,16 @@ def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
     max_expansions = _positive_integer(max_expansions, "max_expansions", minimum=0)
     if max_rank is not None:
         max_rank = _positive_integer(max_rank, "max_rank")
+    from ._knn_policy import search_decision
+
     candidates = list(ParameterGrid(param_grid))
+    if type(estimator) is NMFClassifier and any(
+            "knn_policy" in params for params in candidates):
+        raise ValueError("Set the KNN policy on the rank-search estimator.")
     raw_y = y
     feature_names = _input_feature_names(X)
     X, _, y = _check_labeled_data(X, y)
+    search_decision(estimator, candidates, X=X, feature_names=feature_names)
     _validate_class_labels(raw_y, y)
     # Validate before a custom clone can hide the original implementation.
     rng_limits = []
@@ -164,7 +172,7 @@ def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
     data_ids = validate_metadata(data_ids, len(y), name="data_ids", unique=True)
     pairs = build_cv_folds(X, y, cv=cv, seed=seed, groups=groups, folds=folds)
     cv = len(pairs)
-    runtime = _runtime_identity(estimator, threads, candidates)
+    runtime = _runtime_identity(estimator, threads, candidates, X=X, feature_names=feature_names)
     identity = _jsonable({
         "schema_version": 2, "method": "bounded_coordinate_rank_expansion",
         "projection_warning_policy": _PROJECTION_WARNING_POLICY,
@@ -192,10 +200,15 @@ def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
     highest_attempted = initial_maximum
     expansions = 0
     stage_grid = param_grid
+
+    def same_identity(saved):
+        return (saved == identity and
+                ("knn_decision" not in runtime or _digest(saved) == fingerprint))
+
     with _checkpoint_lock(directory):
         manifest = directory / "identity.json"
         if manifest.exists():
-            if _read_receipt(manifest) != identity:
+            if not same_identity(_read_receipt(manifest)):
                 raise ValueError("Rank-search checkpoint is incompatible with these data, folds, settings, source or runtime.")
             if "unverified scalar owner" in rng_limits:
                 raise ValueError("Cannot verify the backing storage of a captured NumPy scalar in this saved rank search.")
@@ -221,7 +234,7 @@ def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
             stage_fingerprints = {}
             if (directory / "report.json").exists():
                 saved_report = _read_receipt(directory / "report.json")
-                if saved_report.get("fingerprint") != fingerprint or saved_report.get("identity") != identity:
+                if saved_report.get("fingerprint") != fingerprint or not same_identity(saved_report.get("identity")):
                     raise ValueError("Existing rank-search evidence belongs to a different identity. Use a fresh directory.")
                 stage_fingerprints = {f"stage-{index:03d}": stage["fingerprint"]
                                       for index, stage in enumerate(saved_report["stages"])}
@@ -238,7 +251,7 @@ def calibration_rank_search(estimator, param_grid, X, y, *, rank_parameter=None,
                         raise ValueError("Saved rank-search stages require their original rank-search identity.")
             _write_receipt(manifest, identity)
         while True:
-            if _runtime_identity(estimator, threads, candidates) != runtime:
+            if _runtime_identity(estimator, threads, candidates, X=X, feature_names=feature_names) != runtime:
                 raise ValueError("Source or numerical runtime changed during rank search.")
             stage_parameters = list(ParameterGrid(stage_grid))
             stage_options = {"_reuse_only": True} if _require_completed else {}

@@ -5,12 +5,16 @@ decision on uncertain batches; it never moves a voting threshold to break a tie.
 """
 
 import copyreg
+import math
+from heapq import nsmallest
+from operator import mul
 import pickle
 import sys
 import time
 import warnings
 from abc import ABCMeta
 from collections import ChainMap
+from enum import EnumType
 from functools import lru_cache
 from importlib.machinery import ModuleSpec, SourceFileLoader
 from inspect import getattr_static
@@ -24,8 +28,11 @@ from sklearn import __version__ as _SKLEARN_VERSION, get_config
 
 from ._concurrency import ConcurrentOperationError, warning_state_guard
 from ._input_copy import _private_head_query
-from ._knn_coverage import run_knn_query
-from ._knn_execution import _NUMPY_COUNTS, call_nmf_knn_head, check_knn_query
+from ._knn_coverage import _plain_feature_names, _plain_instance_state, run_knn_query
+from ._knn_execution import (
+    _NUMPY_COUNTS, _column_extreme, _extra_peaks, _plain_query_array, _plain_query_storage,
+    call_nmf_knn_head, check_knn_query,
+)
 from ._labels import _label_values
 
 try:
@@ -223,16 +230,22 @@ def _capture_query_function(function, module, name, slots, functions):
 def _stock_tree_state(state):
     classes, constraint_cell, wrapper, raw, interval_type = state
     wrapper_fields, raw_fields = vars(wrapper), vars(raw)
-    for namespace, allowed, delayed_wrapper in classes:
+    for namespace, allowed in classes:
         if any(type(key) is not str for key in namespace):
             return False
         if not namespace.keys() <= allowed:
-            # Pickling the delayed task can populate copyreg's empty slot-name
-            # cache. It remains inert in subsequent serial and parallel calls.
-            cached = namespace.get("__slotnames__")
-            if (not delayed_wrapper or type(cached) is not list or cached
-                    or namespace.keys() - allowed != {"__slotnames__"}):
-                return False
+            # Reading class annotations can add an empty dictionary.
+            # Copying or pickling either class can cache an empty slot list.
+            extra = namespace.keys() - allowed
+            if "__annotations__" in extra:
+                annotations = namespace["__annotations__"]
+                if type(annotations) is not dict or annotations:
+                    return False
+                extra.remove("__annotations__")
+            if extra:
+                cached = namespace.get("__slotnames__")
+                if type(cached) is not list or cached or extra != {"__slotnames__"}:
+                    return False
     if (type(wrapper_fields) is not dict or type(raw_fields) is not dict
             or any(type(key) is not str for ns in (wrapper_fields, raw_fields) for key in ns)
             or wrapper_fields.get("__wrapped__") is not raw
@@ -481,7 +494,7 @@ def _capture_tree_bindings(slots, functions, hierarchies, cells):
     generator, constraints, prefer_skip = slices.__closure__
     cells.extend(((generator, raw), (prefer_skip, True)))
     task_fields = _TREE_CLASS_METADATA | {"__dict__", "__weakref__", *task_methods}
-    classes = ((namespace, _SKLEARN_PARALLEL_FIELDS, False), (task_namespace, task_fields, True))
+    classes = ((namespace, _SKLEARN_PARALLEL_FIELDS), (task_namespace, task_fields))
     state = classes, constraints, slices, raw, vars(_param_validation)["Interval"]
     if all(cell.cell_contents is value for cell, value in cells) and _stock_tree_state(state):
         return state
@@ -902,22 +915,31 @@ def _stock_task_reducers(classes, dtypes, *, queue=None):
     return True
 
 
-def _process_tree_storage(tree, method, count_type, query_dtype):
-    """Qualify the mutable public wrapper before reading its compiled pickle state."""
-    from sklearn.metrics import _dist_metrics
-
+def _compiled_tree_base(tree, method):
+    """Identify sklearn's immutable implementation behind the public tree class."""
     name = "KDTree" if method == "kd_tree" else "BallTree"
     module_name = "sklearn.neighbors._" + method
     module = sys.modules.get(module_name)
     cls = type(tree)
     if type(cls) is not type or module is None:
-        return False
+        return None, None
     exports = vars(module)
     concrete, binary = exports.get(name + "64"), exports.get("BinaryTree64")
     if (cls is not exports.get(name) or cls.__module__ != module_name or cls.__qualname__ != name
             or type(concrete) is not type or type(binary) is not type
             or cls.__mro__ != (cls, concrete, binary, object)
             or not all(base.__flags__ & (1 << 8) for base in (concrete, binary))):
+        return None, None
+    return binary, module
+
+
+def _process_tree_storage(tree, method, count_type, query_dtype):
+    """Qualify the mutable public wrapper before reading its compiled pickle state."""
+    from sklearn.metrics import _dist_metrics
+
+    cls = type(tree)
+    binary, module = _compiled_tree_base(tree, method)
+    if binary is None:
         return False
     # sklearn's Python class only supplies documentation. Any other method
     # can change attribute binding, serialization, or reconstruction. Inspect
@@ -1184,6 +1206,602 @@ def _has_euclidean_metric(model):
     return type(metric) is str and metric == "euclidean" and type(params) is dict and not params
 
 
+def _query_string(value):
+    """Read a stock string value, including enums, without calling custom comparisons."""
+    cls = type(value)
+    if cls is str or cls is np.str_:
+        return str(value)
+    if ((type(cls) is type or type(cls) is EnumType) and issubclass(cls, str) and not callable(value)
+            and all(getattr_static(cls, key) is vars(str)[key] for key in ("__eq__", "__ne__", "__hash__"))):
+        return str.__str__(value)
+    return None
+
+
+def _distant_count(value):
+    """Read an ordinary neighbor count without invoking custom operators."""
+    kind = type(value)
+    if kind is int:
+        return value
+    if any(kind is t for t in _NUMPY_COUNTS):
+        return int(value)
+    if ((type(kind) is type or type(kind) is EnumType) and kind is not bool and issubclass(kind, int)
+            and all(getattr_static(kind, key) is vars(int)[key] for key in
+                    ("__index__", "__int__", "__eq__", "__ne__", "__lt__", "__gt__", "__le__", "__ge__"))):
+        return int.__index__(value)
+    return None
+
+
+_QUERY_NUMBERS = (int, float, *_NUMPY_COUNTS, np.float16, np.float32, np.float64, np.longdouble)
+
+
+def _plain_distant_lookup():
+    return (_plain_knn_method_lookup()
+            and type(_callback_static(KNeighborsClassifier, "__dict__")) is GetSetDescriptorType)
+
+
+def _plain_distant_options(head):
+    # Estimator tags can compare the live metric even on a fitted
+    # tree. A comparison hook can change state or raise an exception.
+    if not _plain_distant_lookup():
+        return False
+    state = vars(head)
+    if (type(state) is not dict or any(type(key) is not str for key in state)
+            or not {"weights", "n_neighbors", "metric", "metric_params", "p"} <= state.keys()):
+        return False
+    weights = state["weights"]
+    p = state["p"]
+    jobs = state.get("n_jobs")
+    # Uniform prediction can compare the exponent even on a tree.
+    params = state.get("metric_params")
+    if params is not None and (type(params) is not dict or any(
+            type(key) is not str or key not in ("p", "w") or
+            (value is not None and not any(type(value) is t for t in _QUERY_NUMBERS))
+            for key, value in params.items())):
+        return False
+    return (_distant_count(state.get("n_neighbors")) is not None
+            and (jobs is None or _distant_count(jobs) is not None)
+            and (p is None or any(type(p) is t for t in _QUERY_NUMBERS))
+            and _query_string(state.get("metric")) is not None
+            and (weights is None or _query_string(weights) in ("uniform", "distance")))
+
+
+def _plain_distant_head(head):
+    if (type(head) is not KNeighborsClassifier or not _plain_knn_method_lookup()
+            or not _plain_query_storage(head)):
+        return False
+    state = vars(head)
+    # Native shape and feature checks can also delegate comparisons.
+    if ("__sklearn_tags__" in state or "__sklearn_is_fitted__" in state
+            or not _plain_distant_options(head) or state.get("outputs_2d_") is not False
+            or not _plain_feature_names(state.get("feature_names_in_"))
+            or any(_distant_count(state[key]) is None for key in ("n_samples_fit_", "n_features_in_")
+                   if key in state)):
+        return False
+    return True
+
+
+def _native_distant_methods(head):
+    if not _plain_distant_head(head):
+        return False
+    state = vars(head)
+    if type(state.get("_fit_method")) is not str:
+        state = dict(state, _fit_method=_query_string(state.get("_fit_method")))
+    return _native_query_bindings(state, state)
+
+
+def _euclidean_query(state, method, weights):
+    """Require the geometry used by the selected prediction path."""
+    params = state.get("effective_metric_params_")
+    if (_query_string(state.get("effective_metric_")) not in ("euclidean", "l2")
+            or type(params) is not dict or params):
+        return False
+    # Uniform brute predictions can dispatch on the current metric
+    # even if the fitted effective metric still says Euclidean.
+    if method != "brute" or weights != "uniform" or state["weights"] is None:
+        return True
+    metric = _query_string(state.get("metric"))
+    if metric not in ("euclidean", "l2", "minkowski"):
+        return False
+    params = state.get("metric_params")
+    if params is not None and params.get("w") is not None:
+        return False
+    if metric == "minkowski":
+        return state.get("p") == 2
+    return True
+
+
+def _distant_rows(train, query):
+    """Screen for severe scale gaps in the actual KNN coordinates."""
+    if type(train) is np.memmap:
+        train = np.asarray(train)
+    if type(query) is np.memmap:
+        query = np.asarray(query)
+    if (type(train) is not np.ndarray or type(query) is not np.ndarray
+            or query.ndim != 2 or train.ndim != 2 or query.shape[1] != train.shape[1]
+            or not query.size or not train.size or train.dtype.kind != "f"
+            or query.dtype.kind != "f" or max(query.itemsize, train.itemsize) > 8):
+        return None
+    # Compare by coordinate so a large unrelated column cannot mask a
+    # remote query. A short prefix gives a cheaper lower bound on the peaks.
+    # A lower bound suffices for ordinary positive training projections.
+    prefix = train[:8].max(axis=0)
+    if max(float(query.max()), -float(query.min())) < 256. * float(prefix.min()):
+        return None
+    maxima = np.maximum(query.max(axis=0), -query.min(axis=0))
+    # A few rows from across the fit can prove that all active
+    # coordinates are ordinary, including on class-ordered inputs.
+    step = max(1, len(train) // 64) | 1
+    sample = train[::-step]
+    with np.errstate(over="ignore"):
+        if len(sample) < len(train):
+            peaks = np.maximum(sample.max(axis=0), -sample.min(axis=0)).astype(float, copy=False)
+            peaks = np.maximum(peaks, prefix)
+            pending = (maxima > 0) & (maxima >= peaks * 256.)
+            if not pending.any():
+                return None
+            for bound in _extra_peaks(train):
+                pending &= ~(maxima < bound * 256.)
+                if not pending.any():
+                    return None
+        high = _column_extreme(train).astype(float, copy=False)
+        if not np.any((maxima > 0) & (maxima >= high * 256.)):
+            return None
+        peaks = np.maximum(high, -_column_extreme(train, high=False))
+        threshold = peaks * 256.
+        if not np.any((maxima > 0) & (maxima >= threshold)):
+            return None
+    # Full-column extrema propagate NaN and infinity. A second scan of
+    # the original mapped training data can invoke custom array methods.
+    if not np.isfinite(maxima).all() or not np.isfinite(peaks).all():
+        return None
+    # Unused coordinates contribute equally to every distance. A large
+    # value there can still conceal distance differences in other columns.
+    threshold[peaks == 0] = float(peaks.max()) * 256.
+    mask = np.zeros(len(query), dtype=bool)
+    for j in np.flatnonzero((maxima > 0) & (maxima >= threshold)):
+        magnitude = np.abs(query[:, j])
+        mask |= (magnitude > 0) & (magnitude >= threshold[j])
+    return np.flatnonzero(mask) if mask.any() else None
+
+
+def _square_key(d):
+    """Filter impossible square products. Equal keys still need a proof."""
+    # A rational square has an even power of every prime. After stripping
+    # that prime, its numerator and denominator have the same quadratic
+    # character. Collisions only trigger an exact product check.
+    key = 0
+    for p in (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41):
+        n = d
+        while n % p == 0:
+            n //= p
+        key = 2*key + (pow(n, p//2, p) == 1)
+    return key
+
+
+def _rational_votes(distances, labels, count, labels_only=False):
+    """Identify equal votes and rational probabilities without factoring.
+
+    Two reciprocal roots differ by a rational factor exactly when the
+    product of their integer radicands is square. Distinct square classes
+    give linearly independent radicals over the rationals.
+    """
+    from collections import Counter
+    from fractions import Fraction
+
+    signatures = [{} for _ in range(count)]
+    totals = {}
+    common = math.gcd(*distances)
+    # After dividing by the GCD, distinct nearby a,b satisfy
+    # 0 < a+b-2 sqrt(ab) < 1.
+    # Their product cannot be a square. Group by distance directly.
+    separate = ((distances[-1] - distances[0])**2 < 4 * distances[0] * common)
+    known = {}
+    buckets = {}
+    # Repeated votes would otherwise add the same fractions to both
+    # the class signature and the total for its square class.
+    pairs = zip(distances, labels)
+    if labels_only:
+        entries = ((pair, 1) for pair in pairs)
+    else:
+        entries = Counter(pairs).items()
+    for (d, y), copies in entries:
+        if d not in known:
+            if not separate:
+                key = _square_key(d // common) if len(distances) >= 64 else 0
+                bucket = buckets.setdefault(key, [])
+                for a in bucket:
+                    # Representatives are in ascending order. Once a is
+                    # too close to d, every remaining one is too close too.
+                    if (d - a)**2 < 4 * a * common:
+                        break
+                    r = math.isqrt(a*d)
+                    if r*r == a*d:
+                        # 1/sqrt(d) = (a/r) / sqrt(a).
+                        known[d] = a, Fraction(a, r)
+                        break
+            if d not in known:
+                if not separate:
+                    bucket.append(d)
+                if not labels_only:
+                    totals[d] = 0
+                known[d] = d, Fraction(1)
+        group, multiplier = known[d]
+        if copies > 1:
+            multiplier *= copies
+        if not labels_only:
+            totals[group] += multiplier
+        row = signatures[y]
+        row[group] = row.get(group, 0) + multiplier
+    probabilities = {}
+    if labels_only:
+        return signatures, probabilities
+    for i, row in enumerate(signatures):
+        if not row:
+            probabilities[i] = 0.
+        elif len(row) == len(totals):
+            first = next(iter(totals))
+            ratio = row[first] / totals[first]
+            if all(row[k] == ratio*v for k, v in totals.items()):
+                probabilities[i] = float(ratio)
+    return signatures, probabilities
+
+
+def _weighted_result(distances, labels, count, *, operation=None):
+    """Prove the requested winner, rounded probabilities, or both."""
+    labels_only = operation == "predict"
+    # Equal class proportions at each distinct distance prove the
+    # probabilities immediately. Stop on the first different group.
+    if len(labels) >= 8:
+        first = None
+        start = 0
+        while start < len(labels):
+            end = start
+            counts = {}
+            while end < len(labels) and distances[end] == distances[start]:
+                c = labels[end]
+                counts[c] = counts.get(c, 0) + 1
+                end += 1
+            if first is None:
+                first, size = counts, end
+            elif (len(counts) != len(first) or any(
+                    value * size != first.get(c, 0) * (end - start) for c, value in counts.items())):
+                break
+            start = end
+        else:
+            winner = min(first, key=lambda c: (-first[c], c))
+            return winner, None if labels_only else [first.get(i, 0) / size for i in range(count)]
+    certified = None
+    bits = 80
+    signatures = None
+    rational = {}
+    while True:
+        lower = [0] * count
+        upper = [0] * count
+        top = distances[0] << (2*bits)
+        previous = None
+        for c, d in zip(labels, distances):
+            if d != previous:
+                previous = d
+                w = math.isqrt(top // d)
+                high = w + (w*w*d != top)
+            lower[c] += w
+            upper[c] += high
+        if not labels_only:
+            lo, hi = sum(lower), sum(upper)
+        best = max(lower)
+        candidates = [i for i, x in enumerate(upper) if x >= best]
+        while True:
+            probs = certified if labels_only or certified is not None else [
+                rational.get(i, x / hi) for i, x in enumerate(lower)]
+            rounded = labels_only or certified is not None or all(
+                i in rational or probs[i] == x / lo for i, x in enumerate(upper))
+            if rounded and operation == "predict_proba":
+                return None, probs
+            if rounded and (len(candidates) == 1 or (signatures is not None and
+                    all(signatures[i] == signatures[candidates[0]] for i in candidates))):
+                return candidates[0], probs
+            # Near equal distances can hide strict second-order differences.
+            # Allow one extra doubling there before resolving exact ties.
+            # Apply proofs of equality to the current bounds immediately.
+            limit = distances[-1].bit_length()
+            if distances[-1] < 2 * distances[0]:
+                limit *= 2
+            if signatures is not None or bits < max(160, limit):
+                break
+            signatures, rational = _rational_votes(distances, labels, count, labels_only)
+        if bits == 80 and rounded and len(labels) >= 8:
+            # Only the order of the contenders is unresolved. Subtract
+            # their common votes at each distance without changing that
+            # order. Any requested scores already describe the full sample.
+            certified = probs
+            contenders = set(candidates)
+            groups = {}
+            for d, c in zip(distances, labels):
+                if c in contenders:
+                    counts = groups.setdefault(d, {})
+                    counts[c] = counts.get(c, 0) + 1
+            distances, labels = [], []
+            for d, counts in groups.items():
+                common = min(counts.values()) if len(counts) == len(contenders) else 0
+                for c, n in counts.items():
+                    if n > common:
+                        distances.extend([d] * (n - common))
+                        labels.extend([c] * (n - common))
+            if not distances:
+                return candidates[0], certified
+        bits *= 2
+
+
+def _coordinate_scale(train):
+    """Find a common power of two that clears every dyadic denominator."""
+    exponent = 0
+    width = max(1, 65536 // train.shape[1])
+    for start in range(0, len(train), width):
+        tile = train[start:start + width]
+        smallest = float(np.min(np.abs(tile), where=tile != 0, initial=np.inf))
+        if math.isfinite(smallest):
+            exponent = max(exponent, 53 - math.frexp(smallest)[1])
+    return 1 << min(exponent, 1074)
+
+
+def _integer_coordinates(row, scale):
+    return [n * (scale // d) for n, d in map(float.as_integer_ratio, row.tolist())]
+
+
+def _box_candidates(points, probe, candidates, k, *, split=True):
+    """Bound the distance above the nearest point in the candidates' box."""
+    subset = points if len(candidates) == len(points) else points[candidates]
+    if not split:
+        varying = subset.min(axis=0) != subset.max(axis=0)
+        subset, probe = subset[:, varying], probe[varying]
+    with np.errstate(under="ignore"):
+        score = np.zeros(len(candidates))
+        active = []
+        different = False
+        for j, col in enumerate(subset.T):
+            low, high = float(col.min()), float(col.max())
+            if low == high:
+                continue
+            different = True
+            q = float(probe[j])
+            nearest = min(max(q, low), high)
+            delta = np.subtract(col, nearest, dtype=float)
+            # Both terms have the same sign. The omitted squared
+            # distance from q to the interval is common to all points.
+            score += delta * (delta + 2*(nearest - q))
+            if nearest != q:
+                active.append((j, q - nearest))
+        if not different:
+            return candidates[:k]
+        kth = np.partition(score, k-1)[k-1]
+        # Nonnegative sums give a relative bound. For the screened
+        # range (magnitudes <= 2**350, width <= 2**30) even flushing
+        # binary64 subnormals in the differences costs < 2**-620.
+        guard = 32 * np.finfo(float).eps * len(probe) * kth + 2.**-620
+        kept = candidates[score <= kth + guard]
+        if not split or len(active) < 2 or len(kept) <= max(32, 2*k):
+            return kept
+        # Partition once by the largest improvement over a far
+        # endpoint. Each group gets its own tighter box.
+        peak = np.zeros(len(kept))
+        keys = np.full(len(kept), -1, dtype=np.intp)
+        for j, factor in active:
+            part = np.multiply(points[kept, j], factor, dtype=float)
+            part -= part.min()
+            keys[part > peak] = j
+            np.maximum(peak, part, out=peak)
+    # The grouping need not predict the winner. A point beaten by k
+    # others within its group cannot be a global neighbor.
+    values = np.unique(keys)
+    if len(values) <= 1 or len(values) > len(kept) // max(k, 16):
+        return kept
+    groups = []
+    for key in values:
+        group = kept[keys == key]
+        if len(group) > k:
+            group = _box_candidates(points, probe, group, k, split=False)
+        groups.append(group)
+    return np.concatenate(groups)
+
+
+def _distant_votes(train, query, k, labels, classes, weighted, *, operation=None):
+    """Rank with exact squared distances. Input order breaks exact ties."""
+    # Equal training points have equal distances from every query. For
+    # 1-NN only the first occurrence of any given point can be selected.
+    high, low = train.max(axis=0), train.min(axis=0)
+    varying = high != low
+    if not varying.any():
+        votes = np.bincount(labels[:k], minlength=len(classes))
+        result = int(votes.argmax()), None if operation == "predict" else votes / k
+        for _ in query:
+            yield result
+        return
+    if k == 1 and len(train) >= 32 and len(query) >= 4 and train.size <= 262144:
+        if len(np.unique(train[:32], axis=0)) < 24:
+            _, first = np.unique(train, axis=0, return_index=True)
+            keep = np.sort(first)
+            train = train[keep]
+            labels = labels[keep]
+    scale = None
+    width = train.shape[1]
+    cache = {}
+    # Constant coordinates add the same term to every score. Omit them
+    # only from the screen, retaining full distances for inverse weights.
+    fixed = not varying.all()
+    if fixed:
+        high, low = high[varying], low[varying]
+    peak = max(float(high.max()), -float(low.min()))
+    norms = None
+    if 2.**-350 <= peak <= 2.**350 and width <= 2**30 and k < len(train):
+        points = train[:, varying] if fixed else train
+        with np.errstate(under="ignore"):
+            norms = np.einsum("ij,ij->i", points, points, dtype=float)
+
+    def scores(indices):
+        for j in indices:
+            i = int(j)
+            pair = cache.get(i)
+            if pair is None:
+                point = _integer_coordinates(train[i], scale)
+                pair = (point, sum(v*v for v in point))
+                if len(cache)*width < 65536:
+                    cache[i] = pair
+            point, norm = pair
+            yield norm*d - 2*scale*sum(map(mul, q, point)), i
+
+    for row in query:
+        candidates = range(len(train))
+        probe = row[varying] if fixed else row
+        magnitude = max(peak, float(probe.max()), -float(probe.min()))
+        # Bound both dot-product reductions and the subtraction. Widen the
+        # kth score by twice the error before discarding any point.
+        if norms is not None and magnitude <= 2.**350:
+            with np.errstate(under="ignore"):
+                reduced = norms - 2*np.einsum("ij,j->i", points, probe, dtype=float)
+            guard = 32 * np.finfo(float).eps * width**2 * peak * magnitude
+            cutoff = np.partition(reduced, k-1)[k-1] + guard
+            candidates = np.flatnonzero(reduced <= cutoff)
+            if len(candidates) > k and len(candidates) >= 32:
+                candidates = _box_candidates(points, probe, candidates, k)
+        if len(candidates) == k and (not weighted or k == 1):
+            counts = np.bincount(labels[candidates], minlength=len(classes))
+            yield int(counts.argmax()), None if operation == "predict" else counts / k
+            continue
+        if scale is None:
+            scale = _coordinate_scale(train)
+        d = _coordinate_scale(row[None, :])
+        q = _integer_coordinates(row, d)
+        selected = nsmallest(k, scores(candidates))
+        y = [int(labels[i]) for _, i in selected]
+        if weighted and k > 1:
+            base = sum(v * v for v in q) * scale**2
+            distances = [base + d*score for score, _ in selected]
+            if distances[0] == 0:
+                y = y[:distances.count(0)]
+            else:
+                yield _weighted_result(distances, y, len(classes), operation=operation)
+                continue
+        counts = [0] * len(classes)
+        for c in y:
+            counts[c] += 1
+        yield counts.index(max(counts)), None if operation == "predict" else [v / len(y) for v in counts]
+
+
+def _direct_tree_array(head, train):
+    """Recognize the native data view retained when fitting directly from a tree."""
+    from ._knn_execution import _stored
+
+    method = _stored(head, "_fit_method")
+    spec = _FULL_MEMBERSHIP_TREES.get(method) if type(method) is str else None
+    tree = _stored(head, "_tree")
+    if spec is None or type(tree) is not spec[0]:
+        return None
+    binary, _ = _compiled_tree_base(tree, method)
+    data = getattr_static(spec[0], "data", None)
+    if (binary is None or type(data) is not GetSetDescriptorType
+            or data is not vars(binary).get("data")):
+        return None
+    view = data.__get__(tree, spec[0])
+    if type(train) is not type(view) or train.base is not view.base:
+        return None
+    # The accessor creates a new memoryview. Require exactly the same
+    # elements in the same order, including for sliced or reversed views.
+    a, b = np.asarray(train), np.asarray(view)
+    if (a.shape == b.shape and a.strides == b.strides and a.dtype == b.dtype
+            and a.ctypes.data == b.ctypes.data):
+        return a
+    return None
+
+
+def _distant_query(head, query):
+    if type(head) is not KNeighborsClassifier or not _plain_distant_lookup():
+        return None
+    state = vars(head)
+    if type(state) is not dict or any(type(key) is not str for key in state):
+        return None
+    train = state.get("_fit_X")
+    if not _plain_query_array(train):
+        train = _direct_tree_array(head, train)
+    if train is None or not _plain_query_array(query):
+        return None
+    indices = _distant_rows(train, query)
+    if indices is None:
+        return None
+    k = _distant_count(state.get("n_neighbors"))
+    if (k is None or not _native_distant_methods(head)
+            or not _plain_query_array(state.get("_y")) or not _plain_query_array(state.get("classes_"))
+            or _KNNQueryReuse._unsupported(k, head, query, distant_train=train) is not None):
+        return None
+    backend = _query_string(state.get("_fit_method"))
+    if backend in ("kd_tree", "ball_tree"):
+        tree = state.get("_tree")
+        # A fit from an existing neighbor estimator inherits its tree
+        # even when the receiving estimator reports a different metric.
+        owner = _FULL_MEMBERSHIP_TREES[backend][0]
+        binary, _ = _compiled_tree_base(tree, backend)
+        if binary is None or type(tree) is not owner:
+            return None
+        query_method = vars(binary).get("query")
+        getstate = vars(binary).get("__getstate__")
+        # Even a static search for a shadowing method can compare
+        # a user-supplied dictionary key. Validate storage first.
+        attributes = _plain_instance_state(tree)
+        if (attributes is None or "query" in attributes or query_method is None or getstate is None
+                or getattr_static(owner, "__getattribute__") is not object.__getattribute__
+                or getattr_static(owner, "__getattr__", None) is not None
+                or "query" in vars(owner)
+                or getattr_static(owner, "query") is not query_method
+                or getattr_static(owner, "__getstate__") is not getstate
+                or _FULL_MEMBERSHIP_EUCLIDEAN is None):
+            return None
+        saved = getstate(tree)
+        if (type(saved) is not tuple or len(saved) != 13
+                or type(saved[11]) is not _FULL_MEMBERSHIP_EUCLIDEAN):
+            return None
+    return indices
+
+
+def _correct_distant(head, query, operation, original, indices, joint=None):
+    state = vars(head)
+    train = np.asarray(state["_fit_X"])
+    k = _distant_count(state["n_neighbors"])
+    classes = np.asarray(state["classes_"])
+    answer = original.copy()
+    if operation == "predict" and joint and np.array_equal(joint["indices"], indices):
+        # A combined prediction already proved the order of these votes
+        # alongside their probabilities on this same projection.
+        answer[indices] = joint["labels"]
+        return answer
+    if k == len(train) and head.weights != "distance":
+        # Every point has one vote regardless of the query or neighbor order.
+        counts = np.bincount(np.asarray(state["_y"]), minlength=len(classes))
+        if operation == "predict":
+            answer[indices] = classes[counts.argmax()]
+        else:
+            answer[indices] = counts / k
+            if joint is not None:
+                joint.update(indices=indices, labels=classes[counts.argmax()])
+        return answer
+    rows = np.asarray(query)[indices]
+    if len(rows) > 1:
+        distinct, inverse = np.unique(rows, axis=0, return_inverse=True)
+        inverse = inverse.ravel()
+    else:
+        distinct, inverse = rows, [0]
+    paired = joint is not None and operation == "predict_proba" and head.weights != "uniform"
+    votes = _distant_votes(train, distinct, k, np.asarray(state["_y"]), classes,
+                           head.weights == "distance", operation=None if paired else operation)
+    if operation == "predict":
+        answer[indices] = classes[[winner for winner, _ in votes]][inverse]
+    elif paired:
+        winners, scores = zip(*votes)
+        joint.update(indices=indices, labels=classes[list(winners)][inverse])
+        answer[indices] = np.asarray(scores)[inverse]
+    else:
+        answer[indices] = np.array([prob for _, prob in votes])[inverse]
+    return answer
+
+
 class _KNNQueryReuse:
     """Share neighbor order only among fitted heads with identical training data.
 
@@ -1212,6 +1830,8 @@ class _KNNQueryReuse:
         for k, model in models.items():
             reason = ("native_pipeline_input_validation" if _native_input_validation
                       else self._unsupported(k, model, query))
+            if reason is None and _nmf_head and _distant_rows(model._fit_X, query) is not None:
+                reason = "extreme_query"
             if reason is not None:
                 self.by_k[k] = (None, reason)
                 continue
@@ -1230,20 +1850,30 @@ class _KNNQueryReuse:
             self._install_study_contract(_study_call_contract)
 
     @staticmethod
-    def _unsupported(k, model, query):
+    def _unsupported(k, model, query, *, distant_train=None):
+        distant = distant_train is not None
         if type(model) is not KNeighborsClassifier:
             return "unsupported_estimator"
         weights = getattr(model, "weights", None)
+        if distant:
+            weights = "uniform" if weights is None else _query_string(weights)
         if type(weights) is not str or weights not in {"uniform", "distance"}:
             return "callable_or_unsupported_weights"
         method = getattr(model, "_fit_method", None)
+        if distant:
+            method = _query_string(method)
         if type(method) is not str or method not in {"brute", "kd_tree", "ball_tree"}:
             return "unknown_neighbor_backend"
-        if not _has_euclidean_metric(model):
+        if distant:
+            if not _euclidean_query(vars(model), method, weights):
+                return "non_euclidean_metric"
+        elif not _has_euclidean_metric(model):
             return "non_euclidean_metric"
-        train = getattr(model, "_fit_X", None)
+        train = distant_train if distant else getattr(model, "_fit_X", None)
         classes = getattr(model, "classes_", None)
         encoded = getattr(model, "_y", None)
+        if distant:
+            train, query, encoded = np.asarray(train), np.asarray(query), np.asarray(encoded)
         if (not isinstance(train, np.ndarray) or not isinstance(query, np.ndarray)
                 or train.ndim != 2 or query.ndim != 2
                 or train.dtype not in (np.dtype("float32"), np.dtype("float64"))
@@ -1253,6 +1883,9 @@ class _KNNQueryReuse:
                 or len(encoded) != len(train) or query.shape[1] != train.shape[1]
                 or not len(query)):
             return "unsupported_fitted_state_or_array"
+        if distant:
+            # This is the count from the fitted head itself, not a grid key.
+            return None if type(k) is int and 1 <= k <= len(train) else "unsupported_neighbor_count"
         if not _is_integer_index(model.n_neighbors) or not 1 <= model.n_neighbors <= len(train):
             return "unsupported_neighbor_count"
         if not _is_integer_index(k) or k != model.n_neighbors:

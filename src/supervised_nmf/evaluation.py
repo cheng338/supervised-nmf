@@ -8,7 +8,7 @@ The reports deliberately leave refinement and package-default decisions open.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -63,6 +63,10 @@ from sklearn.utils.extmath import row_norms
 from sklearn.utils.validation import check_array, check_is_fitted, check_random_state, validate_data
 from threadpoolctl import threadpool_info, threadpool_limits
 
+from ._knn_policy import migration_operation, candidate_decision, serial_projection, fit_guard
+from ._knn_policy import fit_rejected, check_fit_rejection, reject_wrapped_policy
+from ._knn_policy import (CheckedKNNError, _nested_checked, check_decision_records, decision_info,
+                          evaluation_scope, search_decision, search_scope)
 from ._concurrency import ConcurrentOperationError, shared_state_guard, warning_state_guard
 
 from .classifier import (NMFClassifier, _ProjectionCapture, _PublicProjectionRecord, _WrappedMUCap,
@@ -347,8 +351,9 @@ def _check_matching_columns(expected, observed):
 
 
 def _active_steps(model):
+    # ParameterGrid preserves NumPy strings when the choices are an array.
     return [step for _, step in model.steps if step is not None
-            and not (type(step) is str and step == "passthrough")]
+            and not ((type(step) is str or type(step) is np.str_) and step == "passthrough")]
 
 
 def _has_input_override(model):
@@ -362,12 +367,13 @@ def _numeric_schema_estimator(model, *, fitted=False):
     """Can the raw consumer accept a canonical numeric table without changing callbacks?"""
     if model is None:
         return True
-    if type(model) is str:
+    if type(model) is str or type(model) is np.str_:
         return model in ("drop", "passthrough")
     if _has_input_override(model):
         return False
     if type(model) is SimpleImputer:
-        return type(model.strategy) is str
+        strategy = model.strategy
+        return type(strategy) is str or type(strategy) is np.str_
     if type(model) is Pipeline:
         steps = _active_steps(model)
         if not steps or not _numeric_schema_estimator(steps[0], fitted=fitted):
@@ -787,6 +793,12 @@ def _calibration_phase(row, phase):
 
 
 def _record_fitted_coverage(row, estimator):
+    # A worker may fit an implicit child or a losing search candidate.
+    # Inspect retained children and sampled parameters in the caller.
+    if type(estimator) is not NMFClassifier:
+        if _nested_checked(estimator, None, fitted=True, observe_fits=True):
+            reject_wrapped_policy("Unexpected fitted checked KNN in a calibration wrapper. "
+                                  "Calibrate the checked NMFClassifier directly.")
     # Snapshot a stored model as soon as fit returns. Prediction and report
     # callbacks may later replace the terminal estimator or change its state.
     stored = fitted_pipeline_coverage(estimator, _stored_training_coverage)
@@ -1196,6 +1208,7 @@ def _search_identity(estimator, candidates, X, y, cv, seed, threads, refit=True,
     transform_output = get_config()["transform_output"]
     output_libraries = {transform_output} if transform_output in ("pandas", "polars") else set()
     fit_callbacks = set()
+    decision = search_decision(estimator, candidates, X=X, feature_names=feature_names)
     identity = {"identity_schema": 2,
             "estimator": f"{type(estimator).__module__}.{type(estimator).__qualname__}",
             # Candidate reports retain display descriptions. Keep those out of
@@ -1240,6 +1253,8 @@ def _search_identity(estimator, candidates, X, y, cv, seed, threads, refit=True,
                                               for name in sorted(output_libraries)}
     if _observation is not None and not nonstandard_text:
         _share_calibration_observation(identity["structural_configuration"], _observation)
+    if decision is not None:
+        identity["knn_decision"] = decision
     return identity
 
 
@@ -1495,7 +1510,7 @@ def _serial_timing_phase(record):
             limits.enter_context(threadpool_limits(limits=1))
             pools = threadpool_info()
             workers = effective_n_jobs(None)
-        except ConcurrentOperationError:
+        except (ConcurrentOperationError, CheckedKNNError):
             raise
         except Exception as error:
             raise _SerialTimingError("Could not establish the serial timing limits.") from error
@@ -1526,7 +1541,7 @@ def _serial_timing_phase(record):
             # before a model exception can be treated as a scientific failure.
             try:
                 final_pools = threadpool_info()
-            except ConcurrentOperationError:
+            except (ConcurrentOperationError, CheckedKNNError):
                 raise
             except Exception as error:
                 raise _SerialTimingError("Could not verify the final native thread limits.") from error
@@ -1546,11 +1561,13 @@ def _serial_worker_overrides(model):
             parameter = name.rsplit("__", 1)[-1]
             if parameter == "knn_n_jobs" and (type(value) is not int or value != 1):
                 overrides[name] = 1
-            elif (parameter in {"n_jobs", "projection_workers", "projection_native_threads"}
-                  and isinstance(value, Integral) and value != 1):
+            elif parameter in {"projection_workers", "projection_native_threads"}:
+                if not serial_projection(value, 1):
+                    overrides[name] = 1
+            elif parameter == "n_jobs" and isinstance(value, Integral) and value != 1:
                 overrides[name] = 1
         return overrides
-    except ConcurrentOperationError:
+    except (ConcurrentOperationError, CheckedKNNError):
         raise
     except Exception as error:
         raise _SerialTimingError("Could not inspect the estimator's worker settings.") from error
@@ -1569,7 +1586,7 @@ def _serial_comparison_fit(model, X, y, attempt):
     if overrides:
         try:
             model = model.set_params(**overrides)
-        except ConcurrentOperationError:
+        except (ConcurrentOperationError, CheckedKNNError):
             raise
         except Exception as error:
             raise _SerialTimingError("Could not set the estimator's serial timing parameters.") from error
@@ -1580,7 +1597,7 @@ def _serial_comparison_fit(model, X, y, attempt):
     attempt["fit_timing"] = {"worker_parameter_overrides": overrides}
     attempt.setdefault("projection_warning_coverage", {"training": "not_run"})
     with _serial_timing_phase(attempt["fit_timing"]) as finish:
-        with _calibration_phase(attempt, "training"):
+        with fit_guard(), _calibration_phase(attempt, "training"):
             try:
                 return model.fit(X, y)
             finally:
@@ -1596,6 +1613,7 @@ def _check_registered_callback_reuse(identity):
         )
 
 
+@migration_operation
 def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, seed=0,
                        threads=1, checkpoint_path=None, refit=True,
                        groups=None, folds=None, data_ids=None, scoring="accuracy",
@@ -1766,7 +1784,10 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
     if serial_final:
         # Retain writer ownership over the gap between this CV and its refit.
         writer = nullcontext(Path(checkpoint_path) if closed_cv else _comparison_recovery.batch.locks.enter_context(writer))
-    with writer as path, calibration_projection_pool():
+    decision = identity.get("knn_decision")
+    if decision is not None:
+        from ._checked import record_routes
+    with writer as path, calibration_projection_pool(), search_scope(decision):
         loaded_checkpoint = path is not None and path.exists()
         if closed_cv and not loaded_checkpoint:
             raise ValueError("Missing CV checkpoint after final admission.")
@@ -1792,6 +1813,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
             if disqualified_target:
                 _check_original_float_scores(report)
             _check_calibration_coverage_checkpoint(report)
+            check_decision_records(report)
             _check_registered_callback_reuse(identity)
             if "unverified scalar owner" in split_limits:
                 raise ValueError("Cannot verify the backing storage of a captured NumPy scalar in this checkpoint.")
@@ -1835,7 +1857,9 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                     report["tuning_seconds_complete"] = False
 
         def checkpoint():
-            if path is not None:
+            # Cleanup may run during unwinding. Preserve the last clean
+            # checkpoint and let the enclosing guard raise the rejection.
+            if path is not None and not fit_rejected():
                 report["checkpoint_sha256"] = _digest({k: v for k, v in report.items() if k != "checkpoint_sha256"})
                 write_json(path, report)
 
@@ -1881,6 +1905,8 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
 
         def check_configuration(*, after_fold=False):
             """Check source on every call and report observed drift at fold publication."""
+            if decision is not None and search_decision(estimator, candidates) != decision:
+                raise CheckedKNNError("Checked KNN runtime changed during calibration.")
             if path is not None:
                 _check_transform_output(identity["sklearn_transform_output"])
             if (path is not None and
@@ -1913,6 +1939,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                 start = time.perf_counter()
             with cv_work():
                 for params, candidate in zip(candidates, report["candidates"], strict=True):
+                    active_decision = candidate_decision(decision, candidate["index"])
                     next_projection_candidate()
                     completed = {f["fold"] for f in candidate["folds"]}
                     for fold, (training, validation) in enumerate(folds):
@@ -1921,9 +1948,13 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                         check_configuration()
                         record = {"fold": fold, "fit_seconds": 0.0, "prediction_seconds": 0.0,
                                   "projection_warning_coverage": {"training": "not_run", "validation": "not_run"}}
+                        if active_decision is not None:
+                            record["knn_decision"] = active_decision
                         fitted = None
                         projection = None
-                        with warnings.catch_warnings(record=True) as caught:
+                        # Include cloning and parameter setup. Estimators may
+                        # translate a rejected fit into a candidate failure.
+                        with fit_guard(), warnings.catch_warnings(record=True) as caught:
                             warnings.simplefilter("always")
                             try:
                                 # Grid entries may themselves be estimators. Clone them
@@ -1934,7 +1965,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                                 fit_start = time.perf_counter()
                                 try:
                                     training_X, training_y = _named_matrix(X[training], names), y[training]
-                                    with _calibration_phase(record, "training"):
+                                    with fit_guard(), _calibration_phase(record, "training"):
                                         if "lbfgs_fit_callbacks" in identity:
                                             record["lbfgs_fit_callbacks"] = "_skl_callbacks" in vars(fitted)
                                         fitted.fit(training_X, training_y)
@@ -1942,34 +1973,49 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                                     record["fit_seconds"] = time.perf_counter() - fit_start
                                 _record_fitted_coverage(record, fitted)
                                 _record_svm_fit(record, fitted, report, svm_heads.get(candidate["index"]), caught)
-                                inference_start = time.perf_counter()
-                                try:
-                                    fold_X = _named_matrix(X[validation], names)
-                                    check_knn_query(fitted, fold_X)
-                                    projection = _ProjectionCapture(fitted, fold_warnings=caught)
-                                    with (_calibration_phase(record, "validation"), knn_fold_coverage(record),
-                                          projection.predict_dispatch_warnings()):
-                                        predictions = _call_public_knn_query(fitted, "predict", fold_X, projection)
-                                finally:
-                                    record["prediction_seconds"] = time.perf_counter() - inference_start
-                                # Scoring can be interrupted after it observes class counts.
-                                # Publish the score and its supporting evidence together.
-                                with projection.score_warnings():
-                                    score_record = None if disqualified_target else {}
-                                    score = _score_calibration_fold(
-                                        scoring, y[validation], predictions, classes, caught, score_record,
-                                        validation_class_counts[fold],
-                                        partial(_calibration_prediction_labels, record, projection))
-                                    if disqualified_target:
-                                        # Preserve native scorer errors and warnings before rejecting this score.
-                                        raise ValueError(_FLOAT_SCORE_ERROR)
-                                    score_record.update(_score_fields(scoring, score))
-                                    record.update(score_record)
+                                # A deferred label array can carry the prediction context
+                                # into scoring. Observe both operations in the same scope.
+                                with fit_guard(), evaluation_scope(active_decision):
+                                    inference_start = time.perf_counter()
+                                    try:
+                                        fold_X = _named_matrix(X[validation], names)
+                                        check_knn_query(fitted, fold_X)
+                                        projection = _ProjectionCapture(fitted, fold_warnings=caught)
+                                        with (_calibration_phase(record, "validation"), knn_fold_coverage(record),
+                                              projection.predict_dispatch_warnings()):
+                                            if active_decision is None:
+                                                predictions = _call_public_knn_query(fitted, "predict", fold_X, projection)
+                                            else:
+                                                with record_routes() as routes:
+                                                    predictions = _call_public_knn_query(fitted, "predict", fold_X, projection)
+                                                if len(routes) != 1 or routes[0]["backend"] != active_decision["backend"]:
+                                                    raise CheckedKNNError("Unexpected checked KNN route during validation.")
+                                                # Keep the first observed dimensions with the candidate.
+                                                # An opaque integral display need not identify its value.
+                                                observed = {"index": candidate["index"], **routes[0]["fitted"]}
+                                                if candidate.setdefault("knn_fitted", observed) != observed:
+                                                    raise CheckedKNNError("Checked candidate dimensions changed between folds.")
+                                                record["knn_decision"] = {**active_decision, "route": routes[0]}
+                                    finally:
+                                        record["prediction_seconds"] = time.perf_counter() - inference_start
+                                    # Scoring can be interrupted after it observes class counts.
+                                    # Publish the score and its supporting evidence together.
+                                    with projection.score_warnings():
+                                        score_record = None if disqualified_target else {}
+                                        score = _score_calibration_fold(
+                                            scoring, y[validation], predictions, classes, caught, score_record,
+                                            validation_class_counts[fold],
+                                            partial(_calibration_prediction_labels, record, projection))
+                                        if disqualified_target:
+                                            # Preserve native scorer errors and warnings before rejecting this score.
+                                            raise ValueError(_FLOAT_SCORE_ERROR)
+                                        score_record.update(_score_fields(scoring, score))
+                                        record.update(score_record)
                                 nonconverged = _nonconverged(fitted, caught, projection, fold_record=record)
                                 record["status"] = "nonconverged" if nonconverged else "valid"
                                 if not nonconverged and fold_coverage_gap(record):
                                     record["status"] = "provisional_worker_warning_coverage"
-                            except ConcurrentOperationError:
+                            except (ConcurrentOperationError, CheckedKNNError):
                                 raise
                             except Exception as error:
                                 error_start = len(caught)
@@ -2004,6 +2050,9 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                         if (path is not None and ambient_entry is not None and not report.get("global_rng_prefix_changed")
                                 and _ambient_mt_token() != ambient_entry):
                             report["global_rng_prefix_changed"] = True
+                        # Diagnostics and configuration checks can run
+                        # estimator code after prediction has returned.
+                        check_fit_rejection()
                         candidate["folds"].append(record)
                         record_cv_elapsed()
                         checkpoint()
@@ -2099,7 +2148,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                     attempt_start = time.perf_counter()
                     model = None
                     # Deferred comparison refits run after the CV limit has exited.
-                    with warning_state_guard(), warnings.catch_warnings(record=True) as caught:
+                    with fit_guard(), warning_state_guard(), warnings.catch_warnings(record=True) as caught:
                         warnings.simplefilter("always")
                         try:
                             parameters = clone(candidates[candidate["index"]], safe=False)
@@ -2111,8 +2160,16 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                                 model = measured_fit(model, y, attempt, names)
                             else:
                                 training_X = _named_matrix(X, names)
-                                with _calibration_phase(attempt, "training"):
+                                with fit_guard(), _calibration_phase(attempt, "training"):
                                     model = model.fit(training_X, y)
+                            active_decision = candidate_decision(decision, candidate["index"])
+                            if active_decision is not None:
+                                expected = {k: v for k, v in active_decision.items() if k != "implementation"}
+                                if type(model) is not NMFClassifier or decision_info(model) != expected:
+                                    raise CheckedKNNError("The refitted KNN differs from the search decision.")
+                                attempt["knn_decision"] = active_decision
+                            elif type(model) is NMFClassifier and decision_info(model) is not None:
+                                raise CheckedKNNError("Unexpected checked KNN refit.")
                             _record_fitted_coverage(attempt, model)
                             _record_svm_fit(attempt, model, report, svm_heads.get(candidate["index"]), caught)
                             _record_fit_diagnostics(attempt, model)
@@ -2122,7 +2179,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                                 attempt["status"] = "provisional_worker_warning_coverage"
                             if attempt["status"] == "valid":
                                 fitted, selected = model, candidate
-                        except ConcurrentOperationError:
+                        except (ConcurrentOperationError, CheckedKNNError):
                             raise
                         except Exception as error:
                             if serial_final and isinstance(error, _SerialTimingError):
@@ -2135,6 +2192,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                                           else time.perf_counter() - attempt_start)
                     if attempt["seconds"] is not None:
                         report[cost_field] += attempt["seconds"]
+                    check_fit_rejection()
                     report["final_fit_attempts"].append(attempt)
                     report.pop("pending_final_fit", None)
                     checkpoint()
@@ -2155,10 +2213,11 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                         attempt["seconds"] = attempt["fit_timing"]["seconds"]
                     else:
                         training_X = _named_matrix(X, feature_names)
-                        with _calibration_phase(attempt, "training"):
+                        with fit_guard(), _calibration_phase(attempt, "training"):
                             fitted = fitted.fit(training_X, fallback_y)
                         attempt["seconds"] = time.perf_counter() - fallback_start
                     report[cost_field] += attempt["seconds"]
+                    check_fit_rejection()
                     report["final_fit_attempts"].append(attempt)
                     report.pop("pending_final_fit", None)
                 if serial_final:
@@ -2166,6 +2225,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                 return fitted, selected
 
             def complete(fitted, selected):
+                check_fit_rejection()
                 positional_columns = () if feature_names is None else None
                 if feature_names is not None:
                     container = report["final_fit_attempts"][-1]["input_container"]
@@ -2188,7 +2248,11 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                 return CalibrationResult(fitted, report, positional_columns)
 
             if serial_final:
-                _comparison_recovery.refit = lambda: complete(*fit_selected())
+                def deferred_refit():
+                    with search_scope(decision):
+                        return complete(*fit_selected())
+
+                _comparison_recovery.refit = deferred_refit
                 if not closed_cv:
                     report["state"] = "cv_completed"
                     set_coverage_leader(report)
@@ -2204,7 +2268,7 @@ def calibration_search(estimator, param_grid, X, y, *, cv=_CVDefault.OMITTED, se
                 "No calibration candidate passed every fold and the full-training refit. "
                 "Using a training-majority fallback (DummyClassifier). "
                 "See report['candidates'] and report['final_fit_attempts'] for details." + coverage_note,
-                CalibrationFallbackWarning, stacklevel=2,
+                CalibrationFallbackWarning, stacklevel=3,
             )
     return result
 
@@ -3215,7 +3279,11 @@ def _plain_knn_transform_output(step):
         return True
     if mode not in ("pandas", "polars") or sys.modules.get(mode) is None:
         return False
-    # Both stock table adapters request names via the same output wrapper.
+    return _stock_knn_output_manager(step, mode)
+
+
+def _stock_knn_output_manager(step, mode):
+    """Check hooks on the output manager, including its default-mode lookup."""
     output = vars(_sklearn_set_output)
     manager = output.get("ADAPTERS_MANAGER")
     if (type(manager) is not output.get("ContainerAdaptersManager")
@@ -3230,6 +3298,8 @@ def _plain_knn_transform_output(step):
     if (type(supported) is not property
             or not _installed(supported.fget, _sklearn_set_output, "ContainerAdaptersManager.supported_outputs")):
         return False
+    if mode == "default":
+        return True
     adapter_class = "PandasAdapter" if mode == "pandas" else "PolarsAdapter"
     adapter = adapters.get(mode)
     keys = getattr_static(step, "_sklearn_auto_wrap_output_keys", None)
@@ -3690,6 +3760,34 @@ def _returned_output(result, stack, output_capture):
     return result
 
 
+def _evaluation_metrics(y, predicted, classes, probability, margin):
+    """Use the same class order and scores for evaluation and checked replay."""
+    positive = classes[1]
+    precision, recall, f1, support = precision_recall_fscore_support(
+        y, predicted, labels=classes, average=None, zero_division=0)
+    both_classes = len(np.unique(y)) == 2
+    auc = ap = None
+    ranking_score = probability if probability is not None else margin
+    score_type = "probability" if probability is not None else "decision_margin" if margin is not None else None
+    if ranking_score is not None and both_classes:
+        auc = float(roc_auc_score(y == positive, ranking_score))
+        ap = float(average_precision_score(y == positive, ranking_score))
+    metrics = {"accuracy": float(accuracy_score(y, predicted)),
+               "balanced_accuracy": float(balanced_accuracy_score(y, predicted)) if both_classes else None,
+               "roc_auc": auc, "average_precision": ap,
+               "precision": float(precision[1]), "recall": float(recall[1]), "f1": float(f1[1]),
+               "positive_class": _jsonable(positive),
+               "confusion_matrix": confusion_matrix(y, predicted, labels=classes).tolist(),
+               "confusion_matrix_labels": _jsonable(classes),
+               "per_class": [{"label": _jsonable(label), "precision": float(precision[i]),
+                              "recall": float(recall[i]), "f1": float(f1[i]), "support": int(support[i])}
+                             for i, label in enumerate(classes)]}
+    if not both_classes:
+        metrics["undefined_reason"] = "Evaluation split contains only one class; balanced accuracy and ranking metrics omitted."
+    return metrics, score_type
+
+
+@migration_operation
 @_independent_projection_report
 def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                         groups=None, train_sample_ids=None, train_groups=None,
@@ -3734,100 +3832,120 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
     C-int range. Boolean, temporal, floating-point and array values are rejected
     before prediction or native-runtime initialization.
     """
-    threads = _validate_threads(threads)
-    positional_names = None
-    calibration_metadata = {}
-    if isinstance(estimator, CalibrationResult):
-        if estimator.report.get("is_fallback") is True:
-            calibration_metadata["is_fallback"] = True
-        for key in ("provisional_score_leader", "coverage_selection_reason"):
-            if estimator.report.get(key) is not None:
-                calibration_metadata[key] = estimator.report[key]
-        positional_names = estimator._positional_input_columns
-        estimator = estimator.estimator
-        if estimator is None:
-            raise ValueError("The calibration result has no fitted estimator.")
-    feature_names = _input_feature_names(X)
-    forwards_user_table = False
-    if feature_names is not None:
-        if positional_names is None:
-            original_table = X
-            expected_names = _fitted_input_names(estimator)
-            _check_matching_columns(expected_names, feature_names)
-        elif positional_names:
-            _check_matching_columns(positional_names, feature_names)
-    raw_y = y
-    X, y, original_y = _check_labeled_data(X, y)
-    _validate_class_labels(raw_y, y)
-    raw_classes = estimator.classes_
-    classes = np.asarray(raw_classes)
-    _validate_class_labels(raw_classes, classes)
-    classes = _label_values(classes)
-    _validate_class_label(getattr(estimator, "positive_label_", None))
-    if len(classes) != 2 or not np.all(np.isin(y, classes)):
-        raise ValueError("Evaluation labels must belong to the fitted binary classes.")
-    sample_ids, groups, support_diagnostics, majority_reference = _evaluation_metadata(
-        y, classes, sample_ids=sample_ids, groups=groups, train_sample_ids=train_sample_ids,
-        train_groups=train_groups, train_y=train_y, min_class_support=min_class_support,
-        min_groups=min_groups)
-    positive = classes[1]
-    data_sha256 = _data_fingerprint(X, original_y, feature_names)
-    if feature_names is not None and positional_names is None:
-        if _numeric_schema_estimator(estimator, fitted=True):
-            X = _named_matrix(X, feature_names)
-        elif expected_names is not None or _has_named_pipeline_stage(estimator):
-            # Custom consumers can observe the original index and dtypes,
-            # including through a transformer configured for table output.
-            # A downstream stage may also own names created by a transform.
-            if not _has_pipeline_input_override(estimator):
-                X = original_table
-                forwards_user_table = True
-            elif expected_names is None:
-                raise ValueError("Cannot validate raw feature names for this overridden pipeline.")
+    # Metadata can invoke user properties before prediction starts.
+    wrapped = False
+    with fit_guard(), evaluation_scope(None):
+        threads = _validate_threads(threads)
+        positional_names = None
+        calibration_metadata = {}
+        if isinstance(estimator, CalibrationResult):
+            if estimator.report.get("is_fallback") is True:
+                calibration_metadata["is_fallback"] = True
+            for key in ("provisional_score_leader", "coverage_selection_reason"):
+                if estimator.report.get(key) is not None:
+                    calibration_metadata[key] = estimator.report[key]
+            positional_names = estimator._positional_input_columns
+            estimator = estimator.estimator
+            if estimator is None:
+                raise ValueError("The calibration result has no fitted estimator.")
+        feature_names = _input_feature_names(X)
+        forwards_user_table = False
+        if feature_names is not None:
+            if positional_names is None:
+                original_table = X
+                expected_names = _fitted_input_names(estimator)
+                _check_matching_columns(expected_names, feature_names)
+            elif positional_names:
+                _check_matching_columns(positional_names, feature_names)
+        raw_y = y
+        X, y, original_y = _check_labeled_data(X, y)
+        _validate_class_labels(raw_y, y)
+        raw_classes = estimator.classes_
+        classes = np.asarray(raw_classes)
+        _validate_class_labels(raw_classes, classes)
+        classes = _label_values(classes)
+        _validate_class_label(getattr(estimator, "positive_label_", None))
+        if len(classes) != 2 or not np.all(np.isin(y, classes)):
+            raise ValueError("Evaluation labels must belong to the fitted binary classes.")
+        sample_ids, groups, support_diagnostics, majority_reference = _evaluation_metadata(
+            y, classes, sample_ids=sample_ids, groups=groups, train_sample_ids=train_sample_ids,
+            train_groups=train_groups, train_y=train_y, min_class_support=min_class_support,
+            min_groups=min_groups)
+        data_sha256 = _data_fingerprint(X, original_y, feature_names)
+        if feature_names is not None and positional_names is None:
+            if _numeric_schema_estimator(estimator, fitted=True):
+                X = _named_matrix(X, feature_names)
+            elif expected_names is not None or _has_named_pipeline_stage(estimator):
+                # Custom consumers can observe the original index and dtypes,
+                # including through a transformer configured for table output.
+                # A downstream stage may also own names created by a transform.
+                if not _has_pipeline_input_override(estimator):
+                    X = original_table
+                    forwards_user_table = True
+                elif expected_names is None:
+                    raise ValueError("Cannot validate raw feature names for this overridden pipeline.")
+            else:
+                raise ValueError("Cannot verify feature names for a positional estimator. "
+                                 "Pass its CalibrationResult or an array in training order.")
+        if _serial_timing is not None:
+            _check_serial_workers(estimator)
+        # A transformer can modify even a plain NumPy query in place. Keep the
+        # validated source for the fingerprint and start each raw call from it.
+        raw_query = X
+        X = _private_query(raw_query)
+        stored_path = _stored_query_path(estimator) if any(type(estimator) is cls for cls in _PUBLIC_DELEGATES) else None
+        report_target, same_columns, input_screen, capture_terminal = _heldout_report_target(
+            estimator, forwards_user_table=forwards_user_table, stored_path=stored_path)
+        fit_terminal = None if stored_path is None else stored_path[1]
+        recipient = estimator if stored_path is None else fit_terminal
+        decision = None
+        fitted_knn_policy = None
+        if type(estimator) is NMFClassifier and "classifier_" in vars(estimator):
+            decision = decision_info(estimator)
+            if vars(estimator).get("knn_normalization_") is not None:
+                fitted_knn_policy = vars(estimator).get("knn_policy_")
         else:
-            raise ValueError("Cannot verify feature names for a positional estimator. "
-                             "Pass its CalibrationResult or an array in training order.")
-    if _serial_timing is not None:
-        _check_serial_workers(estimator)
-    # A transformer can modify even a plain NumPy query in place. Keep the
-    # validated source for the fingerprint and start each raw call from it.
-    raw_query = X
-    X = _private_query(raw_query)
-    stored_path = _stored_query_path(estimator) if any(type(estimator) is cls for cls in _PUBLIC_DELEGATES) else None
-    report_target, same_columns, input_screen, capture_terminal = _heldout_report_target(
-        estimator, forwards_user_table=forwards_user_table, stored_path=stored_path)
-    fit_terminal = None if stored_path is None else stored_path[1]
-    recipient = estimator if stored_path is None else fit_terminal
-    # Resolve the actual bound terminal method after each public prefix.
-    # Earlier callbacks can run a different projection on this same NMF.
-    wrapped_recipient = None
-    if (stored_path is not None and type(recipient) is NMFClassifier
-            and ((capture_terminal is False and not same_columns) or report_target is estimator)
-            and all(_stock_heldout_delegate(wrapper) for wrapper in stored_path[0])):
-        wrapped_recipient = recipient
-        capture_terminal = False
-    del stored_path
-    # Only an NMF identifiable from the caller or the stored wrapper chain
-    # can supply an output witness. Avoid a dynamic __class__ lookup.
-    if not capture_terminal or not any(
-            cls is NMFClassifier for cls in type.__dict__["__mro__"].__get__(type(recipient))):
-        recipient = None
-    entry_training_coverage = _stored_training_coverage(report_target)
-    # On an opaque delegation path, this describes the stored components at
-    # entry. It does not attribute a particular prediction to the stored head.
-    prefix_coverage = (fitted_pipeline_coverage(estimator, _stored_training_coverage,
-                                                prefixes_only=report_target is not estimator)
-                       if supports_fitted_pipeline_coverage(estimator) else None)
-    score_X = None
-    if _serial_timing is not None or feature_names is not None:
-        # Keep existing copy preparation outside measured prediction intervals.
-        if not (_evaluation_pipeline_can_share(estimator) or
-                (type(estimator) is NMFClassifier and
-                 (hasattr(estimator, "predict_with_probabilities") or
-                  hasattr(estimator, "predict_with_decision_function")))):
-            score_X = _private_query(raw_query)
-    start = time.perf_counter()
-    with ExitStack() as report_ownership:
+            checked_terminal = (any(cls is NMFClassifier for cls in type.__dict__["__mro__"].__get__(type(recipient)))
+                                and vars(recipient).get("knn_policy_") == "checked")
+            wrapped = True if checked_terminal else _nested_checked(estimator, None, fitted=True)
+    if wrapped is None:
+        reject_wrapped_policy("Cannot rule out a checked KNN branch in the fitted wrapper. "
+                         "Use ordinary step lists and pairs or evaluate the fitted classifier directly.")
+    if wrapped:
+        reject_wrapped_policy("Evaluate the fitted checked NMFClassifier directly.")
+    with fit_guard(), evaluation_scope(decision), ExitStack() as report_ownership:
+        # Resolve the actual bound terminal method after each public prefix.
+        # Earlier callbacks can run a different projection on this same NMF.
+        wrapped_recipient = None
+        if (stored_path is not None and type(recipient) is NMFClassifier
+                and ((capture_terminal is False and not same_columns) or report_target is estimator)
+                and all(_stock_heldout_delegate(wrapper) for wrapper in stored_path[0])):
+            wrapped_recipient = recipient
+            capture_terminal = False
+        del stored_path
+        # Only an NMF identifiable from the caller or the stored wrapper chain
+        # can supply an output witness. Avoid a dynamic __class__ lookup.
+        if not capture_terminal or not any(
+                cls is NMFClassifier for cls in type.__dict__["__mro__"].__get__(type(recipient))):
+            recipient = None
+        entry_training_coverage = _stored_training_coverage(report_target)
+        # On an opaque delegation path, this describes the stored components at
+        # entry. It does not attribute a particular prediction to the stored head.
+        prefix_coverage = (fitted_pipeline_coverage(estimator, _stored_training_coverage,
+                                                    prefixes_only=report_target is not estimator)
+                           if supports_fitted_pipeline_coverage(estimator) else None)
+        score_X = None
+        if _serial_timing is not None or feature_names is not None:
+            # Keep existing copy preparation outside measured prediction intervals.
+            if not (_evaluation_pipeline_can_share(estimator) or
+                    (type(estimator) is NMFClassifier and
+                     (hasattr(estimator, "predict_with_probabilities") or
+                      hasattr(estimator, "predict_with_decision_function")))):
+                score_X = _private_query(raw_query)
+        start = time.perf_counter()
+        if decision is not None:
+            from ._checked import record_routes
+            checked_routes = report_ownership.enter_context(record_routes())
         with (shared_state_guard(),
               (threadpool_limits(limits=threads) if _serial_timing is None
                else _serial_timing_phase(_serial_timing)) as finish_serial_timing,
@@ -3975,7 +4093,7 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                         if margin.shape != (len(y),) or not np.all(np.isfinite(margin)):
                             raise ValueError("Decision margins must be a finite one-dimensional binary score.")
                     predicted = _label_values(_validate_class_labels(predicted))
-            except ConcurrentOperationError:
+            except (ConcurrentOperationError, CheckedKNNError):
                 raise
             except Exception as error:
                 incomplete = coverage.incomplete
@@ -4006,6 +4124,10 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                 if incomplete:
                     diagnostics["projection_worker_warning_coverage"] = "incomplete"
                 diagnostics.update(prediction_knn_diagnostics)
+                if fitted_knn_policy is not None:
+                    diagnostics["knn_policy"] = fitted_knn_policy
+                if decision is not None:
+                    diagnostics["knn_decision"] = {**decision, "routes": checked_routes}
                 if prefix_coverage is not None:
                     diagnostics["training_representation_worker_warning_coverage"] = prefix_coverage
                 _record_entry_training_coverage(diagnostics, entry_training_coverage)
@@ -4027,27 +4149,7 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
                 probability = probability.copy()
             if type(margin) is np.ndarray:
                 margin = margin.copy()
-        precision, recall, f1, support = precision_recall_fscore_support(
-            y, predicted, labels=classes, average=None, zero_division=0)
-        both_classes = len(np.unique(y)) == 2
-        auc = ap = None
-        ranking_score = probability if probability is not None else margin
-        score_type = "probability" if probability is not None else "decision_margin" if margin is not None else None
-        if ranking_score is not None and both_classes:
-            auc = float(roc_auc_score(y == positive, ranking_score))
-            ap = float(average_precision_score(y == positive, ranking_score))
-        metrics = {"accuracy": float(accuracy_score(y, predicted)),
-                   "balanced_accuracy": float(balanced_accuracy_score(y, predicted)) if both_classes else None,
-                   "roc_auc": auc, "average_precision": ap,
-                   "precision": float(precision[1]), "recall": float(recall[1]), "f1": float(f1[1]),
-                   "positive_class": _jsonable(positive),
-                   "confusion_matrix": confusion_matrix(y, predicted, labels=classes).tolist(),
-                   "confusion_matrix_labels": _jsonable(classes),
-                   "per_class": [{"label": _jsonable(label), "precision": float(precision[i]),
-                                  "recall": float(recall[i]), "f1": float(f1[i]), "support": int(support[i])}
-                                 for i, label in enumerate(classes)]}
-        if not both_classes:
-            metrics["undefined_reason"] = "Evaluation split contains only one class; balanced accuracy and ranking metrics omitted."
+        metrics, score_type = _evaluation_metrics(y, predicted, classes, probability, margin)
         probability_snapshot = None
         if wrapped_recipient is not None:
             # An exact ndarray already owns its copy. Freeze passive subclass
@@ -4100,6 +4202,12 @@ def evaluate_classifier(estimator, X, y, *, threads=1, sample_ids=None,
         if coverage.incomplete:
             diagnostics["projection_worker_warning_coverage"] = "incomplete"
         knn_coverage.add_diagnostics(diagnostics)
+        if fitted_knn_policy is not None:
+            diagnostics["knn_policy"] = fitted_knn_policy
+        if decision is not None:
+            if not checked_routes or any(r["backend"] != decision["backend"] for r in checked_routes):
+                raise CheckedKNNError("Unexpected checked KNN route during evaluation.")
+            diagnostics["knn_decision"] = {**decision, "routes": checked_routes}
         if prefix_coverage is not None:
             diagnostics["training_representation_worker_warning_coverage"] = prefix_coverage
         _record_entry_training_coverage(diagnostics, entry_training_coverage)
@@ -4283,6 +4391,8 @@ def format_evaluation_summary(report):
             if repair["method"] == "active_set_lsqr":
                 iterations = sum(r[1] for r in repair["rounds"])
                 lines.append(f"The repair used {iterations} inner iterations and {repair['work']} work units.")
+            elif repair["method"] == "tall_active_set_svd":
+                lines.append(f"The repair charged {repair['work']} work units including reserved checks.")
     capped_rows = diagnostics.get("last_transform_mu_rowwise_capped_rows")
     if capped_rows:
         noun = "row" if capped_rows == 1 else "rows"
@@ -4346,7 +4456,7 @@ def _timing_study_lock():
 
 
 def comparison_models(*, random_state=0, quick=False, max_iter=20000, tol=1e-4,
-                      classifier="knn", logistic_max_iter=1000,
+                      classifier="knn", knn_policy=None, logistic_max_iter=1000,
                       logistic_tol=1e-4, logistic_class_weight=None,
                       svm_max_iter=20000, svm_tol=1e-5, svm_class_weight=None, svm_policy="recover"):
     """Create independent CD/SPA/MU, PCA, screening-only and original baseline grids.
@@ -4355,6 +4465,13 @@ def comparison_models(*, random_state=0, quick=False, max_iter=20000, tol=1e-4,
     them, and diagnostics identify unfinished boundaries/interior refinement.
     Absolute screening thresholds the computed |t|. Percentile screening ranks it.
     ``classifier='knn'`` preserves the historical method names and grids.
+    In this family, ``knn_policy`` controls only the NMF classifiers. Omission
+    keeps stock voting and warns at fit or search time. Use ``'stock'`` to
+    retain it explicitly, ``'checked'`` for checked KNN, or ``'auto'`` to
+    apply checked voting only to KNN candidates in mixed classifier grids.
+    Raw, PCA and screening-only KNN baselines use scikit-learn throughout.
+    Other classifier families ignore the option. When switching one of their
+    NMF estimators to KNN through a grid, set the policy in that grid.
     ``classifier='logistic'`` uses standardized representations and L2 logistic
     regression, with distinct names so both mappings can be combined. Scaling,
     screening and decompositions are fitted independently within each CV fold.
@@ -4370,10 +4487,14 @@ def comparison_models(*, random_state=0, quick=False, max_iter=20000, tol=1e-4,
     from sklearn.pipeline import Pipeline
     from sklearn.preprocessing import StandardScaler
     from .classifier import NMFClassifier
+    from ._knn_policy import option_text
     from .screening import BinaryScreening
 
     if classifier not in {"knn", "logistic", "linear_svm"}:
         raise ValueError("classifier must be 'knn', 'logistic', or 'linear_svm'.")
+    knn_policy = option_text(knn_policy)
+    if knn_policy is not None and (type(knn_policy) is not str or knn_policy not in ("stock", "checked", "auto")):
+        raise ValueError("knn_policy must be None, 'stock', 'checked', or 'auto'.")
     ranks = [2] if quick else [2, 4]
     neighbors = [3] if quick else [3, 5, 7]
     percentages = [25.0] if quick else [10.0, 25.0]
@@ -4388,7 +4509,7 @@ def comparison_models(*, random_state=0, quick=False, max_iter=20000, tol=1e-4,
         nmf_options = {"classifier": classifier, "svm_max_iter": svm_max_iter,
                        "svm_tol": svm_tol, "svm_class_weight": svm_class_weight, "svm_policy": svm_policy}
     else:
-        nmf_options = {}
+        nmf_options = {"knn_policy": knn_policy}
     regularization_parameter = "logistic_C" if classifier == "logistic" else "svm_C"
     nmf_classifier_grid = ({"n_neighbors": neighbors} if classifier == "knn"
                            else {regularization_parameter: regularization})
@@ -4540,6 +4661,104 @@ def _comparison_folds(directory, requested, X, y, seed):
     return folds, validation, checksum
 
 
+def _comparison_data_digest(X, y, raw_digest):
+    # Calibration and evaluation hash the validated matrix and flattened
+    # target. Dense numeric arrays normally already have that representation.
+    if type(X) is np.ndarray and X.dtype.kind in "biuf" and y.ndim == 1:
+        return raw_digest
+    labels = y[:, 0] if y.ndim == 2 and y.shape[1] == 1 else y
+    values, _, original = _check_labeled_data(X, labels)
+    return _data_fingerprint(values, original, _input_feature_names(X))
+
+
+def _check_comparison_partition(archive, held_out, n_rows):
+    # Training order resolves exact distance ties. Both CV records must
+    # match the original row-ordered complement of each validation split.
+    pairs, splits = archive["identity"]["folds"], archive["folds"]
+    if len(pairs) != len(held_out) or len(splits) != len(held_out):
+        raise ValueError("Incompatible saved checked comparison partition.")
+    rows = np.arange(n_rows)
+    for pair, split, valid in zip(pairs, splits, held_out):
+        expected = _digest([np.setdiff1d(rows, valid), valid])
+        if (_json_digest(pair) != expected
+                or _json_digest([split.get("training_indices"), split.get("validation_indices")]) != expected):
+            raise ValueError("Incompatible saved checked comparison row order.")
+
+
+def _check_comparison_evaluation(report, X, y, sample_ids, raw_digest, train_y, *, svm=False):
+    failed = report.get("status") == "failed"
+    if (report.get("status") not in ("valid", "failed", "provisional_nonconvergence",
+                                    "provisional_worker_warning_coverage", "provisional_refit_changed",
+                                    "provisional_estimator_changed", "provisional_projection_attribution")
+            or failed == ("predictions" in report)
+            or failed and ("metrics" in report or "error_type" not in report)):
+        raise ValueError("Incompatible saved comparison prediction status.")
+    if failed and "data_sha256" not in report:
+        # Input validation itself can fail before a digest is available.
+        if "diagnostics" in report or "error_type" not in report:
+            raise ValueError("Incompatible saved comparison failure.")
+        return
+    if report.get("data_sha256") != _comparison_data_digest(X, y, raw_digest):
+        raise ValueError("Incompatible saved comparison validation data.")
+    if failed:
+        return
+    predictions = report["predictions"]
+    ids, _ = _validated_unique_metadata(sample_ids, len(y), name="sample_ids")
+    if (type(predictions) is not dict
+            or _json_digest(predictions.get("sample_ids")) != _digest(np.arange(len(y)) if ids is None else ids)
+            or _json_digest(predictions.get("true_labels")) != _digest(_label_values(y).reshape(-1))
+            or type(predictions.get("predicted_labels")) is not list
+            or len(predictions["predicted_labels"]) != len(y)):
+        raise ValueError("Incompatible saved comparison prediction rows.")
+    probability = predictions.get("positive_class_probability")
+    margin = predictions.get("positive_class_decision_margin")
+    if svm:
+        if (report.get("ranking_score_type") != "decision_margin" or probability is not None
+                or type(margin) is not list or len(margin) != len(y)
+                or any(type(v) not in (int, float) or not math.isfinite(v) for v in margin)):
+            raise ValueError("Incompatible saved comparison margins.")
+    elif (report.get("ranking_score_type") != "probability"
+            or margin is not None
+            or type(probability) is not list or len(probability) != len(y)
+            or any(type(p) not in (int, float) or not 0 <= p <= 1 for p in probability)):
+        raise ValueError("Incompatible saved comparison probabilities.")
+    classes = np.unique(_label_values(train_y))
+    # Preserve label dtypes, including extended precision. Never infer
+    # predicted classes from independently rounded probabilities.
+    keys = {_json_digest(_jsonable(label)): i for i, label in enumerate(classes)}
+    try:
+        indices = [keys[_json_digest(label)] for label in predictions["predicted_labels"]]
+    except KeyError as exc:
+        raise ValueError("Incompatible saved comparison labels.") from exc
+    metrics, _ = _evaluation_metrics(_label_values(y).reshape(-1), classes[indices], classes,
+                                     None if svm else np.asarray(probability),
+                                     np.asarray(margin) if svm else None)
+    if _json_digest(report.get("metrics")) != _digest(metrics):
+        raise ValueError("Incompatible saved comparison metrics.")
+    return indices
+
+
+def _preflight_comparison(estimator, grid, X, feature_names):
+    """Check every policy before writing results. Re-read grids at model entry."""
+    axes = ParameterGrid(grid)
+    # Of these axes, only the weight choices need decision validation.
+    # Check each without expanding the product with ranking and screening.
+    if type(estimator) is NMFClassifier and type(grid) is dict and all(
+            type(name) is str and name in (
+                "n_components", "n_neighbors", "screening", "score_threshold",
+                "percentile", "knn_normalization", "random_state", "weights")
+            and type(values) in (list, tuple, range, np.ndarray)
+            for name, values in grid.items()):
+        candidates = (None if "weights" not in grid else
+                      ({"weights": weight} for weight in grid["weights"]))
+    else:
+        candidates = list(axes)
+        if not candidates:
+            raise ValueError("At least one parameter candidate is required.")
+    search_decision(estimator, candidates, X=X, feature_names=feature_names)
+
+
+@migration_operation
 def run_comparison(models, X_train, y_train, X_validation, y_validation, *,
                    output_dir, seed=0, threads=1, validation_ids=None, signal_support=None,
                    scoring="accuracy", serial_final=False, _batch=None):
@@ -4549,6 +4768,11 @@ def run_comparison(models, X_train, y_train, X_validation, y_validation, *,
     No test-set loading, default selection, or claimed reproduction occurs here.
     ``scoring`` chooses the common training-CV objective for all methods;
     development evaluation still reports its full set of classification metrics.
+
+    Each model entry supplies an estimator and its grid. Preflight unpacks
+    streams once. At model entry, sequences and NumPy arrays are read again
+    and the grid is expanded from its current contents. Keep the model
+    definitions stable during comparison, including in callbacks.
 
     With ``serial_final=True``, all models finish CV before any final fit.
     CV uses the requested ``threads`` and ambient Joblib configuration, and final
@@ -4627,6 +4851,15 @@ def run_comparison(models, X_train, y_train, X_validation, y_validation, *,
     _check_matching_columns(train_names, validation_names)
     named_input = _named_input_identity() if train_names is not None or validation_names is not None else None
     output_dir = Path(output_dir)
+    # A model entry can be a single-use iterable. Keep its two references
+    # but never an early expansion of the mutable parameter grid.
+    pairs = []
+    for name, entry in models.items():
+        estimator, grid = entry
+        if not _COMPARISON_NAME.fullmatch(name):
+            raise ValueError("Model names must contain only letters, digits, underscore or hyphen.")
+        _preflight_comparison(estimator, grid, X_train, train_names)
+        pairs.append((name, entry, (estimator, grid)))
     if serial_final:
         model_pins, saved_evaluations = _batch.register(output_dir, models)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -4690,7 +4923,7 @@ def run_comparison(models, X_train, y_train, X_validation, y_validation, *,
                                                         threads=1 if serial_final else threads,
                                                         sample_ids=validation_ids, train_y=y_train,
                                                         **prediction_options)
-        except ConcurrentOperationError:
+        except (ConcurrentOperationError, CheckedKNNError):
             raise
         except Exception as error:
             if serial_final and isinstance(error, _SerialTimingError):
@@ -4707,8 +4940,12 @@ def run_comparison(models, X_train, y_train, X_validation, y_validation, *,
         if get_config()["skip_parameter_validation"] != skip_validation:
             raise ValueError("Scikit-learn parameter validation changed during comparison.")
         _check_transform_output(transform_output)
-        if serial_final:
+        if serial_final or "knn_decision" in calibrated.report["identity"]:
             record["cv_checkpoint_sha256"] = calibrated.report["checkpoint_sha256"]
+            if "knn_decision" in calibrated.report["identity"]:
+                # Bind the evaluation itself to the refit, even when another
+                # run used the same validation rows and neighborhood size.
+                record["evaluation"]["refit_checkpoint_sha256"] = record["cv_checkpoint_sha256"]
             record["evaluation_sha256"] = _digest(record)
         write_json(result_path, record)
         results[name] = record
@@ -4723,9 +4960,15 @@ def run_comparison(models, X_train, y_train, X_validation, y_validation, *,
                     or (unverified and (retains_state or mutable)) or (unverified_state and retained)):
                 raise ValueError("Cannot reproduce a final fit after skipping another model's CV RNG or callback.")
 
-    for name, (estimator, grid) in models.items():
-        if not _COMPARISON_NAME.fullmatch(name):
-            raise ValueError("Model names must contain only letters, digits, underscore or hyphen.")
+    for name, entry, saved in pairs:
+        # A stream can return a new generator over the same consumed input.
+        # Read it once. Revisit replaced entries and indexed sequences so
+        # earlier callbacks cannot leave a stale estimator or grid here.
+        current = models[name] if isinstance(models, Mapping) else entry
+        if current is not entry or isinstance(current, (Sequence, np.ndarray)):
+            estimator, grid = current
+        else:
+            estimator, grid = saved
         candidates = list(ParameterGrid(grid))
         rng_limits = []
         rng_dependencies = []
@@ -4865,6 +5108,43 @@ def run_comparison(models, X_train, y_train, X_validation, y_validation, *,
             if (existing.get("comparison_fingerprint") != comparison_fingerprint
                     or existing.get("fold_plan_sha256") != fold_digest):
                 raise ValueError(f"Existing {name} results are incompatible; create a new run directory.")
+            from ._knn_policy import validate_comparison
+            if "knn_decision" in identity:
+                if existing.get("evaluation_sha256") != _digest(
+                        {k: v for k, v in existing.items() if k != "evaluation_sha256"}):
+                    raise ValueError("Incompatible saved checked evaluation checksum.")
+                archived = _decode_calibration_report(cv_path.read_bytes())
+                # The evaluation and CV files can be internally consistent
+                # yet refer to a different estimator or parameter grid.
+                saved = archived["identity"]
+                if (existing.get("cv_checkpoint_sha256") != archived.get("checkpoint_sha256")
+                        or archived.get("checkpoint_sha256") != _digest(
+                            {k: v for k, v in archived.items() if k != "checkpoint_sha256"})
+                        or archived.get("fingerprint") != _json_digest(saved)
+                        or _json_digest(saved.get("knn_decision")) != _json_digest(identity["knn_decision"])):
+                    raise ValueError("Incompatible saved checked comparison calibration.")
+                _check_calibration_coverage_checkpoint(archived)
+                _check_comparison_partition(archived, held_out, len(y_train))
+                if (existing.get("model") != name or saved.get("scoring") != scoring
+                        or saved.get("data_sha256") != _comparison_data_digest(
+                            X_train, y_train, identity["data_sha256"])
+                        or _digest([comparison_context, saved.get("structural_configuration")])
+                        != comparison_fingerprint):
+                    raise ValueError("Incompatible saved checked comparison inputs.")
+                check_decision_records(archived)
+                svm = (not archived["is_fallback"] and
+                       candidates[archived["selected_candidate_index"]].get(
+                           "classifier", estimator.classifier) == "linear_svm")
+                indices = _check_comparison_evaluation(existing["evaluation"], X_validation, y_validation,
+                                                       validation_ids, validation_data, y_train, svm=svm)
+                validate_comparison(existing, identity["knn_decision"], archived,
+                                    len(y_train), len(y_validation), indices)
+            else:
+                diagnostics = existing.get("evaluation", {}).get("diagnostics", {})
+                if "knn_decision" in diagnostics:
+                    raise ValueError("Unexpected saved checked evaluation.")
+                if "knn_policy" in diagnostics and diagnostics["knn_policy"] != "stock":
+                    raise ValueError("Incompatible saved comparison KNN policy.")
             results[name] = existing
             continue
         publish_model = partial(publish, name, comparison_fingerprint, result_path,

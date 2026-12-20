@@ -33,7 +33,7 @@ the original work has yet to be selected. See [LICENSE](LICENSE) and the
 
 # Installation
 
-Use Python 3.11 or later. To install from source, run the following command
+Use Python 3.11 or later. To install **0.7.0** from source, run this command
 in the checkout or unpacked source distribution you want to use.
 Both include the examples, tests and study scripts. Use the [API reference](docs/api.md)
 bundled with that source.
@@ -45,12 +45,12 @@ python -m pip install .
 Use `python -m pip install ".[examples]"` from the source directory for image
 examples. The `study` extra also installs Matplotlib.
 
-To install the 0.6.8 wheel, run this command in the directory containing
+To install the 0.7.0 wheel, run this command in the directory containing
 the downloaded file. Published releases are listed on the
 [releases page](https://github.com/cheng338/supervised-nmf/releases).
 
 ```sh
-python -m pip install ./supervised_nmf-0.6.8-py3-none-any.whl
+python -m pip install ./supervised_nmf-0.7.0-py3-none-any.whl
 ```
 
 # Quick start
@@ -73,6 +73,33 @@ X_train, X_test, y_train, y_test = train_test_split(
 model = NMFClassifier(random_state=42).fit(X_train, y_train)
 print(model.predict(X_test[:5]))
 ```
+
+**KNN migration in 0.7.0.** The example above uses stock KNN.
+Omitting `knn_policy` or passing `None` keeps stock voting and issues one
+`FutureWarning` per public KNN fit or package search. Rounding can select
+the wrong class even within the stock 256-fold scale safeguard. Checked
+voting is the proposed future default for supported direct KNN fits.
+No switch date has been set. The policy option and safeguard postdate 0.6.8.
+
+- Choose `NMFClassifier(knn_policy="checked", random_state=42)` for
+  [checked KNN](docs/api.md#checked-knn). Call the outer estimator to
+  verify neighbors and votes after any scaling. Calling `classifier_`
+  directly bypasses the checks. Training order breaks equal-distance ties.
+  A strict weighted winner can have a rounded probability of 0.5, so an
+  explicit threshold of 0.5 can change the label. Voting uses one worker
+  and can be slower, especially for repeated distance-weighted predictions.
+  SPA projection can still run in parallel.
+- Choose `knn_policy="stock"` for legacy voting, callable weights,
+  parallel or inherited neighbor queries, or wrapped NMF KNN in package
+  calibration. Callable weights bypass the extreme-query safeguard.
+- Choose `knn_policy="auto"` to use checked KNN in a search that also
+  considers logistic regression or linear SVM. Those heads stay unchanged.
+
+Each explicit choice avoids the migration warning. Use the same policy for
+tuning and the final fit. When switching policies, [recalibrate and
+refit](docs/api.md#model-persistence) with fresh checkpoints. Keep the
+original software for reproducing old runs. See the [migration and rollback
+notes](docs/releases/release-0.7.0.md).
 
 [Compare this untuned fit with screened KNN](#compare-with-screened-knn)
 on the same split.
@@ -131,8 +158,11 @@ to reuse the completed folds. Use a fresh directory when changing the data or gr
 
 With `refit=False`, the result above contains the CV report only. Review warnings,
 failures and winners at the edge of the grid before settling on the settings.
-Then fit the chosen model on all training observations, check its convergence,
-and evaluate it on the reserved test set. Compare with screening alone, PCA
+Then fit the chosen model on all training observations and check its convergence.
+For SPA with a linear SVM and `refit=True`, [check the refit on training
+data](docs/spa-refit.md) before opening the reserved test set. A fresh fit can
+choose different anchors even when every fold scored well.
+Evaluate the frozen procedure on the reserved test set. Compare with screening alone, PCA
 or raw features using the same splits to see what factorization contributes.
 The [calibration guide](docs/api.md#calibration-and-reporting) covers automatic
 refitting, fallback models and checkpoint reuse. The
@@ -142,8 +172,9 @@ tuning and final evaluation.
 ## Compare with screened KNN
 
 The `model` from the quick start runs KNN on two SPA coordinates. The
-baseline below runs KNN directly on the screened features. Both use an
-absolute pooled-t cutoff of 2.0 and five neighbors.
+baseline below uses scikit-learn's native KNN on the screened features
+regardless of `knn_policy`. Both use an absolute pooled-t cutoff of 2.0
+and five neighbors.
 
 ```python
 from sklearn.neighbors import KNeighborsClassifier
@@ -208,7 +239,9 @@ show how to convert measurements or learn a common scale within each fold.
 # Examples and further reading
 
 From a source checkout or unpacked source archive, run the classification,
-shared KNN tuning or grouped tuning example.
+shared KNN tuning or grouped tuning example. In 0.7.0, add
+`--knn-policy checked` to opt in or `--knn-policy stock` to retain stock
+voting without the warning. Use fresh output paths when changing policies.
 
 ```sh
 python examples/quickstart.py
@@ -238,10 +271,10 @@ before starting Python when running checkpoint-reuse tests directly or in an
 IDE. To check the installed package on synthetic data, run
 `python -I scripts/verify_snmf_environment.py --output environment-check.json`
 from the source directory, using a new output filename. The console summary
-and saved receipt report `estimator_checks_passed` for the six solver and
+and saved receipt report `estimator_checks_passed` for the tested solver and
 classifier combinations and `pip_check_passed` for the whole environment.
-The command exits successfully only when both pass. If all six pass and
-`pip_check_passed` is false, read `pip_check` (stdout) and `pip_check_stderr`
+The command exits successfully only when both pass. If the estimator checks
+pass and `pip_check_passed` is false, read `pip_check` (stdout) and `pip_check_stderr`
 for the cause. A conflict between unrelated installed packages can fail this check.
 
 To build and inspect both distributions, start with a clean checkout of the
@@ -255,6 +288,6 @@ python -I scripts/check_wheel.py
 
 # Changelog
 
-The [0.6.8 release notes](docs/releases/release-0.6.8.md) cover linear SVM
-fits, parallel SPA calibration and numerical errors in CD and MU.
-See the [changelog](CHANGELOG.md) for earlier versions.
+The [0.7.0 release notes](docs/releases/release-0.7.0.md) explain the KNN
+warning, numerical corrections and when to recalibrate or refit.
+See the [changelog](CHANGELOG.md) for details and earlier versions.

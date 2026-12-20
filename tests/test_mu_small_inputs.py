@@ -166,7 +166,7 @@ def test_explicit_training_projection_uses_the_corrected_map(dtype, monkeypatch)
         return np.ones((len(values), 1), dtype=values.dtype)
 
     monkeypatch.setattr(NMF, "fit_transform", controlled_basis)
-    model = NMFClassifier(solver="mu", screening="none", n_components=1, nmf_input_scaling="raw",
+    model = NMFClassifier(knn_policy="stock", solver="mu", screening="none", n_components=1, nmf_input_scaling="raw",
                           n_neighbors=1, training_coordinates="transform")
     with warnings.catch_warnings():
         warnings.simplefilter("error")

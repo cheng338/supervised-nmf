@@ -1,4 +1,6 @@
 """Additional objective, storage and failure-path controls for the SVM policies."""
+from math import fsum
+
 import numpy as np
 import pytest
 from scipy import sparse
@@ -16,6 +18,50 @@ def serial():
         yield
 
 
+@pytest.mark.parametrize("sign", [-1., 1.])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_loss_change_preserves_ordered_fsum_overflow(sign, reverse):
+    # Removing the interior zero can either cause or suppress intermediate
+    # overflow. Compare with fsum on the original sequence on this platform.
+    unit = 2.**971
+    if reverse:
+        h = np.finfo(float).max - unit
+        values = [-h, 2.**917, -7*2.**968, 0., -5*2.**968, h]
+    else:
+        b = 2**52
+        values = [-(b+1)*unit, .375*unit, (2*b-2)*unit, 0., (b+2)*unit]
+    terms = np.zeros(8192)
+    terms[:len(values)] = sign*np.array(values)
+    # Each nonzero term crosses the hinge. Divide twice to avoid squaring
+    # the large slack. The two parameter vectors have equal penalty.
+    slack = 2.**513
+    alpha = np.abs(terms)/slack/slack
+    inactive = terms == 0.
+    alpha[inactive] = (1.-alpha.sum())/inactive.sum()
+    old = np.where(terms < 0., -slack, 2.)
+    new = np.where(terms > 0., -slack, 2.)
+    args = (np.ones_like(terms), alpha, 1., np.array([1., 0.]), np.array([0., 1.]),
+            old, new, new-old)
+    try:
+        expected = fsum(terms)
+    except OverflowError:
+        with pytest.raises(OverflowError):
+            quality._improves(*args)
+    else:
+        assert quality._improves(*args) == (expected < 0.)
+
+
+@pytest.mark.parametrize("residual", [-2.**-58, 0., 2.**-58])
+def test_loss_change_preserves_cancellation_and_strict_ties(residual):
+    # The small increment rounds away in the new score. It still decides
+    # whether the two larger, opposite loss changes give a strict decrease.
+    old = np.array([.5, .25, 0., 2.])
+    new = np.array([0., .25, .5, 2.])
+    change = np.array([-.5, -residual, .5, 0.])
+    assert quality._improves(np.ones(4), np.full(4, .25), 1., np.array([1., 0.]),
+                             np.array([0., 1.]), old, new, change) == (residual < 0.)
+
+
 @pytest.fixture
 def premature(monkeypatch):
     fit = LinearSVC.fit
@@ -28,6 +74,18 @@ def premature(monkeypatch):
         return result
 
     monkeypatch.setattr(LinearSVC, "fit", zero)
+
+
+def test_recovery_with_non_native_byte_order(premature):
+    swapped = np.dtype(float).newbyteorder("S")
+    y = np.array([-1, 1, -1, 1])
+    X = y[:, None].astype(swapped)
+    sample = np.array([.5, .5, 1.5, 1.5], dtype=swapped)
+    head = _TrackedLinearSVC(dual=False, class_weight="balanced")
+    head.fit(X, y, sample_weight=sample)
+    assert head.svm_diagnostics_["status"] == "recovered"
+    assert head.coef_[0, 0] == pytest.approx(8./9.)
+    assert head.intercept_[0] == pytest.approx(0.)
 
 
 @pytest.mark.parametrize("bias", [0., .4, 3.])

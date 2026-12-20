@@ -96,6 +96,15 @@ def test_native_empty_masks_keep_their_shape(height, rank, rhs):
     np.testing.assert_array_equal(actual, np.ones(rhs, dtype=bool), strict=True)
 
 
+def test_empty_design_with_supplied_cross_rejects_nonzero_targets():
+    design = np.empty((256, 0))
+    targets = np.ones((256, 32))
+    coefficients = np.empty((0, 32))
+    actual = _nnls._qualified_rows(design, targets, coefficients,
+                                   matmul=_nnls.nnls_matmul(), cross_scale=design.T @ targets)
+    np.testing.assert_array_equal(actual, np.zeros(32, dtype=bool))
+
+
 def test_subclass_reductions_and_masked_targets_keep_full_check_behavior():
     class ObservedDesign(np.ndarray):
         def min(self, *args, **kwargs):
@@ -199,3 +208,88 @@ def test_solver_boundary_preserves_retry_rows_and_coefficient_bytes(monkeypatch,
         return masks, retried, result.tobytes()
 
     assert run(_nnls._qualified_rows) == run(full_qualification)
+
+
+@pytest.mark.parametrize("rank", [8, 16])
+def test_zero_cross_uses_original_contractions(rank):
+    a = np.zeros((256, rank))
+    a[0] = 2.**-451
+    a[1:rank, :-1] = np.eye(rank - 1)
+    z = np.full((1, rank), 2.**-226)
+    z[0, 0] = 2.**-173
+    b = np.zeros((1, 256))
+    b[0, 1:rank] = z[0, :-1]
+    expected = _nnls._scipy_optimal(a, b, z, report_relaxed=True)
+    actual = _nnls._scipy_optimal(a, b, z, common_scale=True, report_relaxed=True)
+    np.testing.assert_array_equal(actual[0], expected[0])
+    np.testing.assert_array_equal(actual[1], expected[1])
+
+
+@pytest.mark.parametrize("order", ["C", "F"])
+@pytest.mark.parametrize("step", [0., 1.e-13, 1.e-11, 1.e-8])
+def test_dense_independent_check_matches_explicit_residual(order, step):
+    rng = np.random.default_rng(427)
+    a = rng.uniform(.2, 1., (1024, 8))
+    z = rng.uniform(.1, 1., (8, 64))
+    product = _nnls.nnls_matmul()
+    b = np.array(product(a, z), order=order)
+    z[0] += step
+    cross = product(a.T, b)
+    for supplied in (cross, cross * 2, np.zeros_like(cross)):
+        expected = full_qualification(a, b, z, matmul=product, cross_scale=supplied)
+        actual = _nnls._qualified_rows(a, b, z, matmul=product, cross_scale=supplied)
+        np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("error", [0., 2.**-50, 2.**-25])
+def test_near_unit_proof_checks_the_whole_target(error):
+    rng = np.random.default_rng(65)
+    a = rng.uniform(.2, 1., (512, 6))
+    b = a[:, [0, 4, 5]].copy()
+    z = np.eye(6)[:, [0, 4, 5]]
+    z[0, 0] += error
+    product = _nnls.nnls_matmul()
+    for difference in (0., .01):
+        b[0, -1] += difference
+        actual = _nnls._qualified_rows(a, b, z, matmul=product)
+        expected = full_qualification(a, b, z, matmul=product)
+        np.testing.assert_array_equal(actual, expected)
+        if difference:
+            assert not actual[-1]
+
+
+def test_reordered_contraction_replays_tiny_positive_scales(monkeypatch):
+    design = np.full((256, 8), 2.**-440)
+    solution = np.zeros((1, 8))
+    solution[0, :2] = 1.
+    rows = 2 * design[:, :1].T
+    contraction = np.einsum
+    layouts = []
+
+    def observe(expr, a, b):
+        if expr == "ij,kj->ki":
+            layouts.append(a is design)
+        return contraction(expr, a, b)
+
+    monkeypatch.setattr(np, "einsum", observe)
+    verdict, relaxed = _nnls._scipy_optimal(design, rows, solution,
+                                            common_scale=True, report_relaxed=True)
+    assert layouts == [False, True]
+    assert verdict.all() and relaxed is None
+
+
+def test_amplified_underflow_agrees_with_original_contraction():
+    design = np.zeros((256, 8))
+    design[0, :3] = [2.**-451, 2.**-451, 2.**449]
+    design[1, 0] = design[2, 1] = 2.**449
+    design[3, 2] = 1.75 * 2.**-451
+    design[4:9, 3:] = 2.**449 * np.eye(5)
+    z = np.full((1, 8), 2.**-623)
+    z[0, 1:3] = [2.**-624, 0.]
+    b = np.zeros((1, 256))
+    b[0, 1:9] = 2.**-174
+    b[0, 2] = 2.**-175
+    expected = _nnls._scipy_optimal(design, b, z, report_relaxed=True)
+    actual = _nnls._scipy_optimal(design, b, z, common_scale=True, report_relaxed=True)
+    for a, e in zip(actual, expected):
+        np.testing.assert_array_equal(a, e)

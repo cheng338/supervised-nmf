@@ -294,7 +294,7 @@ def revalidate_models(output, freeze, chosen):
         if path.exists():
             record = _read_receipt(path)
             if (record["job_id"] != job["id"] or record["stage2_evaluation_file_sha256"] != source["evaluation_file_sha256"]
-                    or record["model_parameters"] != comparison_models(random_state=43, max_iter=20000, tol=1e-4)[job["method"]][0].set_params(**source["evaluation"]["selected_parameters"]).get_params()
+                    or record["model_parameters"] != comparison_models(random_state=43, max_iter=20000, tol=1e-4, knn_policy="stock")[job["method"]][0].set_params(**source["evaluation"]["selected_parameters"]).get_params()
                     or record["validation_evaluation"]["status"] != "valid"
                     or not _compare_predictions(source["evaluation"]["evaluation"]["predictions"], record["validation_evaluation"]["predictions"])["exact_match"]):
                 raise ValueError("Saved revalidation record differs from its declared Stage 2 model.")
@@ -306,7 +306,7 @@ def revalidate_models(output, freeze, chosen):
         try:
             y = np.load(cache / f"train-{job['attribute']}-y.npy", allow_pickle=False)
             yv = np.load(cache / f"validation-{job['attribute']}-y.npy", allow_pickle=False)
-            model = comparison_models(random_state=43, max_iter=20000, tol=1e-4)[job["method"]][0]
+            model = comparison_models(random_state=43, max_iter=20000, tol=1e-4, knn_policy="stock")[job["method"]][0]
             model.set_params(**source["evaluation"]["selected_parameters"])
             _check_serial_workers(model)
             fit_execution = attempt["fit_execution"] = {}

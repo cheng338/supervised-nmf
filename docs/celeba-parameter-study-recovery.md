@@ -5,6 +5,20 @@ results. Its optional final-fit recovery also saves a selected, completed fit
 before evaluating it. This option belongs to this example; it does not add model
 recovery to other examples or to the general calibration APIs.
 
+## KNN voting in this study
+
+This fixed study pins NMF classifiers to **stock KNN** during training CV,
+final fitting and profiling. The CV reviewer reconstructs the same models.
+In the grid JSON, omit `knn_policy` or set it to the string `"stock"`.
+The runner rejects other values before creating a data cache or run directory.
+Keep the original grid unchanged when resuming, including an omitted policy.
+Use the original source and environment to finish historical runs.
+
+Stock KNN can misorder neighbors and miscalculate votes. For checked voting,
+start a fresh [CelebA comparison](../examples/celeba_classification.py) with
+`--knn-policy checked` and recalibrate before refitting. That example uses a
+different grid format and its own checkpoints.
+
 ## Choosing final-fit recovery
 
 `--final-fit-recovery` accepts `off` or `all`; its default is `off`.

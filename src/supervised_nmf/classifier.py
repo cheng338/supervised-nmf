@@ -28,12 +28,16 @@ from sklearn.utils import _metadata_requests
 from sklearn.utils.metaestimators import available_if
 from sklearn.utils.validation import _generate_get_feature_names_out, check_consistent_length, check_is_fitted
 
+from ._knn_policy import CheckedKNNError, _CheckedFit, fit_policy, fitted_checked, knn_worker_count, option_text
 from .decomposition import FeatureSPA, _SPA_FIT
 from ._concurrency import _guard_warning_state, shared_state_guard, warning_state_guard
 from ._feature_names import _check_input_features
 from ._input_units import convert_units, original_error, training_mean
 from ._knn_coverage import _observe, run_knn_query
-from ._knn_execution import call_nmf_knn_head, check_knn_query, knn_may_set_native_limits
+from ._knn_execution import (
+    call_nmf_knn_head, check_knn_query, knn_may_set_native_limits, knn_correction_eligible,
+    stored_nmf_head,
+)
 from ._labels import _label_values, _validate_class_label, _validate_class_labels
 from ._mu import transform_mu
 from ._mu_dispatch import _REALS
@@ -1073,6 +1077,13 @@ class _ClassifierComponentNames:
 class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin, _OutputOwnership, BaseEstimator):
     """Binary supervised NMF classifier with an overridable practical default.
 
+    The default ``knn_policy=None`` retains stock KNN with a migration warning.
+    Select ``"checked"`` for checked KNN or ``"auto"`` to apply checked voting
+    only to KNN in a mixed classifier grid. Checked KNN accepts parallel projection
+    and requires a serial Euclidean head with uniform or distance weights. Explicit
+    ``"stock"`` retains legacy behavior, including possible distance errors.
+    See the API guide for migration, tied distances and fitted policy.
+
     ``solver='spa'`` and ``screening='absolute'`` are practical starting defaults
     supported by the method, numerical and workload reassessment. They are not
     universal accuracy or timing winners. Choose ``solver='cd'``
@@ -1133,7 +1144,8 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
     and ``'knn'``. This option is validated but unused by the other heads.
 
     ``knn_n_jobs=1`` gives each newly fitted KNN one query worker, including
-    inside a parallel cross-validation call. With ``knn_n_jobs=2`` and
+    inside a parallel cross-validation call. For other values, including ``None``,
+    pin ``knn_policy="stock"`` to keep stock behavior without a warning. With ``knn_n_jobs=2`` and
     ordinary Joblib settings, a stock tree uses two Loky workers. With
     ``knn_n_jobs=None``, the head inherits Joblib's worker count. Use
     ``joblib.parallel_config(backend="loky", n_jobs=2)`` to select two
@@ -1145,8 +1157,8 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
     matches vote equally and other selected neighbors have zero weight.
     This can change probabilities and labels and emphasize very close noisy
     points; compare weighting and coordinate metrics on training-only CV.
-    ``None`` also means uniform weighting. A callable receives distances and
-    returns same-shaped weights; it can forgo shared-neighbor acceleration
+    ``None`` also means uniform weighting. For callable weights, pin ``knn_policy="stock"`` to avoid the warning.
+    It receives distances and returns same-shaped weights. It can forgo shared-neighbor acceleration
     and must be serializable when saving the model. These choices affect KNN
     only and take effect on refit.
 
@@ -1184,8 +1196,11 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
     policy before CV, use consistent training and prediction units and
     recalibrate C on training data whenever those units change.
 
-    ``decision_threshold=None`` preserves the final classifier's own decision
-    rule. An explicit threshold predicts ``positive_label`` exactly when its
+    ``decision_threshold=None`` uses the fitted classifier's decision rule.
+    For extreme queries the stock Euclidean KNN path checks neighbor
+    order on the stored coordinates. Exact distance ties on checked rows
+    use training order. A strict weighted majority can have a probability
+    that rounds to 0.5. An explicit threshold predicts ``positive_label`` when its
     probability is strictly greater than the threshold; equality is negative.
     ``positive_label=None`` uses the second class in ``classes_``. Thresholds
     lie in [0, 1], with the exact ``np.nextafter(0.0, -np.inf)`` sentinel also
@@ -1204,7 +1219,10 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
     the reduced NNLS problems with public SciPy, preserving the original
     objective and leaving SPA basis fitting unchanged. It retains range,
     conditioning and original-space qualification guards with public fallback;
-    its cost depends on the workload. See ``FeatureSPA`` for the numerical
+    its cost depends on the workload. SPA checks SciPy NNLS results in
+    basis fitting and projection. Selected problems receive bounded exact
+    refinement. Outside exact refinement a failed check permits one
+    checked BVLS retry. See ``FeatureSPA`` for the numerical
     limits, iteration-cap semantics and process-pool behavior. These controls are
     validated but unused by CD and MU. Unlike the fitted decision policy,
     projection execution settings may be changed without refitting.
@@ -1281,9 +1299,10 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
     conditions, global optimality or agreement across environments. A skipped
     training projection has ``training_projection_converged_=None``. For an
     already fitted estimator, prediction leaves learned parameters and
-    model-owned inference state unchanged. Eligible explicit QR calls may populate
-    a transient external weak cache for the shared basis; its factors are not
-    persisted with the estimator. Evaluation reports contain call-local
+    model-owned inference state unchanged. Explicit QR calls and batched
+    checked KNN predictions can use external weak caches for basis factors,
+    spatial indexes and retained row positions. These caches are omitted when saving
+    the estimator. Evaluation reports contain call-local
     projection diagnostics; ``last_transform_*`` attributes are no longer written
     on the model. A failed prediction does not change the fit's ``converged_``.
     Third-party query counters may still change. If another thread owns shared
@@ -1302,6 +1321,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                  tol=1e-4, random_state=None, training_coordinates="auto",
                  mu_projection="auto", nmf_input_scaling="training_mean",
                  classifier="knn", knn_normalization="none", knn_n_jobs=1,
+                 knn_policy=None,
                  logistic_C=1.0, logistic_max_iter=1000,
                  logistic_tol=1e-4, logistic_class_weight=None,
                  svm_C=1.0, svm_max_iter=20000, svm_tol=1e-5,
@@ -1327,6 +1347,7 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         self.classifier = classifier
         self.knn_normalization = knn_normalization
         self.knn_n_jobs = knn_n_jobs
+        self.knn_policy = knn_policy
         self.logistic_C = logistic_C
         self.logistic_max_iter = logistic_max_iter
         self.logistic_tol = logistic_tol
@@ -1391,7 +1412,31 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
             return self.training_coordinates_.copy()
         return _with_projection_counts(counts, self, _CLASSIFIER_TRANSFORM, transform, X)
 
+    def __getstate__(self):
+        state = super().__getstate__()
+        if type(state) is not dict:
+            return state
+        # A checked fit already carries its own marker. Otherwise a reader
+        # predating KNN policies could silently lose the next fit's choice.
+        active = state.get("knn_policy_")
+        if type(active) is str and active == "checked":
+            return state
+        pending = option_text(state.get("knn_policy"))
+        if type(pending) is str and pending in ("checked", "auto"):
+            from ._knn_policy import _PendingKNNPolicy
+            return _PendingKNNPolicy(state)
+        return state
+
     def __setstate__(self, state):
+        policy_fields = ("knn_policy", "knn_backend", "knn_policy_", "knn_backend_", "_knn_state_version")
+        if isinstance(state, dict) and not any(name in state for name in policy_fields):
+            # Only states predating both policy parameters receive legacy defaults.
+            basis = state.get("decomposition_")
+            if basis is not None and "_classifier_knn_policy" in vars(basis):
+                raise ValueError("Current fit is missing its fitted KNN policy.")
+            state = {**state, "knn_policy": "stock"}
+            if "classifier_" in state:
+                state.update(knn_policy_="stock", knn_backend_="portable", _knn_state_version=1)
         # Earlier constructors always fitted heads with n_jobs=None. Preserve
         # that setting on clone/refit and leave any edited fitted head intact.
         if isinstance(state, dict) and "knn_n_jobs" not in state:
@@ -1471,14 +1516,10 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         if (not isinstance(self.knn_normalization, str)
                 or self.knn_normalization not in {"none", "sd"}):
             raise ValueError("knn_normalization must be 'none' or 'sd'.")
+        policy, backend = fit_policy(self)
         knn_n_jobs = self.knn_n_jobs
         if self.classifier == "knn" and knn_n_jobs is not None:
-            if isinstance(knn_n_jobs, int) and not isinstance(knn_n_jobs, bool):
-                knn_n_jobs = int.__index__(knn_n_jobs)
-            elif isinstance(knn_n_jobs, np.integer) and not isinstance(knn_n_jobs, np.timedelta64):
-                knn_n_jobs = np.generic.item(knn_n_jobs)
-            else:
-                raise ValueError("knn_n_jobs must be None or a nonzero Python or NumPy integer.")
+            knn_n_jobs = knn_worker_count(knn_n_jobs)
             if knn_n_jobs == 0:
                 raise ValueError("knn_n_jobs must be None or a nonzero integer.")
         if self.classifier == "linear_svm" and threshold is not None:
@@ -1519,8 +1560,14 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
             if len(matches) != 1:
                 raise ValueError("positive_label must be one of the two training classes.")
             positive_index = matches[0]
-        if self.classifier == "knn" and (isinstance(self.n_neighbors, bool) or not isinstance(self.n_neighbors, Integral) or not 1 <= self.n_neighbors <= X.shape[0]):
-            raise ValueError("n_neighbors must be a positive integer no larger than the training sample count.")
+        if self.classifier == "knn":
+            neighbors = self.n_neighbors
+            if policy == "checked":
+                from ._knn_policy import checked_neighbor_count
+
+                neighbors = checked_neighbor_count(neighbors)
+            if isinstance(neighbors, bool) or not isinstance(neighbors, Integral) or not 1 <= neighbors <= X.shape[0]:
+                raise ValueError("n_neighbors must be a positive integer no larger than the training sample count.")
         if isinstance(self.max_iter, bool) or not isinstance(self.max_iter, Integral) or self.max_iter < 1:
             raise ValueError("max_iter must be a positive integer.")
         if not isinstance(self.tol, Real) or not np.isfinite(self.tol) or self.tol < 0:
@@ -1619,7 +1666,9 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         stage = time.perf_counter()
         y = _label_values(y)
         if self.classifier == "knn":
-            classifier = KNeighborsClassifier(n_neighbors=self.n_neighbors, weights=self.weights, n_jobs=knn_n_jobs)
+            weights = option_text(self.weights) if policy == "checked" else self.weights
+            classifier = KNeighborsClassifier(n_neighbors=neighbors, weights=weights, n_jobs=knn_n_jobs,
+                                               algorithm="brute" if policy == "checked" else "auto")
             if knn_n_jobs is not None:
                 classifier._snmf_knn_n_jobs = knn_n_jobs
             if self.knn_normalization == "sd":
@@ -1628,6 +1677,15 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                     ("knn", classifier),
                 ])
             classifier.fit(W, y)
+            if (policy == "checked" and W.shape[1] == 2 and
+                    8192 <= len(X) <= 65536 and neighbors <= 64):
+                from ._checked_index import Boxes
+
+                head = classifier if self.knn_normalization == "none" else classifier[-1]
+                try:
+                    self._checked_index_ = Boxes.build(head._fit_X)
+                except Exception as exc:
+                    raise CheckedKNNError("Could not build the checked KNN index.") from exc
             classifier_warnings = ()
             classifier_n_iter = None
         elif self.classifier == "logistic":
@@ -1684,6 +1742,11 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         self.nmf_input_scale_ = input_scale
         self.classifier_ = classifier
         self.knn_n_jobs_ = knn_n_jobs if self.classifier == "knn" else None
+        if policy == "checked":
+            decomposition._classifier_knn_policy = _CheckedFit(policy, backend)
+        self._knn_state_version = 1
+        self.knn_policy_ = policy
+        self.knn_backend_ = backend
         self.knn_normalization_ = self.knn_normalization if self.classifier == "knn" else None
         self.selected_features_ = selected_features
         self.n_features_selected_ = selected_features.size
@@ -1911,11 +1974,15 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         check_is_fitted(self, "classifier_")
         coordinates = self._prediction_coordinates(X) if capture is None else _terminal_coordinates(self, X, capture)
         with _head_query_scope(self):
+            if fitted_checked(self):
+                from ._checked import checked_predict
+                return checked_predict(self, coordinates, "predict")[0]
+            correct = knn_correction_eligible(stored_nmf_head(self), coordinates)
             head, coordinates = self._head_input(coordinates)
             fitted_jobs = vars(self).get("knn_n_jobs_")
             if self.decision_threshold_ is None:
-                return call_nmf_knn_head(head, coordinates, "predict", fitted_jobs)
-            probabilities = call_nmf_knn_head(head, coordinates, "predict_proba", fitted_jobs)
+                return call_nmf_knn_head(head, coordinates, "predict", fitted_jobs, correct=correct)
+            probabilities = call_nmf_knn_head(head, coordinates, "predict_proba", fitted_jobs, correct=correct)
             return self._labels_from_probabilities(probabilities)
 
     @_guard_warning_state
@@ -1961,7 +2028,11 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         head = self.classifier_
         coordinates = self._prediction_coordinates(X) if capture is None else _terminal_coordinates(self, X, capture)
         with _head_query_scope(self, head):
-            return call_nmf_knn_head(head, coordinates, "predict_proba", vars(self).get("knn_n_jobs_"))
+            if fitted_checked(self):
+                from ._checked import checked_predict
+                return checked_predict(self, coordinates, "predict_proba")[1]
+            return call_nmf_knn_head(head, coordinates, "predict_proba", vars(self).get("knn_n_jobs_"),
+                                     correct=stored_nmf_head(self) is head)
 
     @_available_prediction("predict_proba")
     def predict_with_probabilities(self, X):
@@ -1972,18 +2043,31 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
         nonzero decision rounds to a probability of one half. An explicit
         fitted threshold uses the same strict probability rule as ``predict``.
         This avoids repeating expensive projection and normally reuses KNN
-        probabilities for labels. Near weighted-vote ties use the native label
-        calculation because its floating-point reduction can differ; callable
-        weights also retain their native decision.
+        probabilities for labels. The fitted
+        checked policy uses stored coordinates for every row. Training order
+        resolves exact neighbor ties. Inverse weights prioritize exact hits.
+        The strict winner may have a rounded score of 0.5. Explicit thresholds
+        compare the returned positive score using strict greater-than.
+
+        The following describes the stock policy. Near weighted-vote ties require a separate
+        label decision. On checked extreme queries, a strict winner can
+        have probability 0.5 after rounding. Other rows and callable
+        weights retain the native decision.
         """
         check_is_fitted(self, "classifier_")
         coordinates = self._prediction_coordinates(X)
         with _head_query_scope(self):
+            if fitted_checked(self):
+                from ._checked import checked_predict
+                return checked_predict(self, coordinates, "joint")
+            correct = knn_correction_eligible(stored_nmf_head(self), coordinates)
             head, coordinates = self._head_input(coordinates)
+            joint = None
             if type(head) is KNeighborsClassifier:
                 from ._neighbors import _head_query_input, _knn_needs_original, _native_knn_prediction_methods
 
-                if not _native_knn_prediction_methods(head, probability_only=self.decision_threshold_ is not None):
+                thresholded = self.decision_threshold_ is not None
+                if not _native_knn_prediction_methods(head, probability_only=thresholded):
                     from ._input_copy import _private_head_query
 
                     # A replacement can mutate even a transformer-owned array.
@@ -1999,15 +2083,19 @@ class NMFClassifier(ClassifierMixin, _ClassifierComponentNames, TransformerMixin
                         check_knn_query(head, score_input)
                         return labels, run_knn_query(head, "predict_proba", head.predict_proba, score_input)
                     coordinates = score_input
+                elif not thresholded:
+                    # Keep checked votes local to this call. Preserve the
+                    # native label query when the score margin requires it.
+                    joint = {}
             fitted_jobs = vars(self).get("knn_n_jobs_")
-            probabilities = call_nmf_knn_head(head, coordinates, "predict_proba", fitted_jobs)
+            probabilities = call_nmf_knn_head(head, coordinates, "predict_proba", fitted_jobs, joint=joint, correct=correct)
             if self.decision_threshold_ is not None:
                 labels = self._labels_from_probabilities(probabilities)
             elif (type(head) is KNeighborsClassifier
                   and _knn_probabilities_preserve_labels(head, coordinates, probabilities)):
                 labels = self.classes_[probabilities.argmax(axis=1)]
             else:
-                labels = call_nmf_knn_head(head, coordinates, "predict", fitted_jobs)
+                labels = call_nmf_knn_head(head, coordinates, "predict", fitted_jobs, joint=joint, correct=correct)
         return labels, probabilities
 
     @_available_prediction("decision_function")

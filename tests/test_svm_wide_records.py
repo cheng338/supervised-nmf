@@ -94,7 +94,7 @@ def test_verified_nested_wide_fit_binds_method_shape_work_and_numpy_cap(monkeypa
     run, model, X, y = _search(path, nested=True)
     report = run()
     assert load_calibration_report(path) == report == run()
-    assert report["identity"]["svm_evidence_version"] == 3
+    assert report["identity"]["svm_evidence_version"] == 5
     assert report["selected_candidate_index"] == 0
     for fold in report["candidates"][0]["folds"]:
         diagnostics = fold["diagnostics"]

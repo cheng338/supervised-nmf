@@ -41,6 +41,8 @@ def _require(condition, message):
 
 
 def validate_protocol(protocol):
+    _require(protocol.get("knn_policy", "stock") == "stock",
+             "This fixed study requires knn_policy='stock'.")
     _require(protocol.get("schema_version") == 1 and protocol.get("author") == "Chang Cheng",
              "Protocol requires schema 1 and Chang Cheng authorship.")
     _require(protocol.get("cv") == 5 and protocol.get("native_threads") == 1,

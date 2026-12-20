@@ -38,7 +38,9 @@ import uuid
 import warnings
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+# Spawned workers inherit the package root selected by the coordinator.
+if __name__ != "__mp_main__" and multiprocessing.parent_process() is None:
+    sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import numpy as np
@@ -82,7 +84,8 @@ def _source_identity(*, _environment=None):
     if getattr(_profile_helper, "_SOURCE_SHA256_AT_IMPORT", None) != sources["profile_celeba_stages.py"]:
         raise ValueError("profile_celeba_stages.py changed after import or lacks an import source pin; "
                          "restart the interpreter before continuing this study.")
-    return {"package_source_sha256": environment["source_sha256"],
+    return {"package_root": _profile_helper._package_root(),
+            "package_source_sha256": environment["source_sha256"],
             "runner_source_sha256": sources,
             "runtime": _runtime_identity(environment)}
 
@@ -105,19 +108,25 @@ def _integer(value, label, minimum=1, maximum=None):
 
 
 def _estimator(job):
-    return comparison_models(random_state=job["seed"], max_iter=job["max_iter"], tol=job["tol"])[job["method"]][0]
+    if job.get("knn_policy", "stock") != "stock":
+        raise ValueError("This fixed study requires knn_policy='stock'.")
+    return comparison_models(random_state=job["seed"], max_iter=job["max_iter"], tol=job["tol"],
+                             knn_policy="stock")[job["method"]][0]
 
 
 def expand_job(job):
     """Build exact candidate and representation lists without adding settings."""
     job = deepcopy(job)
+    if job.get("knn_policy", "stock") != "stock":
+        raise ValueError("This fixed study requires knn_policy='stock'.")
     _safe_name(job["id"], "Job id")
     _safe_name(job["attribute"], "Attribute")
     job["seed"] = _integer(job["seed"], "seed", 0, 2 ** 32 - 1)
     job["max_iter"] = _integer(job["max_iter"], "max_iter")
     if isinstance(job["tol"], bool) or not isinstance(job["tol"], Real) or not np.isfinite(job["tol"]) or job["tol"] < 0:
         raise ValueError("tol must be finite and nonnegative.")
-    models = comparison_models(random_state=job["seed"], max_iter=job["max_iter"], tol=job["tol"])
+    models = comparison_models(random_state=job["seed"], max_iter=job["max_iter"], tol=job["tol"],
+                             knn_policy="stock")
     if job["method"] not in models or job["method"] == "majority_class":
         raise ValueError("Job method must be a supported tunable comparison_models method.")
     template, allowed = models[job["method"]]
@@ -203,6 +212,8 @@ def _cache_identity(cache, jobs, *, validation=False):
 def initialize(protocol_path, output):
     protocol_path, output = Path(protocol_path), Path(output)
     protocol = _read_json(protocol_path)
+    if protocol.get("knn_policy", "stock") != "stock":
+        raise ValueError("This fixed study requires knn_policy='stock'.")
     if (protocol.get("schema_version") != 1 or protocol.get("author") != "Chang Cheng"
             or protocol.get("cv") != 5 or protocol.get("native_threads") != 1):
         raise ValueError("Protocol v1 requires Chang Cheng authorship, five folds and one native thread.")
@@ -283,7 +294,7 @@ def aggregate_cv(output, configuration, *, require_complete=False):
         for chunk, path in zip(plan["chunks"], paths):
             report = _read_receipt(path)
             identity = report["identity"]
-            if _read_receipt(path.parent / "identity.json") != identity:
+            if _digest(_read_receipt(path.parent / "identity.json")) != report["fingerprint"]:
                 raise ValueError("CV report does not match its original checkpoint identity.")
             calibration = identity["calibration"]
             expected_candidates = list(ParameterGrid(chunk["grid"]))
@@ -300,6 +311,7 @@ def aggregate_cv(output, configuration, *, require_complete=False):
                     or calibration["seed"] != job["seed"] or calibration["threads"] != 1 or calibration["refit"] is not False
                     or calibration.get("implementation_source") != implementation_sources(estimator, expected_candidates)
                     or calibration["source_sha256"] != configuration["sources"]["package_source_sha256"]
+                    or not _profile_helper._cv_runtime_matches(identity, estimator, expected_candidates)
                     or identity["folds"] != expected_folds):
                 raise ValueError(f"CV report identity differs: {path}")
             if [row["parameters"] for row in report["candidates"]] != expected_candidates:
@@ -380,7 +392,8 @@ def _completed_or_spawned(work, workers, *, _cli_forkserver=False, _pins=None):
         context = multiprocessing.get_context(method)
         if method == "forkserver":
             context.set_forkserver_preload([])
-        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as executor:
+        with (_profile_helper._cv_worker_imports(),
+              ProcessPoolExecutor(max_workers=workers, mp_context=context) as executor):
             futures = [executor.submit(_worker, item, reuse_only=True, _frozen_report=frozen[id(item)])
                        for item in work] if frozen else [executor.submit(_worker, item) for item in work]
             for future in as_completed(futures):

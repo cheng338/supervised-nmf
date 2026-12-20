@@ -1033,3 +1033,37 @@ def test_unverified_prefix_checks_concurrent_cv_publication_under_lock(tmp_path,
         compare(reader, pool_backed_models("wrapped-strided", False))
     assert (reader / "b-cv.json").read_bytes() == published
     assert not (reader / "b-evaluation.json").exists()
+
+
+def test_comparison_rechecks_later_grid_at_model_entry(tmp_path, compare):
+    depth = [2]
+
+    def change_depth():
+        depth[0] = 3
+
+    first = (HeldOutDrawTree(change_depth), {})
+    later = (ExtraTreeClassifier(random_state=337), {"max_depth": depth})
+    compare(tmp_path / "saved", {"later": later})
+    with pytest.raises(ValueError, match="Existing later results are incompatible"):
+        compare(tmp_path / "saved", {"first": first, "later": later})
+    assert depth == [3]
+    depth[0] = 2
+    compare(tmp_path / "fresh", {"first": first, "later": later})
+    assert depth == [3]
+
+
+@pytest.mark.parametrize("container", [list, np.asarray])
+def test_comparison_rechecks_later_grid_replacement(tmp_path, compare, monkeypatch, container):
+    pair = container([ExtraTreeClassifier(random_state=337), {"max_depth": [2]}])
+    compare(tmp_path, {"later": pair})
+    evaluate = evaluation.evaluate_classifier
+
+    def replace_grid(*args, **kwargs):
+        result = evaluate(*args, **kwargs)
+        pair[1] = {"max_depth": [3]}
+        return result
+
+    monkeypatch.setattr(evaluation, "evaluate_classifier", replace_grid)
+    with pytest.raises(ValueError, match="Existing later results are incompatible"):
+        compare(tmp_path, {"first": tree(3), "later": pair})
+    assert pair[1] == {"max_depth": [3]}

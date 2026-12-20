@@ -6,6 +6,9 @@ package-default decision. All reported performance is development validation;
 the official test partition is never loaded. Refine the declared grids in new
 runs after examining training CV evidence. Keep every earlier run.
 
+This fixed study uses stock NMF KNN voting. For checked voting use
+celeba_classification.py --knn-policy checked in a fresh run directory.
+
 Completed results are reused by default. Optional fitted-model recovery is
 restricted to your own trusted local study and uses joblib/pickle state.
 It recovers a committed fit before evaluation, not an interrupted solver.
@@ -128,7 +131,11 @@ def prepare_cache(directory, images, attributes, partitions, n_train, n_validati
 
 
 def study_models(settings, seed):
-    models = comparison_models(random_state=seed, max_iter=settings["max_iter"], tol=settings["tol"])
+    if settings.get("knn_policy", "stock") != "stock":
+        raise ValueError("This fixed study accepts only knn_policy='stock'. "
+                         "For checked voting use celeba_classification.py --knn-policy checked.")
+    models = comparison_models(random_state=seed, max_iter=settings["max_iter"], tol=settings["tol"],
+                               knn_policy="stock")
     for name, (estimator, grid) in models.items():
         models[name] = (estimator, {parameter: settings[parameter.rsplit("__", 1)[-1]] for parameter in grid})
     return models
@@ -558,7 +565,8 @@ def main():
     parser.add_argument("--partitions", type=Path)
     parser.add_argument("--data-cache", type=Path, required=True,
                         help="Existing cache takes precedence over image paths; values are fingerprint-verified.")
-    parser.add_argument("--grid-json", type=Path, default=Path(__file__).with_name("celeba_starting_grid.json"))
+    parser.add_argument("--grid-json", type=Path, default=Path(__file__).with_name("celeba_starting_grid.json"),
+                        help="Fixed study grid. Omit knn_policy or set it to the string 'stock'.")
     parser.add_argument("--max-train", type=int, default=4000)
     parser.add_argument("--max-validation", type=int, default=4000)
     parser.add_argument("--seed", type=int, default=42)
@@ -590,17 +598,17 @@ def _run(args, parser):
             _check_resume_sample_counts(original[1], args.max_train, args.max_validation)
         except (OSError, ValueError) as error:
             parser.error(f"Cannot resume {args.resume}: {error}")
+    try:
+        settings = _read_study_json(args.grid_json)
+        models = study_models(settings, args.seed)
+    except ValueError as error:
+        parser.error(f"Invalid study grid {args.grid_json}: {error}")
     cache_exists = (args.data_cache / "manifest.json").exists()
     if not cache_exists and not all((args.dir, args.attributes, args.partitions)):
         parser.error("Creating a cache requires --dir, --attributes and --partitions")
-    try:
-        settings = _read_study_json(args.grid_json)
-    except ValueError as error:
-        parser.error(f"Invalid study grid {args.grid_json}: {error}")
     cache_args = (args.data_cache, args.dir, args.attributes, args.partitions,
                   args.max_train, args.max_validation, args.seed)
     manifest = prepare_cache(*cache_args) if args.resume is None else original[1]
-    models = study_models(settings, args.seed)
     config = {"final_fit_recovery": args.final_fit_recovery, "grid": settings, "seed": args.seed, "workers": args.workers, "threads": args.threads,
               "final_workers": 1, "final_native_threads": 1,
               "data_manifest_sha256": _digest(manifest), "script_sha256": _source_hash(),

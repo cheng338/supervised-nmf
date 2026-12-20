@@ -150,6 +150,20 @@ class CelebaFourSolverTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "manifest checksum"):
                 runner._cache_manifest(protocol)
 
+    def test_fixed_protocol_rejects_conflicting_knn_before_cache_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            cache_fixture(cache)
+            original = protocol_fixture(cache)
+            runner.validate_protocol({**original, "knn_policy": "stock"})
+            path = Path(directory) / "setting.json"
+            for value in ("checked", "auto", None):
+                path.write_text(json.dumps({**original, "knn_policy": value}), encoding="utf-8")
+                with patch.object(runner, "_cache_manifest") as read_cache:
+                    with self.assertRaisesRegex(ValueError, "knn_policy"):
+                        runner.initialize(path, Path(directory) / "out")
+                    read_cache.assert_not_called()
+
     def test_protocol_rejects_missing_solver_or_wrong_screening(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "cache"

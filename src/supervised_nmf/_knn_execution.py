@@ -16,7 +16,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from ._concurrency import ConcurrentOperationError
-from ._knn_coverage import run_knn_query
+from ._knn_coverage import _plain_instance_state, run_knn_query
 
 
 _UNKNOWN = object()
@@ -34,12 +34,33 @@ _STOCK_SCHEDULING = {
 }
 
 
+def _class_views(cls):
+    # Keep live namespace views only. Recheck the resolution order on
+    # every lookup so new descriptors and changed bases remain visible.
+    order = _TYPE_MRO.__get__(cls)
+    return order, tuple(_TYPE_NAMESPACE.__get__(base) for base in order)
+
+
+_KNN_VIEWS = _class_views(KNeighborsClassifier)
+_SCALE_VIEWS = _class_views(StandardScaler)
+_PIPE_VIEWS = _class_views(Pipeline)
+
+
 def _class_field(cls, name):
-    """Read the declaration used by instance lookup, bypassing metaclass accessors."""
-    for base in _TYPE_MRO.__get__(cls):
-        namespace = _TYPE_NAMESPACE.__get__(base)
-        if name in namespace:
-            return namespace[name]
+    """Look up the live declaration without invoking metaclass accessors."""
+    order = _TYPE_MRO.__get__(cls)
+    views = (_KNN_VIEWS if cls is KNeighborsClassifier else
+             _SCALE_VIEWS if cls is StandardScaler else
+             _PIPE_VIEWS if cls is Pipeline else None)
+    if views is not None and views[0] is order:
+        for namespace in views[1]:
+            if name in namespace:
+                return namespace[name]
+    else:
+        for base in order:
+            namespace = _TYPE_NAMESPACE.__get__(base)
+            if name in namespace:
+                return namespace[name]
     return _MISSING
 
 
@@ -293,6 +314,10 @@ def _terminal_input(estimator, X):
         if not _plain_sequence(steps) or not len(steps):
             return _UNKNOWN, _UNKNOWN
         final = steps[-1]
+        # A plain two-object array exposes exactly the pair sklearn
+        # unpacks. Never dispatch an ndarray subclass's accessors here.
+        if type(final) is np.ndarray and final.shape == (2,) and final.dtype == np.dtype(object):
+            final = (final[0], final[1])
         if not _plain_sequence(final) or len(final) < 2:
             return _UNKNOWN, _UNKNOWN
         # A pipeline can transform X even with one step (for example through
@@ -346,7 +371,87 @@ def _installed(function, module, name):
             and function.__code__ == _installed_query_code(module, all_definitions=True).get(name))
 
 
-def _native_sd_pipeline(pipeline):
+# Some fitted trees have no n_features_in_. A missing optional field
+# is safe only if normal lookup also sees it as missing.
+_QUERY_FIELDS = {
+    KNeighborsClassifier: (
+        "n_neighbors", "weights", "metric", "p", "metric_params", "n_jobs",
+        "algorithm", "leaf_size", "effective_metric_", "effective_metric_params_",
+        "_fit_method", "_fit_X", "_tree", "_y", "classes_", "outputs_2d_",
+        "n_features_in_", "n_samples_fit_", "feature_names_in_",
+    ),
+    StandardScaler: (
+        "copy", "with_mean", "with_std", "mean_", "scale_", "var_", "n_samples_seen_",
+        "n_features_in_", "feature_names_in_", "_sklearn_output_config",
+    ),
+    Pipeline: ("steps", "memory", "verbose", "transform_input"),
+}
+
+
+# A memory map has a writable class. Additional methods and descriptors
+# can run during length checks, subclass conversion or in-place scaling.
+_MEMMAP_FIELDS = {
+    "__module__", "__doc__", "__new__", "__dict__", "__weakref__", "_module_source",
+    "__firstlineno__", "__static_attributes__", "__annotations__", "__slotnames__",
+    "__array_priority__", "__array_finalize__", "__array_wrap__", "__getitem__", "flush",
+}
+
+
+def _plain_query_array(value):
+    """Check storage by identity without comparing application-defined types."""
+    if type(value) is np.ndarray:
+        return True
+    if type(value) is not np.memmap:
+        return False
+    fields = vars(np.memmap)
+    module = sys.modules.get("numpy._core.memmap") or sys.modules.get("numpy.core.memmap")
+    return (module is not None and len(np.memmap.__bases__) == 1 and np.memmap.__bases__[0] is np.ndarray
+            and all(type(name) is str and name in _MEMMAP_FIELDS for name in fields)
+            and type(fields.get("__dict__")) is GetSetDescriptorType
+            and fields["__dict__"].__objclass__ is np.memmap
+            and type(vars(value)) is dict
+            and all(type(key) is str and key not in vars(np.ndarray) and key not in fields for key in vars(value))
+            and type(fields.get("__array_priority__")) is float and fields["__array_priority__"] == -100.
+            and all(_installed(fields.get(key), module, f"memmap.{key}")
+                    for key in ("__array_finalize__", "__array_wrap__", "__getitem__")))
+
+
+def _plain_query_storage(obj):
+    """Exclude data descriptors, including properties with separate backing fields."""
+    if type(_class_field(type(obj), "__dict__")) is not GetSetDescriptorType:
+        return False
+    state = vars(obj)
+    return (type(state) is dict and all(type(name) is str for name in state)
+            and all(_stored(obj, name) is value for name, value in state.items())
+            and all(_stored(obj, name) is _MISSING for name in _QUERY_FIELDS[type(obj)] if name not in state))
+
+
+def _stock_sd_hooks(*, scaler_only=False):
+    """Follow super() as well as the visible method on the fitted steps."""
+    from ._neighbors import _installed_query_code
+
+    classes = (StandardScaler,) if scaler_only else (Pipeline, StandardScaler, KNeighborsClassifier)
+    for cls in classes:
+        # Tag and fitted checks compare fitted steps with "passthrough".
+        if (getattr_static(cls, "__eq__") is not object.__eq__
+                or getattr_static(cls, "__ne__") is not object.__ne__):
+            return False
+        for base in cls.__mro__:
+            if base is object:
+                continue
+            module = sys.modules.get(base.__module__)
+            if module is None or not base.__module__.startswith("sklearn."):
+                return False
+            definitions = _installed_query_code(module, all_definitions=True)
+            for hook in ("__sklearn_tags__", "__sklearn_is_fitted__"):
+                name = f"{base.__qualname__}.{hook}"
+                fn = vars(base).get(hook, _MISSING)
+                if (fn is not _MISSING or name in definitions) and not _installed(fn, module, name):
+                    return False
+    return True
+
+
+def _native_sd_pipeline(pipeline, *, correction=False):
     from sklearn import pipeline as pipeline_module
     from sklearn.preprocessing import _data
     from sklearn.utils import _array_api, _available_if, _metadata_requests, _set_output, _tags, validation
@@ -361,14 +466,48 @@ def _native_sd_pipeline(pipeline):
         if (getattr_static(type(obj), "__getattribute__") is not object.__getattribute__
                 or getattr_static(type(obj), "__getattr__", None) is not None):
             return False
+    if correction and (not _plain_query_storage(pipeline) or not _plain_query_storage(scaler)):
+        return False
     state = vars(scaler)
     output = state.get("_sklearn_output_config")
-    if (state.get("copy") is not True or state.get("with_std") is not True or state.get("with_mean") is not False
-            or type(state.get("scale_")) is not np.ndarray or state["scale_"].dtype.kind != "f"
-            or type(state.get("n_features_in_")) is not int
-            or "feature_names_in_" in state or "__sklearn_is_fitted__" in state or "__sklearn_tags__" in state
-            or type(output) is not dict or any(type(key) is not str for key in output)
-            or type(output.get("transform")) is not str or output["transform"] != "default"):
+    scale = state.get("scale_")
+    if correction:
+        # A stock scaler can still transform in place or use different
+        # centering and scaling flags. Inspect its actual output once.
+        if any(type(state.get(key)) is not bool and type(state.get(key)) is not np.bool_
+               for key in ("copy", "with_mean", "with_std")):
+            return False
+        # Both active arrays can supply their own conversion, even
+        # through an instance method on a memory-mapped array.
+        for flag, key in (("with_mean", "mean_"), ("with_std", "scale_")):
+            if state[flag]:
+                value = state.get(key)
+                if (not _plain_query_array(value)
+                        or value.dtype.kind != "f" or getattr_static(value, "astype", None) is not np.ndarray.astype):
+                    return False
+    elif (state.get("copy") is not True or state.get("with_std") is not True or state.get("with_mean") is not False
+          or type(scale) is not np.ndarray or scale.dtype.kind != "f"):
+        return False
+    if (type(state.get("n_features_in_")) is not int
+            or "feature_names_in_" in state or "__sklearn_tags__" in state
+            or getattr_static(scaler, "__sklearn_is_fitted__", _MISSING) is not _MISSING
+            or type(output) is not dict or any(type(key) is not str for key in output)):
+        return False
+    mode = output.get("transform")
+    if type(mode) is not str:
+        if not correction:
+            return False
+        from ._neighbors import _query_string
+
+        mode = _query_string(mode)
+    if correction:
+        # sklearn reads supported_outputs even before returning the
+        # default input unchanged. Any manager callback owns the decision.
+        from .evaluation import _stock_knn_output_manager
+
+        if mode not in ("default", "pandas", "polars") or not _stock_knn_output_manager(scaler, mode):
+            return False
+    elif mode != "default":
         return False
     descriptor = getattr_static(pipeline, "predict_proba")
     if type(descriptor) is not _available_if._AvailableIfDescriptor:
@@ -376,6 +515,23 @@ def _native_sd_pipeline(pipeline):
     final = getattr_static(pipeline, "_final_estimator")
     if type(final) is not property:
         return False
+    if correction:
+        # Labels and joint calls slice the pipeline. A custom slice or
+        # transform can produce a different input from predict_proba.
+        scale_step = getattr_static(pipeline, "transform", None)
+        from copy import deepcopy
+
+        if (not _stock_sd_hooks() or pipeline_module.deepcopy is not deepcopy
+                or not _installed(validation.get_tags, _tags, "get_tags")
+                or not _installed(validation._is_fitted, validation, "_is_fitted")
+                or not _installed(validation._check_feature_names, validation, "_check_feature_names")
+                or not _installed(validation._check_n_features, validation, "_check_n_features")
+                or type(scale_step) is not _available_if._AvailableIfDescriptor
+                or not _installed(vars(scale_step).get("fn"), pipeline_module, "Pipeline.transform")
+                or not _installed(vars(scale_step).get("check"), pipeline_module, "Pipeline._can_transform")
+                or not _installed(getattr_static(pipeline, "__init__", None), pipeline_module, "Pipeline.__init__")
+                or not _installed(getattr_static(pipeline, "__getitem__", None), pipeline_module, "Pipeline.__getitem__")):
+            return False
     descriptor_fields = vars(descriptor)
     predicate = descriptor_fields.get("check")
     transform = getattr_static(scaler, "transform")
@@ -437,7 +593,7 @@ def _managed_process_config():
     return active
 
 
-def call_nmf_knn_head(estimator, X, operation, fitted_jobs=None):
+def call_nmf_knn_head(estimator, X, operation, fitted_jobs=None, *, joint=None, correct=True):
     """A fitted nonserial KNN count opts into process queries on ordinary trees."""
     if type(fitted_jobs) is int and fitted_jobs not in (0, 1):
         config = _managed_process_config()
@@ -465,6 +621,218 @@ def call_nmf_knn_head(estimator, X, operation, fitted_jobs=None):
                     with parallel.parallel_config(backend=backend):
                         check_knn_query(estimator, X)
                         with transport:
-                            return run_knn_query(estimator, operation, getattr(estimator, operation), X)
+                            return _run_nmf_head(estimator, X, operation, joint, correct)
     check_knn_query(estimator, X)
-    return run_knn_query(estimator, operation, getattr(estimator, operation), X)
+    return _run_nmf_head(estimator, X, operation, joint, correct)
+
+
+def _column_extreme(rows, *, high=True):
+    """Reduce columns without a large temporary or a copy of strided input."""
+    # Reduce several short rows at once, then merge the same column in
+    # each position. Max/min require no arithmetic or rounding of entries.
+    width = rows.shape[1]
+    group = 512 // width
+    if group < 2 or len(rows) < 2 * group or not rows.flags.c_contiguous:
+        return rows.max(axis=0) if high else rows.min(axis=0)
+    count = len(rows) // group * group
+    blocks = rows[:count].reshape(-1, group * width)
+    partial = blocks.max(axis=0) if high else blocks.min(axis=0)
+    columns = partial.reshape(group, width)
+    result = columns.max(axis=0) if high else columns.min(axis=0)
+    if count < len(rows):
+        tail = rows[count:]
+        if high:
+            return np.maximum(result, tail.max(axis=0))
+        return np.minimum(result, tail.min(axis=0))
+    return result
+
+
+def _extra_peaks(train):
+    """Read a contiguous tail and finer stride if the first stride misses peaks."""
+    if len(train) >= 2048:
+        for sample in (train[-64:], train[::-((len(train) // 512) | 1)]):
+            yield sample.max(axis=0).astype(float, copy=False)
+
+
+def _needs_scaled_check(maxima, lower, scale):
+    # For normal float64 peaks and products, the relative margin 2**-48
+    # covers rounding of the product, bound and fitted division. Retain
+    # the factor-of-two margin where subnormal spacing can matter.
+    normal = np.finfo(np.float64).tiny * np.maximum(1., scale)
+    return not np.all((maxima == 0) | (maxima < 128. * lower)
+                      | ((lower >= normal) & (maxima < (256. - 2.**-40) * lower)))
+
+
+def _possible_missed_sd(train, maxima, scale, lower):
+    inactive = maxima == 0
+    for peaks in _extra_peaks(train):
+        lower = np.maximum(lower, peaks * scale)
+        if np.all(inactive | (maxima < 128. * lower)):
+            return False
+        if np.all(inactive | (maxima < 256. * lower)):
+            return _needs_scaled_check(maxima, lower, scale)
+    high = _column_extreme(train)
+    lower = high * scale
+    if np.all(inactive | (maxima < 128. * lower)):
+        return False
+    if np.all(inactive | (maxima < 256. * lower)):
+        return _needs_scaled_check(maxima, lower, scale)
+    peaks = np.maximum(high, -_column_extreme(train, high=False))
+    return _possible_sd_from_peaks(maxima, peaks, scale)
+
+
+def _possible_sd_from_peaks(maxima, peaks, scale):
+    if not np.isfinite(peaks).all():
+        return True
+    # Only a column proven empty uses the global training peak.
+    peaks[peaks == 0] = peaks.max()
+    return _needs_scaled_check(maxima, peaks * scale, scale)
+
+
+def _array_owned(values):
+    owner = values if values.base is None else values.base
+    return type(owner) is np.ndarray and owner.flags.owndata
+
+
+def _possible_distant_sd(scaler, head, X):
+    """Exclude ordinary rows cheaply before qualifying the SD pipeline."""
+    if not _plain_query_array(X) or X.ndim != 2 or not X.size or X.dtype.kind != "f":
+        return False
+    if _stored(scaler, "with_mean") is not False or _stored(scaler, "with_std") is not True:
+        return True
+    scale = _stored(scaler, "scale_")
+    train = _stored(head, "_fit_X")
+    if not _plain_query_array(train):
+        from ._neighbors import _direct_tree_array
+
+        train = _direct_tree_array(head, train)
+    if (not _plain_query_array(scale) or scale.dtype.kind != "f" or not scale.size
+            or not _plain_query_array(train) or train.ndim != 2
+            or train.dtype.kind != "f" or not train.size):
+        return False
+    # Half the threshold leaves headroom for the fitted division's rounding.
+    train, scale = np.asarray(train), np.asarray(scale)
+    prefix = train[:8].max(axis=0)
+    lower = float(prefix.min()) * float(scale.min())
+    data = np.asarray(X)
+    # In-place scaling can overwrite training peaks through a query view.
+    # Distinct mappings of the same file can also have disjoint addresses.
+    if _stored(scaler, "copy") is not True:
+        if (not (data.flags.c_contiguous or data.flags.f_contiguous)
+                or np.may_share_memory(data, train) or np.may_share_memory(data, scale)
+                or (not _array_owned(data) and not (_array_owned(train) and _array_owned(scale)))):
+            return True
+    maximum = max(float(data.max()), -float(data.min()))
+    if maximum < 128. * lower:
+        return False
+    if data.shape[1] != train.shape[1] or scale.shape != (train.shape[1],):
+        return True
+    step = max(1, len(train) // 64) | 1
+    sample = train[::-step]
+    maxima = np.maximum(data.max(axis=0), -data.min(axis=0))
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        high = sample.max(axis=0).astype(float, copy=False)
+        lower = high * scale
+        pending = (maxima > 0) & (maxima >= 128. * lower)
+        if not pending.any():
+            return False
+        # Retain the transformed check for uncertain arithmetic and rounding.
+        if (train.itemsize > 8 or maxima.itemsize > 8 or scale.itemsize > 8
+                or not np.isfinite(scale).all() or not (scale > 0).all()):
+            return True
+        scale = scale.astype(float, copy=False)
+        peak = np.maximum(prefix, -sample.min(axis=0)).astype(float, copy=False)
+        if maxima.itemsize < 8:
+            # The scaler may round its scale and its output to the input
+            # dtype. Enlarge active bounds for both steps and one unit
+            # of absolute error when the quotient is subnormal.
+            info = np.finfo(maxima.dtype)
+            if not np.all((scale >= float(info.tiny)) & (scale <= float(info.max))):
+                return True
+            upper = maxima.astype(float) * (1. + 8. * float(info.eps))
+            upper += float(info.tiny) * float(info.eps) * scale
+            maxima = np.where(maxima > 0, upper, 0.)
+            pending = maxima > 0
+        # If the sample already covers the query at the final threshold,
+        # let the scaled check resolve the rounding margin. Scanning the
+        # whole fit here would duplicate a cheaper check after scaling.
+        if len(train) == len(sample):
+            return _possible_sd_from_peaks(maxima, np.maximum(high, peak), scale)
+        lower = np.maximum(lower, peak * scale)
+        if np.all(~pending | (maxima < 128. * lower)):
+            return False
+        if np.all(~pending | (maxima < 256. * lower)):
+            return _needs_scaled_check(maxima, lower, scale)
+        return _possible_missed_sd(train, maxima, scale, lower)
+
+
+def _query_coordinates(X):
+    """Get numeric coordinates for the check without replacing the native input."""
+    if not _plain_query_array(X):
+        from ._knn_coverage import _plain_query_input
+
+        if _plain_query_input(X):
+            return np.asarray(X)
+        if "polars" in sys.modules:
+            from .evaluation import _plain_raw_polars_query
+
+            if _plain_raw_polars_query(X):
+                return np.asarray(X)
+    return X
+
+
+def stored_nmf_head(estimator):
+    """Inspect the outer binding without an additional classifier_ lookup."""
+    meta = type(type(estimator))
+    if ((meta is not type and meta is not ABCMeta) or _plain_instance_state(estimator) is None):
+        return _UNKNOWN
+    return _stored(estimator, "classifier_")
+
+
+def knn_correction_eligible(estimator, X):
+    """Decide before a custom transform can change the head or restore itself."""
+    from ._neighbors import _native_distant_methods, _plain_distant_options
+
+    if type(estimator) is not Pipeline:
+        return type(estimator) is KNeighborsClassifier and _plain_distant_options(estimator)
+
+    # A dictionary lookup can itself invoke a custom key comparison.
+    # Check each step's storage before any optional field inspection.
+    if _plain_instance_state(estimator) is None:
+        return False
+    steps = _stored(estimator, "steps")
+    if (type(steps) is not list or len(steps) != 2
+            or any(type(step) is not tuple or len(step) != 2 for step in steps)):
+        return False
+    scaler, head = steps[0][1], steps[1][1]
+    return (type(scaler) is StandardScaler and type(head) is KNeighborsClassifier
+            and _plain_instance_state(scaler) is not None and _plain_instance_state(head) is not None
+            and _possible_distant_sd(scaler, head, _query_coordinates(X))
+            and _native_sd_pipeline(estimator, correction=True) and _native_distant_methods(head))
+
+
+def _run_nmf_head(estimator, X, operation, joint, correct):
+    """Retain the full stock query, then correct distant Euclidean votes."""
+    from ._neighbors import _correct_distant, _distant_query, _native_distant_methods
+
+    if not correct:
+        return run_knn_query(estimator, operation, getattr(estimator, operation), X)
+    if type(estimator) is Pipeline and operation == "predict_proba" and knn_correction_eligible(estimator, X):
+        # Worker selection and preflight must see the intact pipeline.
+        # Only now may the scaler change the input in place.
+        from sklearn.pipeline import check_is_fitted
+
+        check_is_fitted(estimator)
+        X = estimator.steps[0][1].transform(X)
+        estimator = estimator.steps[-1][1]
+    query = _query_coordinates(X) if type(estimator) is KNeighborsClassifier else X
+    indices = _distant_query(estimator, query)
+    # Never reuse a decision about one fitted state after a callback
+    # substitutes its tree, parameters or training observations.
+    before = vars(estimator).copy() if indices is not None else None
+    result = run_knn_query(estimator, operation, getattr(estimator, operation), X)
+    if (indices is not None and type(result) is np.ndarray and _native_distant_methods(estimator)
+            and len(vars(estimator)) == len(before)
+            and all(vars(estimator).get(key, _MISSING) is value for key, value in before.items())):
+        return _correct_distant(estimator, query, operation, result, indices, joint)
+    return result

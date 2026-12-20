@@ -7,6 +7,157 @@ records retain their original scope.
 
 Release dates are GitHub publication dates in America/Indianapolis time.
 
+## 0.7.0 — Unreleased
+
+See the [release notes](docs/releases/release-0.7.0.md) for upgrade guidance.
+
+- **KNN model persistence.** Saving an estimator with a pending checked or
+  automatic KNN policy now requires a policy-aware reader to prevent silent
+  changes to the next fit.
+- **KNN migration warning.** Omitted `knn_policy` and `knn_policy=None`
+  retain stock KNN and issue one `FutureWarning` per public KNN fit or
+  package search. A future default of checked voting for supported direct
+  KNN fits requires a separate decision after a public warning period.
+  The warning does not apply to logistic regression, linear SVM or
+  native scikit-learn baselines.
+- Opt in with `knn_policy="checked"` for KNN or `knn_policy="auto"` for
+  searches that also consider other heads. Use the outer estimator with
+  `knn_n_jobs=1` (Python or NumPy integer). Parallel SPA projection
+  remains available. Checks use the coordinates after scaling. Training
+  order resolves distance ties and a strict winner can have a rounded
+  probability of 0.5. Repeated weighted predictions can take longer.
+- Pin `knn_policy="stock"` for legacy voting, callable weights, parallel or
+  inherited neighbor queries, or wrapped NMF KNN in package calibration.
+  Even with the 256-fold safeguard, stock KNN can misclassify in-range
+  queries. Changing policies can change CV rankings. Recalibrate and refit
+  with fresh checkpoints. See [checked KNN](docs/api.md#checked-knn) for
+  supported settings and thresholds.
+- Checked KNN can narrow the search for up to eight neighbors with
+  bounded float32 estimates on batches with 8–32 coordinates. Close
+  cutoffs receive additional checks. Voting still uses the stored
+  coordinates after any scaling.
+- Two-coordinate checked KNN can build its index earlier for prediction
+  batches with 64–79 queries at 4,096–8,191 training rows or 24–27 queries
+  at 65,537–131,072 rows. The first call can pay for construction. See the
+  [scheduling conditions](docs/api.md#checked-knn) for exceptions.
+- With 65,537–131,072 training rows, indexed two-coordinate checked KNN
+  can refine distant queries without a full exact ranking. Other queries
+  in the same block can still use their own pruning bounds.
+- Four-coordinate checked KNN can accumulate squared distances one
+  coordinate at a time and skip inverse weights for certified unanimous
+  neighborhoods. Training-order ties and score thresholds are unchanged.
+- For large training sets with 8–256 coordinates, checked KNN can avoid
+  a second distance scan when cancellation produces a negative estimate
+  but the error bound still separates the nearest neighbors. Exact hits,
+  cutoff ties and inverse weights retain their existing rules.
+- Package calibration rejects wrapped checked choices and distinguishes
+  unresolved choices from known checked ones. A sampler that always
+  returns stock estimators can be refused if preflight cannot determine
+  that from its configuration. Finite choices can change the sampling law.
+
+- Shared KNN grid and rank searches reject inconsistent or impossible saved
+  scores before aggregation. Corrupt scores can now raise `ValueError`
+  before any floating-point error from computing their variance. Resuming
+  general calibration also requires verifiable balanced accuracy scores.
+- Calibration preserves named inputs when a pipeline or column transformer
+  uses NumPy strings for `"passthrough"`, `"drop"` or a built-in imputation
+  strategy. Candidates that previously failed after losing column names
+  can now win, changing the selected model or replacing a majority-class
+  fallback.
+
+- Stock NMF KNN predictions with supported built-in weights check extreme
+  queries against all fitted points. Callable weights keep native voting.
+  This recovers neighbors lost when distinct distances round together.
+  On these rows, training order resolves equal distances and weighted
+  voting distinguishes close majorities before rounding probabilities.
+- Sensitive SPA fits and transforms reuse a verified exact inverse on
+  repeated faces and combine packed integer products in fewer steps.
+  The checks retain the individual targets and iteration limits.
+- SPA reduces repeated work in ordinary fits by screening separated
+  anchor norms and projections, grouping common NNLS pivots and
+  checking bounded solutions without a full residual array. Close
+  decisions retain the full checks and solver retry limits.
+- SPA can refine two-component projections after discarding unused
+  dimensions, even when zero padding takes the design over the dense
+  work limit. It checks exact copies of selected anchors at higher ranks
+  and can project wider input ranges with reversible variable scaling
+  and mandatory exact verification. Repeated exact solves can reuse
+  determinant-scaled inverses within a call. Refit to apply the anchor
+  corrections.
+
+- SPA checks for nearly identical training projections and weak mixing
+  weights at ranks above two. It also checks individual queries near a
+  zero coefficient. At all ranks above one, SPA checks whether a query
+  residual could amplify a small error in the fitted basis. Refit to
+  apply the training checks. Large NNLS problems can recover exact
+  column matches missed by the initial solver and solve independent
+  groups within the work limits. Overdetermined problems can receive
+  a final exact check when a successful bounded least-squares retry
+  fails verification, including after reduction to independent groups.
+  Tall two-column projections can reuse packed design products across
+  binary queries within a call.
+
+- Two-component SPA now checks for tiny or uncertain NNLS coefficients
+  that can change predictions after scaling. It also checks for closely
+  spaced training anchors and refines the basis and projections together
+  when needed. Refit existing models to use the complete correction.
+  A feature with no overlap with either anchor can retain a verified
+  zero coefficient pair. SPA also checks for nearly parallel fitted
+  columns when the anchors themselves have disjoint support. It checks
+  for unequal column lengths and weak mixing weights, retains basis
+  checks when a feature exceeds the common scaling range, and detects
+  distinct observations that project close together even when their
+  anchors are far apart. These checks reduce sensitivity to batch and
+  worker partitions. They can increase fit and prediction time. Binary
+  targets can use exact counts or sums of selected design entries.
+
+- Exact SPA NNLS refinement uses a direct two-column solve when the
+  iteration budget permits. Large solves can share integer products
+  across targets and accumulate them over feature slices. This avoids
+  switching a whole block to slower scalar arithmetic when it exceeds
+  the packing limit. Individual targets that require scalar arithmetic
+  no longer force later eligible targets onto the scalar path. Each
+  worker can use additional temporary space for mixed blocks.
+
+- Automatic SPA projection now tries up to two batched NNLS pivots on
+  eligible bases with 8–24 components and at most 64 features. Unresolved
+  queries use checked SciPy solves with the original iteration limit. This
+  can speed up varied queries. When many queries share the same active
+  components, explicit `projection_solver="batched"` can be faster.
+
+- SPA now refines NNLS coefficients on nearly dependent designs. Exchanging
+  two identical features could otherwise change a prediction. The check
+  covers both basis fitting and projection. Unresolved cases raise
+  `FloatingPointError`. See the [API guide](docs/api.md) for work limits.
+
+- SPA now checks final SciPy NNLS solutions during basis fitting and
+  projection. Incorrect coefficients could silently change a prediction
+  when the same query appeared in a different batch. Outside exact refinement,
+  failed checks trigger one independent bounded least-squares solve and verification.
+
+- Parallel SPA calibration now honors startup and serialization options
+  supplied during worker configuration. Verified private projections can
+  stay isolated when Joblib explicitly overrides a factory timeout default.
+  This prevents an unrelated job's warnings from changing candidate
+  selection in those cases. A backend supplying `prewarm=False` during
+  setup also keeps fully observed private projections eligible.
+  Calibration now keeps scores provisional when it cannot verify the
+  array readers used before worker warning observation begins.
+  A later read of the same temporary array can qualify if calibration
+  verifies the file and its reader. Earlier results remain provisional. See
+  [calibration worker behavior](docs/api.md#calibration-workers).
+
+- When large terms cancel in a linear SVM fit, recovery can use a remaining
+  SVD step to correct the residual while keeping the original penalty.
+- Linear SVM recovery can now correct flagged fits with at most 128
+  parameters when the full design exceeds the size limit. The solver
+  budgets the active rows for each solve and checks the proposed model
+  on all positive-weight training rows. A verified fit can qualify for calibration
+  where the search previously fell back to the majority class. The solver
+  charges for a centered check only when verification needs it. New SVM
+  checkpoints use evidence version 5. Start a fresh search to use the
+  change. See [linear SVM qualification](docs/api.md#linear-svm-qualification).
+
 ## 0.6.8 — Unreleased
 
 See the [release notes](docs/releases/release-0.6.8.md) for upgrade guidance.

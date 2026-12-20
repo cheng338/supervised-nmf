@@ -24,7 +24,8 @@ from sklearn.model_selection import train_test_split
 # Also usable from a source checkout before installation.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from _comparison_cli import add_svm_options, models_for_seed, prepare_comparison
+from _comparison_cli import add_knn_policy, add_svm_options, models_for_seed, prepare_comparison
+from supervised_nmf._knn_policy import migration_operation
 from supervised_nmf.datasets import make_simulation
 from supervised_nmf.validation import _validate_threads
 from supervised_nmf.evaluation import (
@@ -53,6 +54,7 @@ def parse_args():
     parser.add_argument("--max-iter", type=int, default=20000)
     parser.add_argument("--tol", type=float, default=1e-4)
     parser.add_argument("--classifier", choices=("knn", "logistic", "linear_svm"), default="knn")
+    add_knn_policy(parser, selectable_classifier=True)
     parser.add_argument("--logistic-max-iter", type=int, default=1000)
     parser.add_argument("--logistic-tol", type=float, default=1e-4)
     parser.add_argument("--logistic-class-weight", choices=("none", "balanced"), default="none")
@@ -71,6 +73,7 @@ def main():
         _run(args)
 
 
+@migration_operation
 def _run(args):
     if len(set(args.seeds)) != len(args.seeds):
         raise ValueError("Replication seeds must be distinct.")

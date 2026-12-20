@@ -12,6 +12,7 @@ from sklearn.utils.class_weight import compute_class_weight
 from sklearn.utils.validation import check_array
 
 from ._svm_center import centered_descent
+from ._svm_tall import _BACKTRACKS, admit_backtrack, admit_round, tall_design, tall_trial
 from ._svm_wide import (_MAX_COLUMNS, _MAX_ELEMENTS, _MAX_STEPS, _MAX_WORK,
                         new_trial, stable_wide, wide_eligible, wide_proposal)
 
@@ -366,7 +367,7 @@ def _checked_scores(X, w, intercept, linear, rms, alpha, verifying):
     return result
 
 
-def _assess(X, y, alpha, f, bias, params, tol, *, verification=None, wide_probe=None):
+def _assess(X, y, alpha, f, bias, params, tol, *, verification=None, wide_probe=None, tall=None):
     """Return one-sided descent and decision-sensitivity evidence.
 
     Divide the objective by 2 S where S=sum(q), alpha=q/S and f²=1/(2S).
@@ -460,7 +461,10 @@ def _assess(X, y, alpha, f, bias, params, tol, *, verification=None, wide_probe=
                         wide_probe.extend((scale, joint_tol))
     if bias and rho <= threshold and not unstable and score_scale <= np.sqrt(_EPS):
         floor = max(threshold, _EPS**.25) if verification is None else verification
-        rho = max(rho, centered_descent(X, y, alpha, f, bias, params, floor))
+        centered = centered_descent(X, y, alpha, f, bias, params, floor, tall=tall)
+        if centered is None:
+            return ["work_limit"], rho, scores
+        rho = max(rho, centered)
     _finite(rho)
     issues = []
     # A decrease on the scale of roundoff in F(0) is not material.
@@ -477,14 +481,16 @@ def _improves(y, alpha, f, original, candidate, old_scores, scores, change):
     new = np.maximum(0., 1. - y*scores)
     # When both hinges are active use the margin increment directly.
     diff = np.where((old > 0.) & (new > 0.), -y*change, new-old)
-    loss_change = fsum(alpha*diff*(new+old))
+    # The view yields Python floats without creating a NumPy scalar per row.
+    # Keep zeros in order since fsum can recombine partial sums on a zero.
+    loss_change = fsum(memoryview(alpha*diff*(new+old)))
     penalty_change = fsum((f*(candidate-original))*(f*(original+candidate)))
     _finite(loss_change, penalty_change)
     return loss_change + penalty_change < 0.
 
 
 def repair_budget(n, p):
-    """Maximum refinement steps for n retained rows and p penalized parameters."""
+    """SVD steps allowed by the original full-design budget."""
     size = (n+p)*p
     if p > _MAX_COLUMNS or size > _MAX_ELEMENTS:
         return 0
@@ -510,7 +516,7 @@ def _refinement_scores(X, y, alpha, f, bias, target):
     return None
 
 
-def _refine(X, y, alpha, f, bias, initial, remaining, report):
+def _refine(X, y, alpha, f, bias, initial, initial_scores, remaining, report):
     """Solve low-dimensional active quadratics in equilibrated coordinates.
 
     In each region, minimize the augmented least-squares problem with the
@@ -518,25 +524,51 @@ def _refine(X, y, alpha, f, bias, initial, remaining, report):
     The outside check uses the returned raw model, not these working arrays.
     """
     n, p = len(y), len(initial)
-    budget = repair_budget(n, p)
-    if not budget:
-        report["outcome"] = "size_limit"
-        return None
-    budget = min(budget, remaining)
-    D = X.toarray() if sparse.issparse(X) else X
-    if bias:
-        D = np.column_stack((D, np.full(n, bias)))
+    tall = tall_design(n, p)
+    if tall:
+        report.update(tall_trial(n, p))
+        if report["outcome"] == "work_limit":
+            return None
+        budget = min(_MAX_STEPS, remaining)
+
+        def project(theta):
+            values = np.asarray(X @ theta[:X.shape[1]]).ravel()
+            if bias:
+                values += bias*theta[-1]
+            return values
+    else:
+        budget = repair_budget(n, p)
+        if not budget:
+            report["outcome"] = "size_limit"
+            return None
+        budget = min(budget, remaining)
+        D = X.toarray() if sparse.issparse(X) else X
+        if bias:
+            D = np.column_stack((D, np.full(n, bias)))
+        project = D.__matmul__
     root = np.sqrt(alpha)
     current = initial
-    residual_scores = None
+    cached = initial_scores if tall else None
     for step in range(1, budget+1):
-        report["steps"] = step
-        scores = D @ current if residual_scores is None else residual_scores
-        residual_scores = None
+        if not tall:
+            report["steps"] = step
+        scores = project(current) if cached is None else cached
+        cached = None
         # Include equality when a short step lands on an entering
         # hinge. Its squared loss and first derivative are both zero.
         active = (y*scores <= 1.) & (alpha > 0.)
-        B = np.vstack((root[active, None]*D[active], f*np.eye(p)))
+        if tall:
+            if not admit_round(report, n, p, int(np.count_nonzero(active))):
+                return None
+            rows = X[active]
+            if sparse.issparse(rows):
+                rows = rows.toarray()
+            if bias:
+                rows = np.column_stack((rows, np.full(len(rows), bias)))
+        else:
+            rows = D[active]
+        B = np.vstack((root[active, None]*rows, f*np.eye(p)))
+        del rows
         # After a short step, solve for the increment. A direct solve
         # can round away the distance to the newly entered hinge.
         if step == 1:
@@ -556,7 +588,7 @@ def _refine(X, y, alpha, f, bias, initial, remaining, report):
         if step > 1:
             target += current
         _finite(target)
-        target_scores = D @ target
+        target_scores = project(target)
         margin_at_target = y*target_scores
         # The squared hinge and its derivative both vanish at equality.
         # Either quadratic is valid there. Never extend this to a band.
@@ -565,16 +597,18 @@ def _refine(X, y, alpha, f, bias, initial, remaining, report):
             # correct. The scaled columns have unit norm, so ||z||_1
             # bounds the size of their contributions before cancellation.
             if step == 1 and budget > 1 and (p+8)*_EPS*np.abs(z).sum() > _RESIDUAL_LIMIT:
-                residual_scores = _refinement_scores(X, y, alpha, f, bias, target)
-                if residual_scores is not None:
+                cached = _refinement_scores(X, y, alpha, f, bias, target)
+                if cached is not None:
                     current = target
                     continue
             return target
         # The current active-set solution need not minimize across regions.
         direction = target - current
-        projected = D @ direction
+        projected = project(direction)
         if _improves(y, alpha, f, current, target, scores, target_scores, projected):
             current = target
+            if tall:
+                cached = target_scores
         else:
             # A previously inactive row can enter before even the smallest
             # backtrack. Move to the crossing if it improves the true loss.
@@ -588,11 +622,18 @@ def _refine(X, y, alpha, f, bias, initial, remaining, report):
                 # Avoid landing just short of an entering hinge when the
                 # update cancels a large part of the current coefficient.
                 amount = np.nextafter(amount, 1.)
-            for back in range(18):
+            for back in range(_BACKTRACKS):
+                if tall and not admit_backtrack(report, n, p):
+                    return None
                 fraction = amount if back == 0 else 2.**(-back)
+                if not fraction:
+                    continue
                 trial = current + fraction*direction
-                if fraction and _improves(y, alpha, f, current, trial, scores, D @ trial, D @ (trial-current)):
+                trial_scores = project(trial)
+                if _improves(y, alpha, f, current, trial, scores, trial_scores, project(trial-current)):
                     current = trial
+                    if tall:
+                        cached = trial_scores
                     break
             else:
                 report["outcome"] = "no_progress"
@@ -601,14 +642,15 @@ def _refine(X, y, alpha, f, bias, initial, remaining, report):
     return None
 
 
-def _verified(X, y, alpha, f, bias, original, candidate, tol, old_rho, old_scores, triggers):
+def _verified(X, y, alpha, f, bias, original, candidate, tol, old_rho, old_scores, triggers, tall=None):
     """Verify stationarity, raw margins and actual improvement before publication."""
     limit = min(_RESIDUAL_LIMIT, max(tol, 256*_EPS))
     # A smaller residual alone can leave a resolved sign error at tiny
     # scores. Require substantial contraction and near-roundoff stationarity.
     if "sensitivity" in triggers:
         limit = min(limit, 64*_EPS, .1*old_rho)
-    issues, rho, scores = _assess(X, y, alpha, f, bias, candidate, tol, verification=min(limit, old_rho))
+    issues, rho, scores = _assess(X, y, alpha, f, bias, candidate, tol,
+                                 verification=min(limit, old_rho), tall=tall)
     if issues or rho > limit or rho >= old_rho:
         return False
     if len(candidate) > _MAX_COLUMNS:
@@ -676,13 +718,14 @@ def _qualify(head, X, y, sample_weight, info):
     else:
         trial = dict(method="active_set_svd", steps=0, outcome="unverified")
         info.update(triggers=issues, repair_shape=shape, repair=trial)
-        solved = _refine(X, y, alpha, f, bias, initial, remaining, trial)
+        solved = _refine(X, y, alpha, f, bias, initial, scores, remaining, trial)
     if solved is None:
         return issues
     if bias:
         intercept = np.array([solved[-1]*bias])
         solved[-1] = intercept[0]/bias
-    if not _verified(X, y, alpha, f, bias, initial, solved, tol, rho, scores, issues):
+    tall = trial if trial["method"] == "tall_active_set_svd" else None
+    if not _verified(X, y, alpha, f, bias, initial, solved, tol, rho, scores, issues, tall):
         return issues
     head.coef_ = solved[None, :X.shape[1]].copy()
     if bias:

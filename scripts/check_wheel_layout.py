@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from copy import copy
+from fractions import Fraction
 from importlib.metadata import distribution
 from importlib.util import find_spec
 import json
@@ -82,6 +83,43 @@ def observe_worker_query(directory):
     sys.setprofile(profile)
 
 
+def check_default_predictions(train, labels, query, installed_init, origins):
+    import joblib
+    import numpy as np
+    from supervised_nmf import NMFClassifier
+
+    with joblib.parallel_config(n_jobs=-1):
+        import warnings
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            default = NMFClassifier(random_state=42).fit(train, labels)
+        assert default.knn_policy_ == "stock"
+        assert sum("Implicit stock KNN" in str(w.message) for w in caught) == 1
+        model = NMFClassifier(random_state=42, knn_policy="checked").fit(train, labels)
+        assert model.knn_policy_ == "checked" and model.knn_backend_ == "portable"
+        with observe_default_dispatch() as events:
+            actual = model.predict(query)
+            probabilities = model.predict_proba(query)
+        assert not events, events
+
+    for name in ("supervised_nmf._checked", "supervised_nmf._checked_math"):
+        path = Path(sys.modules[name].__file__).resolve()
+        assert path.parent == installed_init.parent, (name, path, installed_init)
+    assert import_origins() == origins
+
+    # An independent uniform vote on the stored, unscaled coordinates.
+    rows = [tuple(map(Fraction, row)) for row in model.training_coordinates_.tolist()]
+    expected = []
+    for point in model.transform(query).tolist():
+        z = tuple(map(Fraction, point))
+        distances = [sum((x - y) ** 2 for x, y in zip(row, z, strict=True)) for row in rows]
+        nearest = sorted(range(len(rows)), key=distances.__getitem__)[:model.n_neighbors]
+        expected.append([np.count_nonzero(labels[nearest] == c) / model.n_neighbors for c in model.classes_])
+    np.testing.assert_array_equal(probabilities, expected)
+    np.testing.assert_array_equal(actual, model.classes_[np.argmax(expected, axis=1)])
+    print("stock default and checked predictions and wheel imports verified", flush=True)
+
+
 def check_predictions(installed_init, external):
     import joblib
     import numpy as np
@@ -97,11 +135,12 @@ def check_predictions(installed_init, external):
     train, test, labels, _ = train_test_split(data.data, data.target, test_size=.25,
                                               stratify=data.target, random_state=42)
     query = test[:5]
+    check_default_predictions(train, labels, query, installed_init, origins)
     for explicit in (False, True):
         settings = {"knn_n_jobs": 2} if explicit else {}
         with joblib.parallel_config(n_jobs=-1):
             assert joblib.effective_n_jobs(None) == 2, "This check requires two available CPUs"
-            model = NMFClassifier(random_state=42, **settings).fit(train, labels)
+            model = NMFClassifier(knn_policy="stock", random_state=42, **settings).fit(train, labels)
         assert model.classifier_._fit_method == "kd_tree"
         coordinates = model.transform(query)
         serial_head = copy(model.classifier_).set_params(n_jobs=1)
@@ -125,7 +164,7 @@ def check_predictions(installed_init, external):
                     actual = getattr(model, method)(query)
                 assert not events, (method, events)
             np.testing.assert_array_equal(actual, expected)
-            print(f"{method}: {'two Loky workers, matching imports' if explicit else 'serial default'}", flush=True)
+            print(f"stock {method}: {'two Loky workers, matching imports' if explicit else 'serial default'}", flush=True)
 
 
 def main():

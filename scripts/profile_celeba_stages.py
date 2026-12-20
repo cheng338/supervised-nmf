@@ -15,7 +15,7 @@ derived from Chang Cheng's dissertation and original scripts.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import wraps
 import hashlib
 import json
@@ -37,6 +37,7 @@ from sklearn.pipeline import Pipeline
 
 from supervised_nmf.classifier import NMFClassifier
 from supervised_nmf import classifier as classifier_module
+from supervised_nmf import evaluation as evaluation_module
 from supervised_nmf.decomposition import FeatureSPA
 from supervised_nmf.evaluation import (
     _SerialTimingError, _check_serial_workers, _diagnostics, _digest, _nonconverged, _timing_study_lock, _warning_records,
@@ -44,7 +45,7 @@ from supervised_nmf.evaluation import (
     new_run_directory, provenance, write_json,
 )
 from supervised_nmf.screening import BinaryScreening
-from supervised_nmf.study import _time_study_fit
+from supervised_nmf.study import _runtime_identity as _calibration_runtime, _time_study_fit
 
 _SOURCE_SHA256_AT_IMPORT = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -79,6 +80,32 @@ def _runtime_identity(environment):
             "numerical_runtime": sorted(libraries, key=lambda x: x.get("filepath") or "")}
 
 
+def _package_root():
+    return str(Path(classifier_module.__file__).resolve().parents[1])
+
+
+@contextmanager
+def _cv_worker_imports():
+    """Let clean workers import the coordinator's exact estimator sources."""
+    # A caller can have imported an installed wheel before loading these
+    # scripts. Spawn copies sys.path, not sys.modules. The checkpoint binds
+    # absolute implementation paths as well as file contents.
+    with patch.object(sys, "path", [_package_root(), *sys.path]):
+        yield
+
+
+def _cv_runtime_matches(identity, estimator, candidates):
+    """Check the live runtime and all copies of the checked KNN decision."""
+    expected = _calibration_runtime(estimator, 1, candidates)
+    if _digest(identity.get("runtime")) != _digest(expected):
+        return False
+    for record in (identity, identity["calibration"]):
+        if (("knn_decision" in record) != ("knn_decision" in expected)
+                or _digest(record.get("knn_decision")) != _digest(expected.get("knn_decision"))):
+            return False
+    return True
+
+
 class _StageProfiler:
     """Serial-only instrumentation; restore every class method even on failure.
 
@@ -87,50 +114,88 @@ class _StageProfiler:
     Components are nested within total fit/predict and must not be added to them.
     """
 
-    def __init__(self):
+    def __init__(self, *, knn_control=False):
         self.phase = "fit"
         self.seconds = dict.fromkeys(STAGES, 0.0)
         self.calls = dict.fromkeys(STAGES, 0)
         self._stack = ExitStack()
+        self._knn_control = knn_control
 
-    def _wrap(self, cls, method, stages):
-        original = getattr(cls, method)
+    def _wrap(self, owner, method, stages, *, include=None):
+        original = getattr(owner, method)
 
         @wraps(original)
-        def timed(instance, *args, **kwargs):
+        def timed(*args, **kwargs):
             stage = stages.get(self.phase)
-            if stage is None:
-                return original(instance, *args, **kwargs)
+            if stage is None or (include is not None and not include(args)):
+                return original(*args, **kwargs)
             start = time.perf_counter()
             try:
-                return original(instance, *args, **kwargs)
+                return original(*args, **kwargs)
             finally:
                 self.seconds[stage] += time.perf_counter() - start
                 self.calls[stage] += 1
 
-        self._stack.enter_context(patch.object(cls, method, timed))
+        self._stack.enter_context(patch.object(owner, method, timed))
 
     def _wrap_nmf_projection(self, name):
         # Replacing NMF.transform changes MU eligibility and therefore policy.
         # Observe the classifier's existing dispatch boundary instead. SPA/PCA
         # retain their own wrappers; no transform is performed a second time.
-        original = getattr(classifier_module, name)
+        self._wrap(classifier_module, name, {"fit": "training_projection_seconds",
+                                            "prediction": "decomposition_projection_seconds"},
+                   include=lambda args: type(args[0]) is NMF)
 
-        @wraps(original)
-        def timed(decomposition, *args, **kwargs):
-            stages = {"fit": "training_projection_seconds",
-                      "prediction": "decomposition_projection_seconds"}
-            stage = stages.get(self.phase)
-            if type(decomposition) is not NMF or stage is None:
-                return original(decomposition, *args, **kwargs)
-            start = time.perf_counter()
-            try:
-                return original(decomposition, *args, **kwargs)
-            finally:
-                self.seconds[stage] += time.perf_counter() - start
-                self.calls[stage] += 1
+    def _observe_nmf_head(self):
+        # Checked prediction verifies native sklearn methods. Replacing them
+        # can also change whether stock calls reuse the probability query.
+        # Observe the package's own fit clock and joint prediction scope.
+        fit = NMFClassifier._fit_impl
+        labels = classifier_module._label_values
+        query = classifier_module._head_query_scope
 
-        self._stack.enter_context(patch.object(classifier_module, name, timed))
+        @wraps(fit)
+        def timed_fit(model, X, y, prepared_selector=None):
+            if self.phase != "fit" or prepared_selector is not None:
+                return fit(model, X, y, prepared_selector)
+            # Public fit enters the classifier stage at label conversion.
+            # Only a failed fit needs this fallback, as it clears fit_times_.
+            started = None
+
+            @wraps(labels)
+            def begin_head(values):
+                nonlocal started
+                started = time.perf_counter()
+                return labels(values)
+
+            with patch.object(classifier_module, "_label_values", begin_head):
+                try:
+                    result = fit(model, X, y, prepared_selector)
+                except BaseException:
+                    if started is not None:
+                        self.seconds["classifier_fit_seconds"] += time.perf_counter() - started
+                        self.calls["classifier_fit_seconds"] += 1
+                    raise
+            self.seconds["classifier_fit_seconds"] += model.fit_times_["classifier"]
+            self.calls["classifier_fit_seconds"] += 1
+            return result
+
+        @wraps(query)
+        @contextmanager
+        def timed_query(*args, **kwargs):
+            with query(*args, **kwargs) as scope:
+                if self.phase != "prediction":
+                    yield scope
+                    return
+                start = time.perf_counter()
+                try:
+                    yield scope
+                finally:
+                    self.seconds["classifier_prediction_seconds"] += time.perf_counter() - start
+                    self.calls["classifier_prediction_seconds"] += 1
+
+        self._stack.enter_context(patch.object(NMFClassifier, "_fit_impl", timed_fit))
+        self._stack.enter_context(patch.object(classifier_module, "_head_query_scope", timed_query))
 
     def __enter__(self):
         try:
@@ -148,9 +213,14 @@ class _StageProfiler:
                                                   "prediction": "decomposition_projection_seconds"})
             for name in ("transform_mu", "transform_mu_rowwise"):
                 self._wrap_nmf_projection(name)
-            for cls in (KNeighborsClassifier, DummyClassifier):
-                self._wrap(cls, "fit", {"fit": "classifier_fit_seconds"})
-                self._wrap(cls, "predict_proba", {"prediction": "classifier_prediction_seconds"})
+            if self._knn_control:
+                self._wrap(KNeighborsClassifier, "fit", {"fit": "classifier_fit_seconds"})
+                self._wrap(evaluation_module, "run_knn_query", {"prediction": "classifier_prediction_seconds"},
+                           include=lambda args: type(args[0]) is KNeighborsClassifier and args[1] == "predict_proba")
+            else:
+                self._observe_nmf_head()
+            self._wrap(DummyClassifier, "fit", {"fit": "classifier_fit_seconds"})
+            self._wrap(DummyClassifier, "predict_proba", {"prediction": "classifier_prediction_seconds"})
             self._wrap(DummyClassifier, "predict", {"prediction": "classifier_prediction_seconds"})
             return self
         except BaseException:
@@ -217,7 +287,7 @@ def profile_selected_estimator(estimator, X, y, Xv, yv, *, reference, sample_ids
               "timing": {"total_fit_seconds": None, "prediction_seconds": None},
               "fit_warnings": [], "evaluation": None}
     caught = []
-    with _StageProfiler() as meter:
+    with _StageProfiler(knn_control=type(model) in (KNeighborsClassifier, Pipeline)) as meter:
         try:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
@@ -261,6 +331,8 @@ def _load_study(run, cache):
     if not (run / "comparison.json").exists():
         raise ValueError("The main study is incomplete: comparison.json must exist before profiling.")
     configuration = _read_json(run / "configuration.json")
+    if configuration["grid"].get("knn_policy", "stock") != "stock":
+        raise ValueError("This fixed CelebA study requires knn_policy='stock'.")
     main = _read_json(run / "comparison.json")
     manifest = _read_json(cache / "manifest.json")
     original_environment = _read_json(run / "provenance.json")
@@ -282,7 +354,7 @@ def _load_study(run, cache):
     if set(main["attributes"]) != set(ATTRIBUTES):
         raise ValueError("The completed study must contain both declared CelebA attributes.")
     models = comparison_models(random_state=configuration["seed"], max_iter=configuration["grid"]["max_iter"],
-                               tol=configuration["grid"]["tol"])
+                               tol=configuration["grid"]["tol"], knn_policy="stock")
     matrices, labels = {}, {}
     for split, partition in (("train", 0), ("validation", 1)):
         if manifest["splits"][split]["metadata"]["partition_code"] != partition:
@@ -318,6 +390,8 @@ def _load_study(run, cache):
             calibration = _read_json(run / attribute / method / "calibration-summary.json")
             if params != calibration["selected_parameters"]:
                 raise ValueError(f"Selected parameters differ from calibration: {attribute}/{method}.")
+            if params.get("knn_policy", "stock") != "stock":
+                raise ValueError("Selected parameters conflict with the study's fixed knn_policy='stock'.")
             # Attribute-specific winners must own separate unfitted estimators;
             # setting the second attribute must not change an earlier job.
             estimator = clone(estimator).set_params(**params)
@@ -355,6 +429,8 @@ def profile_study(run, cache, *, output=None, repeats=1):
                   "Components are nested within total fit/prediction; do not add components to those totals.",
                   "Zero decomposition means the method has no MF/PCA; screening-only and raw KNN have none.",
                   "Screening fit wraps original fit_transform; SPA decomposition wraps fit, and CD/MU/PCA wrap fit_transform.",
+                  "NMF classifier stages use the fitted classifier timer and the joint query after projection.",
+                  "Raw and pipeline KNN controls time the native fit and the probability query.",
                   "Prediction time is evaluate_classifier's joint labels/probabilities operation, excluding metrics.",
                   "NMF prediction column slicing is in total prediction but not screening_prediction_seconds.",
                   "Wrapping methods adds small measurement overhead; these serial fits differ from parallel CV load.",

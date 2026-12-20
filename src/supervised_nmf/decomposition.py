@@ -4,10 +4,10 @@ from numbers import Integral, Real
 
 import numpy as np
 from scipy.linalg.blas import dgemv, dger
-from scipy.optimize import nnls
 from sklearn.base import BaseEstimator, ClassNamePrefixFeaturesOutMixin, TransformerMixin
 from sklearn.utils.validation import check_is_fitted
 
+from ._aocl import _uses_native_product, nnls_matmul
 from ._calibration_pipeline_coverage import (
     declared_training_transform, observe_subclass_training_transform, record_training_transform,
 )
@@ -15,7 +15,7 @@ from ._concurrency import _guard_warning_state, warning_state_guard
 from ._feature_names import _check_input_features, _input_feature_names
 from ._set_output import _OutputOwnership
 from .screening import _clear_fitted_attributes, _nonnegative_array
-from ._nnls import project_nnls
+from ._nnls import _weak_mixture, project_nnls
 from ._projection import (
     _current_projection_counts, _projection_operation, _with_projection_counts,
     project_rows, validate_projection_parameters,
@@ -23,19 +23,310 @@ from ._projection import (
 from ._residual import reconstruction_error
 
 
-def _fit_basis(coordinates, X, maxiter):
+def _column_norms(residual, anchors):
+    norms = np.sqrt(np.einsum("ij,ij->j", residual, residual))
+    if anchors:
+        norms[anchors] = -1
+    index = int(norms.argmax())
+    best = norms[index]
+    column = residual[:, index]
+    # Cover rounding in both reductions and the roots. Tiny
+    # results and competing norms keep the full reduction.
+    if (not best > 2.**-450
+            or np.count_nonzero(norms >= best * (1 - 64 * np.finfo(float).eps * len(residual))) != 1
+            or np.sqrt(np.add.accumulate(column * column)[-1]) != best):
+        norms = np.linalg.norm(residual, axis=0)
+        norms[anchors] = -1
+        index = int(norms.argmax())
+        return norms, index, True
+    return norms, index, False
+
+
+def _sensitive_pair(coordinates, observations=None, *, allowance=0.):
+    """Return True for close distinct coordinates, None for unresolved ties."""
+    peak = float(coordinates.max())
+    threshold = max(2.**-26 * peak, allowance)
+    if np.ptp(coordinates[:, 0]) <= threshold or np.ptp(coordinates[:, 1]) <= threshold:
+        return True
+    if observations is None and peak == 1. and np.array_equal(coordinates, coordinates.astype(bool)):
+        # Distinct binary anchor pairs differ by one in at least one coordinate.
+        return False
+    tied = False
+    # Thin vertical strips, each twice the search radius. Two staggered
+    # grids put any close pair in a common strip on at least one pass.
+    # Within a strip only successive distinct heights need comparison.
+    with np.errstate(under="ignore"):
+        x, y = coordinates.T
+        _, exponent = np.frexp(peak)
+        if allowance > np.ldexp(1., int(exponent) - 27):
+            exponent = int(np.frexp(allowance)[1]) + 27
+        radius = float(np.ldexp(1., int(exponent) - 27))
+        # No common two-cell strip can span a gap wider than two cells.
+        if len(x) >= 128:
+            ordered = np.sort(x)
+            if (ordered[1:] - ordered[:-1]).min() > 2 * radius:
+                return False
+        cells = np.ldexp(x, 27 - int(exponent)).astype(np.int64)
+        retained = None
+        # A shared strip requires a gap of at most one cell. In sorted
+        # order each possible endpoint has such an immediate neighbor.
+        if len(cells) >= 32:
+            indices = cells.argsort()
+            adjacent = np.diff(cells[indices]) <= 1
+            if not adjacent.any():
+                return False
+            if np.count_nonzero(adjacent) < len(cells) // 4:
+                keep = np.empty(len(cells), dtype=bool)
+                keep[:-1] = adjacent
+                keep[-1] = False
+                keep[1:] |= adjacent
+                indices = indices[keep]
+                retained = indices
+                cells, x, y = cells[indices], x[indices], y[indices]
+            del indices, adjacent
+        by_height = y.argsort(kind="stable") if len(cells) >= 512 else None
+        for offset in (0, 1):
+            strips = (cells + offset) // 2
+            if by_height is None:
+                order = np.lexsort((y, strips))
+            else:
+                order = by_height[strips[by_height].argsort(kind="stable")]
+            i, j = order[:-1], order[1:]
+            close = (strips[i] == strips[j]) & (y[j] - y[i] <= radius)
+            if np.any(close & ((x[i] != x[j]) | (y[i] != y[j]))):
+                return True
+            # Remaining neighbors coincide in both anchor coordinates.
+            # Equal keys are in one strip on the first pass. An intervening
+            # different key at the same height already triggers the test above.
+            if offset == 0 and observations is not None and close.any():
+                left, right = i[close], j[close]
+                if retained is not None:
+                    left, right = retained[left], retained[right]
+                size = max(1, 262144 // observations.shape[1])
+                for start in range(0, len(left), size):
+                    block = slice(start, start + size)
+                    if not np.array_equal(observations[left[block]], observations[right[block]]):
+                        tied = True
+                        break
+    return None if tied else False
+
+
+def _sensitive_projections(components, X):
+    """Screen projected neighbors, including distinct observations on a face."""
+    # In units of unit-length design columns, the two positive coefficients
+    # solve a 2x2 correlation system. When the opposite coefficient is zero
+    # the one-column solution is the upper bound. These estimates select
+    # refinement only. They never replace fitted or projected coordinates.
+    peak = components.max(axis=1)
+    if not peak.all():
+        return True
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        directions = components / peak[:, None]
+        lengths = np.sqrt(np.einsum("ij,ij->i", directions, directions))
+        unit = directions / lengths[:, None]
+        rho = np.einsum("i,i->", unit[0], unit[1])
+        determinant = 1. - rho*rho
+        relative = lengths * (peak / peak.max())
+        if determinant <= 2.**-12 or relative.min() <= 2.**-26 * relative.max():
+            return True
+        cross = np.einsum("ij,kj->ik", X, unit)
+        estimate = (cross - rho * cross[:, ::-1]) / determinant
+        np.clip(estimate, 0., cross, out=estimate)
+        estimate *= relative.min() / relative
+        # Errors in the two dot products and correlation can dominate a
+        # cancelled numerator. Allow for both observations before reducing
+        # to common units. This widens the search, never the returned values.
+        allowance = (32 * np.finfo(float).eps * (X.shape[1] + 8) / determinant) * cross.max()
+    if not np.isfinite(estimate).all() or not np.isfinite(allowance):
+        return True
+    return _sensitive_pair(estimate, X, allowance=allowance) is not False
+
+
+def _separated(cross, X, directions, matmul, tol, compressed):
+    """Certify that the original projection screen has no surviving pair."""
+    n, rank = cross.shape
+    # Value sorting avoids a permutation, a full row-maximum pass and
+    # a scatter when the upper bound leaves few possible endpoints.
+    values = np.sort(cross.T, axis=1)
+    gaps = values[:, 1:] - values[:, :-1]
+    peak = values[:, -1].max()
+    if not 2.**-256 <= peak <= 2.**256:
+        return False
+    # At this scale the error of either nonnegative dot product is
+    # smaller than d*peak/4, including gradual underflow. Enlarge
+    # each endpoint by that error before ruling out any neighbors.
+    d = 16 * np.finfo(float).eps * (X.shape[1] + rank)
+    bound = (tol + d) * peak
+    minimum = gaps.min()
+    if minimum > bound:
+        return True
+    if compressed:
+        # Repeated inputs can have slightly different BLAS results.
+        # The original screen coalesces them after the first pass.
+        return False
+    if minimum > d * peak:
+        # Strictly positive gaps prove every coordinate has unique values.
+        # A match therefore recovers exactly one row in the original order.
+        possible = gaps <= bound
+        cols, index = np.nonzero(possible)
+        if len(cols) * n <= 65536:
+            columns = cross.T[cols]
+            left = (columns == values[cols, index, None]).argmax(axis=1)
+            right = (columns == values[cols, index + 1, None]).argmax(axis=1)
+        else:
+            order = np.argsort(cross.T)
+            left, right = order[cols, index], order[cols, index + 1]
+        keep = np.zeros_like(cross, dtype=bool)
+        keep[left, cols] = True
+        keep[right, cols] = True
+        ids = np.unique(np.concatenate((left, right)))
+        rows = cross[ids]
+        gram = matmul(directions, directions.T)
+        allowed = matmul(np.where(keep[ids], rows, 0.), gram)
+        # Include every possible neighbor. Bound perturbations of
+        # both products, including summation over the rank.
+        valid = (allowed + 8 * (rank + 1) * bound >= rows).all(axis=1)
+        return np.count_nonzero(valid) < 2
+    return False
+
+
+def _close_observations(components, X, matmul=None):
+    """Screen for indistinguishable projections, including on proper faces."""
+    # In unit-column coordinates, c = H b, G = H H.T and z is the
+    # projection. Then 0 <= z <= c and G z >= c, with equality on the
+    # positive support. Distinct nearby solutions must have close c_j
+    # wherever both weights are positive. Inactive entries can differ
+    # arbitrarily, so comparing complete cross vectors is insufficient.
+    with np.errstate(all="ignore"):
+        peak = components.max(axis=1)
+        if not peak.all():
+            return True
+        directions = components / peak[:, None]
+        directions /= np.sqrt(np.einsum("ij,ij->i", directions, directions))[:, None]
+        if matmul is None:
+            matmul = nnls_matmul()
+        n, rank = X.shape[0], len(directions)
+        if n < 2:
+            return False
+        tol = 2.**-26 + 16 * np.finfo(float).eps * (X.shape[1] + rank)
+        ordinary = (_uses_native_product(matmul, np) and rank <= 128 and X.shape[1] <= 2**25)
+        # Repeated observations can be represented once in the preliminary
+        # separation test. Verify all input entries, including repeated keys.
+        data = X
+        if (ordinary and n >= 128 and X.size <= 262144
+                and 1 < np.count_nonzero(X[:, 0] == X[0, 0]) <= n // 4):
+            _, first, inverse = np.unique(X[:, 0], return_index=True, return_inverse=True)
+            if 1 < len(first) <= n // 2:
+                distinct = X[first]
+                if np.array_equal(distinct[inverse], X):
+                    data = distinct
+        reorder = (ordinary and (data.flags.f_contiguous or rank >= 8)
+                   and matmul is np.matmul and X.size >= 8192)
+        cross = matmul(data, directions.T.copy() if reorder else directions.T)
+        if (ordinary and np.isfinite(cross).all()
+                and _separated(cross, X, directions, matmul, tol, data is not X)):
+            return False
+        if reorder or data is not X:
+            cross = matmul(X, directions.T)
+        if not np.isfinite(cross).all():
+            return True
+        # Duplicate observations alone do not call for exact arithmetic.
+        keys = np.ascontiguousarray(cross).view(np.dtype((np.void, rank * 8))).ravel()
+        _, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
+        duplicates = np.flatnonzero(first[inverse] != np.arange(n))
+        width = max(1, 262144 // X.shape[1])
+        for start in range(0, len(duplicates), width):
+            i = duplicates[start:start + width]
+            changed = X[i] != X[first[inverse[i]]]
+            if np.any(changed & components.any(axis=0)):
+                return True
+        if len(first) < n:
+            cross = cross[first]
+        else:
+            first = np.arange(n)
+        if len(cross) < 2:
+            return False
+        tol = 2.**-26 + 16 * np.finfo(float).eps * (X.shape[1] + rank)
+        gram = None
+        # A possible neighbor has to pass the same test itself. Remove
+        # isolated candidates and repeat on the reduced set. Stopping
+        # early can only request extra exact checks.
+        for iteration in range(3):
+            maximum = cross.max(axis=1)
+            margin = tol * maximum
+            order = np.argsort(cross, axis=0)
+            values = np.take_along_axis(cross, order, axis=0)
+            near = np.diff(values, axis=0) <= np.maximum(margin[order[:-1]], margin[order[1:]])
+            keep = np.zeros_like(cross, dtype=bool)
+            active = np.zeros_like(keep)
+            active[:-1] = near
+            active[1:] |= near
+            np.put_along_axis(keep, order, active, axis=0)
+            # Any unmatched coordinate in a close pair must be tiny at
+            # one or both endpoints. Test whether the remaining upper bounds
+            # could satisfy G z >= c, allowing for these small coefficients.
+            ok = (maximum > 0) & np.any(keep & (cross > margin[:, None]), axis=1)
+            if np.count_nonzero(ok) < 2:
+                return False
+            if gram is None:
+                gram = matmul(directions, directions.T)
+            allowed = matmul(np.where(keep[ok], cross[ok], 0.), gram)
+            valid = (allowed + (rank + 1) * margin[ok, None] >= cross[ok]).all(axis=1)
+            count = np.count_nonzero(valid)
+            if count < 2:
+                return False
+            previous_count = len(cross)
+            cross = cross[ok][valid]
+            if iteration == 0:
+                # A BLAS kernel can accumulate identical rows differently
+                # at a panel boundary. Remove duplicate inputs among the
+                # survivors before testing whether they have neighbors.
+                ids = first[ok][valid]
+                points = np.ascontiguousarray(X[ids])
+                points[:, ~components.any(axis=0)] = 0.
+                points[points == 0] = 0.
+                keys = points.view(np.dtype((np.void, points.shape[1] * 8))).ravel()
+                _, distinct = np.unique(keys, return_index=True)
+                if len(distinct) < 2:
+                    return False
+                cross = cross[distinct]
+                del points, keys
+            if len(cross) == previous_count:
+                return True
+        return True
+
+
+def _amplifies_residual(components, coordinates, anchor_condition, basis_condition):
+    """Estimate amplification of a small basis error by a query residual."""
+    # With D = diag(||A_j||), unit anchor directions give the basis D H.
+    # On a fixed active face a perturbation E contributes E.T @ residual
+    # to the normal equations. The inverse Gram can amplify the error by
+    # cond(D H)**2. Estimating H can already cost cond(A). A product of
+    # 2**26 can lose roughly half of float64 precision. This is a screen,
+    # not a bound on the prediction error or a test of the decision margin.
+    factor = np.sqrt(anchor_condition)
+    # cond(D) <= cond(A). Reuse the condition estimate needed for admission
+    # to rule out amplification on ordinary fits without a second SVD.
+    if factor * anchor_condition * basis_condition < 2.**13:
+        return False
+    # Independent nonnegative columns use scalar dot ratios at both
+    # stages. Unequal units alone cannot create cancellation between them.
+    if ((np.count_nonzero(components, axis=0) <= 1).all()
+            and (np.count_nonzero(coordinates, axis=1) <= 1).all()):
+        return False
+    with np.errstate(all="ignore"):
+        unit = coordinates / coordinates.max()
+        lengths = np.sqrt(np.einsum("ij,ij->j", unit, unit))
+        normalized = (components / components.max()) * lengths[:, None]
+        condition = float(np.linalg.cond(normalized))
+    return not np.isfinite(condition) or factor * condition >= 2.**13
+
+
+def _fit_basis(coordinates, X, maxiter, *, sensitive=False, screen=None, condition=None):
     """Fit the fixed-anchor NNLS basis independently of projection settings."""
-    try:
-        rows = project_nnls(coordinates, X.T, solver="auto", maxiter=maxiter,
-                            batch_size=256)
-    except FloatingPointError:
-        # The guarded helper has a bounded numerical domain. Preserve inputs
-        # accepted by the original basis solver by retrying the public loop.
-        # Validation and iteration-exhaustion errors must still propagate.
-        return np.column_stack([
-            nnls(coordinates, X[:, j], maxiter=maxiter)[0]
-            for j in range(X.shape[1])
-        ])
+    rows = project_nnls(coordinates, X.T, solver="auto", maxiter=maxiter,
+                        batch_size=256, _basis_fit=True, _sensitive_pair=bool(sensitive),
+                        _basis_screen=screen, _basis_condition=condition)
     return np.ascontiguousarray(rows.T)
 
 
@@ -95,14 +386,31 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, _OutputOwner
     Basis fitting uses guarded batched NNLS for suitable designs and at least
     32 feature columns, with public SciPy fallback. Its normal-equation path
     requires condition number at most 1e4 and qualified nonnegative solutions.
-    A numerical-range rejection retries the original public column-wise solve.
+    A scaling-range rejection before solving retries the original public
+    column-wise solve. SPA checks feasibility and optimality. With nearly
+    dependent columns, a small residual can hide large coefficient errors.
+    Batch solutions with uncertain small or zero coefficients are retried
+    with the checked SciPy solver, including during fixed-basis projection.
+    Risky designs receive bounded exact refinement during basis fitting
+    and projection. With two or more anchors, close training projections
+    or weak mixing weights can trigger checks on every query even when
+    the anchors are well separated. Other fits can still receive checks
+    on individual queries with uncertain coefficients. SPA also checks
+    exact copies of selected anchors for unit weights. When a common
+    binary scale cannot represent a query safely, reversible changes
+    of variable units can permit a checked exact solve.
+    This can increase fit and prediction time. Refit older models to apply
+    the screen. Unresolved required checks raise FloatingPointError. Outside
+    exact refinement a failed check allows one bounded least-squares
+    (BVLS) retry with the same iteration allowance after initialization.
+    SciPy NNLS errors propagate.
     Basis fitting stays in the calling process, independently of projection
     controls. Batched pivot rounds and SciPy iterations are different units;
     fallback receives the original ``nnls_max_iter`` after the bounded attempt.
 
     ``projection_solver='auto'`` uses guarded batched NNLS for suitable query
-    batches and public SciPy NNLS otherwise. ``'scipy'`` selects the legacy
-    row-wise solver; ``'batched'`` attempts batching even for small inputs,
+    batches and public SciPy NNLS otherwise. ``'scipy'`` selects the checked
+    row-wise solver. ``'batched'`` attempts batching even for small inputs,
     with the same numerical guards and fallback. Optional ``'qr'`` shares an
     economic QR reduction across at least 32 right-hand sides when the design
     height is at least twice the rank and condition(R) <= 1e6. It solves the
@@ -167,7 +475,11 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, _OutputOwner
         _clear_fitted_attributes(self)
         self._projection_options()
         feature_names = _input_feature_names(X)
-        X = _nonnegative_array(X).astype(np.float64, copy=False)
+        # A plain, bounded float64 matrix already meets every array
+        # requirement. Keep the full validator for conversion and errors.
+        if not (type(X) is np.ndarray and X.dtype is np.dtype(np.float64)
+                and X.ndim == 2 and X.size and X.min() >= 0 and X.max() <= 2.**450):
+            X = _nonnegative_array(X).astype(np.float64, copy=False)
         if isinstance(self.n_components, bool) or not isinstance(self.n_components, Integral) or not 1 <= self.n_components <= min(X.shape):
             raise ValueError("n_components must be an integer between 1 and min(n_samples, n_features).")
         if not isinstance(self.normalize, (bool, np.bool_)):
@@ -188,17 +500,33 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, _OutputOwner
         if not ordinary_selection or (
             self.normalize and (X.size <= 4096 or self.n_components == X.shape[1])
         ):
-            selection = np.divide(X, scales, out=np.zeros_like(X), where=scales > 0)
+            if ordinary_selection and scales.all():
+                selection = np.divide(X, scales)
+            else:
+                selection = np.divide(X, scales, out=np.zeros_like(X), where=scales > 0)
             residual = selection.copy()
         elif self.normalize:
             selection = None
-            residual = np.zeros_like(X, order="C")
-            np.divide(X, scales, out=residual, where=scales > 0)
+            if scales.all():
+                residual = np.divide(X, scales, order="C")
+            else:
+                residual = np.zeros_like(X, order="C")
+                np.divide(X, scales, out=residual, where=scales > 0)
         else:
             selection = X
             residual = X.copy(order="C")
-        norms = np.linalg.norm(residual, axis=0)
-        initial_norm = norms.max()
+        # Avoid a full matrix temporary when the leading norm is separated.
+        omit_last = (ordinary_selection and self.normalize and residual.size >= 8192
+                     and residual.shape[1] >= 2)
+        # Below 512 KiB the full column reduction usually costs less
+        # than a separate check of the winning column.
+        fast_norm = omit_last and residual.size >= 65536
+        if fast_norm:
+            norms, index, ambiguous = _column_norms(residual, [])
+            initial_norm = norms[index]
+        else:
+            norms = np.linalg.norm(residual, axis=0)
+            initial_norm = norms.max()
         if not np.isfinite(initial_norm) or initial_norm == 0:
             del norms
             raise ValueError("SPA requires nonzero data with finite column norms.")
@@ -207,11 +535,21 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, _OutputOwner
         tolerance = np.finfo(np.float64).eps * max(X.shape) * initial_norm
         anchors = []
         directions = []
+        projection = None
         for pivot in range(self.n_components):
-            if pivot or not ordinary_selection:
-                norms = np.linalg.norm(residual, axis=0)
-            norms[anchors] = -1
-            index = int(np.argmax(norms))
+            if fast_norm:
+                if pivot:
+                    norms, index, replay = _column_norms(residual, anchors)
+                    # Repeated ties are common with copied features. Stop
+                    # doing two reductions after consecutive full replays.
+                    if ambiguous and replay:
+                        fast_norm = False
+                    ambiguous = replay
+            else:
+                if pivot or not ordinary_selection:
+                    norms = np.linalg.norm(residual, axis=0)
+                norms[anchors] = -1
+                index = int(np.argmax(norms))
             if norms[index] <= tolerance:
                 raise ValueError("SPA anchor matrix is numerically rank deficient at the requested n_components.")
             direction = residual[:, index] / norms[index]
@@ -229,7 +567,11 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, _OutputOwner
             # F-order view, allowing BLAS to update it in place without the
             # full-size outer-product temporary. Keep the original residual
             # layout for column norms and the same reorthogonalized SPA step.
+            if omit_last and pivot + 1 == self.n_components:
+                break
             projection = dgemv(1.0, residual.T, direction)
+            if ordinary_selection and pivot + 1 == self.n_components:
+                break
             residual = dger(-1.0, projection, direction,
                             a=residual.T, overwrite_a=1).T
         anchors = np.asarray(anchors, dtype=int)
@@ -250,8 +592,43 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, _OutputOwner
         if max(anchor_condition, original_anchor_condition) > self.condition_limit:
             raise ValueError("SPA anchors exceed condition_limit; reduce rank or examine feature scaling.")
         coordinates = X[:, anchors].copy()
-        components = _fit_basis(coordinates, X, self.nnls_max_iter)
-        basis_condition = float(np.linalg.cond(components))
+        # Separated anchors can still project onto indistinguishable points.
+        sensitive = coordinates.shape[1] == 2 and _sensitive_pair(coordinates)
+        screened = None
+        screened_condition = None
+
+        def screen(basis, data, products=None):
+            nonlocal screened, screened_condition, sensitive
+            # The proposed identities are staged in a private array.
+            screened = np.ascontiguousarray(basis)
+            if len(basis) == 2:
+                sensitive = _sensitive_projections(screened, data)
+            else:
+                matmul = nnls_matmul()
+                sensitive = (_close_observations(screened, data, matmul)
+                             or _weak_mixture(coordinates, data.T, screened.T, anchors, products, matmul))
+            if not sensitive:
+                try:
+                    screened_condition = float(np.linalg.cond(screened))
+                    sensitive = _amplifies_residual(
+                        screened, coordinates, original_anchor_condition, screened_condition)
+                except np.linalg.LinAlgError:
+                    sensitive = True
+            return sensitive
+
+        # Only reuse the condition of these same unscaled columns when
+        # custom comparisons and iteration settings cannot mutate them.
+        reuse = (ordinary_selection and type(self.condition_limit) in (int, float)
+                 and self.nnls_max_iter is None)
+        components = _fit_basis(coordinates, X, self.nnls_max_iter, sensitive=sensitive,
+                                screen=screen, condition=original_anchor_condition if reuse else None)
+        # Reuse a negative decision only for the same basis. A veto may
+        # leave the original coefficients in place of proposed identities.
+        if coordinates.shape[1] >= 2 and not sensitive and (
+                screened is None or not np.array_equal(screened, components)):
+            sensitive = screen(components, X)
+        basis_condition = (float(np.linalg.cond(components)) if sensitive or screened_condition is None
+                           else screened_condition)
         if not np.isfinite(basis_condition) or basis_condition > self.condition_limit:
             raise ValueError("Fitted SPA basis is rank deficient or exceeds condition_limit.")
         try:
@@ -267,6 +644,10 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, _OutputOwner
             self.basis_condition_ = basis_condition
             self.components_ = components
             self.fit_coordinates_ = coordinates
+            if coordinates.shape[1] == 2:
+                self._sensitive_pair_ = sensitive
+            elif sensitive:
+                self._close_observations_ = True
             self.reconstruction_err_ = reconstruction_error(X, coordinates, components)
             self.n_iter_ = self.n_components_
         except Exception:
@@ -312,6 +693,10 @@ class FeatureSPA(ClassNamePrefixFeaturesOutMixin, TransformerMixin, _OutputOwner
         # Never overwrite the fitted basis. The guarded batched path falls
         # back to the public solver when numerical qualification fails.
         design = np.ascontiguousarray(self.components_.T)
+        if (getattr(self, "_sensitive_pair_", False)
+                or getattr(self, "_close_observations_", False)):
+            return project_rows(design, X, maxiter=self.nnls_max_iter,
+                                _sensitive_pair=True, **self._projection_options())
         if type(self) is FeatureSPA and type(self.projection_solver) is str and self.projection_solver == "qr" and type(self.components_) is np.ndarray:
             return project_rows(design, X, maxiter=self.nnls_max_iter,
                 _qr_owner=self.components_, _qr_owned=design.flags.owndata,

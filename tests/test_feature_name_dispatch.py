@@ -7,10 +7,11 @@ import numpy as np
 import pytest
 from sklearn.base import BaseEstimator, ClassifierMixin, TransformerMixin, clone
 from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import make_pipeline
+from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
 
 from supervised_nmf.evaluation import calibration_search, data_fingerprint, evaluate_classifier, run_comparison
@@ -333,3 +334,86 @@ def test_external_named_consumer_preserves_row_index(binary_table, scaled):
     pd.testing.assert_frame_equal(frame, original)
     with pytest.raises(ValueError, match="[Ff]eature names"):
         evaluate_classifier(model, frame.iloc[:, ::-1], y)
+
+
+@pytest.mark.parametrize("numpy_grid", [False, True])
+@pytest.mark.parametrize("numpy_selector", [False, True])
+def test_named_passthrough_grid_replays_with_column_order(binary_table, tmp_path, numpy_grid, numpy_selector):
+    frame, y = binary_table
+    token = np.str_("passthrough") if numpy_selector else "passthrough"
+    cols = ColumnTransformer([("use", token, ["left", "right"])])
+    model = Pipeline([("skip", StandardScaler()), ("cols", cols), ("head", LogisticRegression(random_state=0))])
+    choices = ["passthrough"]
+    grid = {"skip": np.array(choices) if numpy_grid else choices}
+    path = tmp_path / "search.json"
+    first = calibration_search(model, grid, frame, y, cv=2, checkpoint_path=path)
+    replay = calibration_search(model, grid, frame, y, cv=2, checkpoint_path=path)
+    assert first.report["candidates"] == replay.report["candidates"]
+    assert len(replay.report["final_fit_attempts"]) == 2
+    for result in (first, replay):
+        assert not result.report["is_fallback"]
+        assert result.report["refit_input_container"] == "named_numeric_frame"
+        candidate = result.report["candidates"][0]
+        assert candidate["valid"]
+        assert [f["status"] for f in candidate["folds"]] == ["valid", "valid"]
+        for fitted in (result, result.estimator):
+            observed = evaluate_classifier(fitted, frame, y)
+            np.testing.assert_array_equal(observed["predictions"]["predicted_labels"], y)
+            with pytest.raises(ValueError, match="[Ff]eature names"):
+                evaluate_classifier(fitted, frame.iloc[:, ::-1], y)
+    saved = path.read_bytes()
+    renamed = frame.set_axis(["right", "left"], axis="columns")
+    with pytest.raises(ValueError, match="incompatible"):
+        calibration_search(model, grid, renamed, y, cv=2, checkpoint_path=path)
+    assert path.read_bytes() == saved
+
+
+def test_numpy_passthrough_can_win_without_passing_names_through_an_active_transform(binary_table):
+    frame, y = binary_table
+    cols = ColumnTransformer([("use", "passthrough", ["left", "right"])], remainder=np.str_("drop"))
+    model = Pipeline([("skip", StandardScaler()), ("cols", cols), ("head", LogisticRegression(random_state=0))])
+    grid = [
+        {"skip": [StandardScaler()]},
+        {"skip": ["passthrough"], "head": [DummyClassifier(strategy="most_frequent", random_state=0)]},
+        {"skip": np.array(["passthrough"])},
+    ]
+    result = calibration_search(model, grid, frame, y, cv=2)
+    failed, dummy, winner = result.report["candidates"]
+    assert not failed["valid"] and all(f["status"] != "valid" for f in failed["folds"])
+    assert dummy["valid"] and winner["valid"]
+    assert isinstance(result.estimator.named_steps["head"], LogisticRegression)
+    np.testing.assert_array_equal(result.estimator.predict(frame), y)
+
+
+def test_numpy_passthrough_does_not_expose_names_to_positional_callbacks(binary_table):
+    frame, y = binary_table
+    model = Pipeline([("skip", StandardScaler()), ("head", ArrayClassifier())])
+    result = calibration_search(model, {"skip": np.array(["passthrough"])}, frame, y, cv=2)
+    assert not result.report["is_fallback"]
+    assert result.report["refit_input_container"] == "positional_array"
+    np.testing.assert_array_equal(evaluate_classifier(result, frame, y)["predictions"]["predicted_labels"], y)
+
+
+@pytest.mark.parametrize("numpy_grid", [False, True])
+def test_named_imputer_grid_preserves_columns(binary_table, numpy_grid, tmp_path):
+    frame, y = binary_table
+    cols = ColumnTransformer([("impute", SimpleImputer(), ["left", "right"])])
+    model = Pipeline([("cols", cols), ("head", LogisticRegression(random_state=0))])
+    strategies = ["mean", "median", "most_frequent", "constant"]
+    grid = {"cols__impute__strategy": np.array(strategies) if numpy_grid else strategies}
+    for _ in range(2):
+        result = calibration_search(model, grid, frame, y, cv=2, checkpoint_path=tmp_path / "impute.json")
+        assert not result.report["is_fallback"]
+        assert result.report["refit_input_container"] == "named_numeric_frame"
+        assert all(item["valid"] for item in result.report["candidates"])
+        np.testing.assert_array_equal(result.estimator.predict(frame), y)
+        with pytest.raises(ValueError, match="[Ff]eature names"):
+            evaluate_classifier(result, frame.iloc[:, ::-1], y)
+
+
+def test_callable_imputation_strategy_keeps_positional_input(binary_table):
+    frame, y = binary_table
+    model = make_pipeline(SimpleImputer(strategy=np.mean), LogisticRegression(random_state=0))
+    result = calibration_search(model, {}, frame, y, cv=2)
+    assert not result.report["is_fallback"]
+    assert result.report["refit_input_container"] == "positional_array"

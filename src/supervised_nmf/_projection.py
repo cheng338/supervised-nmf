@@ -574,10 +574,18 @@ def _project_block(design, rows, solver, maxiter, batch_size, native_threads):
                             batch_size=batch_size)
 
 
+def _sensitive_pair_block(design, rows, solver, maxiter, batch_size, native_threads):
+    with shared_state_guard(), _native_controller().limit(limits=native_threads):
+        return project_nnls(design, rows, solver=solver, maxiter=maxiter,
+                            batch_size=batch_size, _sensitive_pair=True)
+
+
+_STANDARD_PAIR_BLOCK = _sensitive_pair_block
 _QR_STANDARD_BLOCK = _project_block
 _STANDARD_SHARED_BLOCK = _project_shared_block
 _STANDARD_PROJECT_NNLS = project_nnls
 _STANDARD_SCIPY_NNLS = _scipy.optimize.nnls
+_STANDARD_SCIPY_LSQ_LINEAR = _scipy.optimize.lsq_linear
 _STANDARD_INTEGERS = (int, np.int8, np.int16, np.int32, np.int64, np.uint8,
                       np.uint16, np.uint32, np.uint64, np.longlong, np.ulonglong)
 _MAPPED_OFFSET_SCALARS = (np.bool_,) + tuple(np.dtype(code).type for code in np.typecodes["AllInteger"])
@@ -717,9 +725,9 @@ def _projection_storage(array):
 
 def _observable_projection_job(block, args, kwargs, *, in_worker, prepare_mapped=True):
     """Return eligible numerical arguments, or False when transport is unverified."""
-    if (not (block is _QR_STANDARD_BLOCK or block is _STANDARD_SHARED_BLOCK)
+    if (not (block is _QR_STANDARD_BLOCK or block is _STANDARD_SHARED_BLOCK or block is _STANDARD_PAIR_BLOCK)
             or project_nnls is not _STANDARD_PROJECT_NNLS or kwargs
-            or len(args) != (6 if block is _QR_STANDARD_BLOCK else 7)):
+            or len(args) != (7 if block is _STANDARD_SHARED_BLOCK else 6)):
         return False
     design, rows, solver, maxiter, batch_size, native_threads = args[:6]
     # NumPy may invoke an application callback or logger on a floating-point
@@ -728,7 +736,8 @@ def _observable_projection_job(block, args, kwargs, *, in_worker, prepare_mapped
     if in_worker and any(mode in ("call", "log") for mode in np.geterr().values()):
         return False
     from . import _nnls
-    if (_nnls.nnls is not _STANDARD_SCIPY_NNLS or _native_controller is not _QR_NATIVE_CONTROLLER
+    if (_nnls.nnls is not _STANDARD_SCIPY_NNLS or _nnls.lsq_linear is not _STANDARD_SCIPY_LSQ_LINEAR
+            or _native_controller is not _QR_NATIVE_CONTROLLER
             or ThreadpoolController is not _QR_CONTROLLER):
         return False
     if (type(solver) is not str and type(solver) is not np.str_
@@ -817,13 +826,13 @@ def _observable_projection_job(block, args, kwargs, *, in_worker, prepare_mapped
 _STOCK_JOB_QUALIFICATION = _observable_projection_job
 
 
-def _attach_search_pool(parallel, design, rows, solver, maxiter, batch_size, native_threads, payload):
+def _attach_search_pool(parallel, design, rows, solver, maxiter, batch_size, native_threads, payload, block):
     if (not projection_pool_active() or type(parallel) is not _STOCK_PARALLEL or delayed is not _STOCK_DELAYED
             or _observable_projection_job is not _STOCK_JOB_QUALIFICATION):
         return False
     args = (design, rows, solver, maxiter, batch_size, native_threads)
-    block = _project_block if payload is None else _project_shared_block
     if payload is not None:
+        block = _project_shared_block
         args += (payload,)
     # Inspect whole arrays without copying mappings. Individual slices and their
     # actual serializers still have to qualify when Joblib sends each batch.
@@ -835,9 +844,10 @@ def _attach_search_pool(parallel, design, rows, solver, maxiter, batch_size, nat
     return eligible and attach_projection_pool(parallel)
 
 
-def _dispatch_batch_size(design, rows, solver, maxiter, block_size, n_blocks, workers):
+def _dispatch_batch_size(design, rows, solver, maxiter, block_size, n_blocks, workers, *, block=None):
     """Let Joblib group cheap tasks without changing their numerical blocks."""
     if (block_size > 16 or n_blocks < 8 * workers or _project_block is not _QR_STANDARD_BLOCK
+            or (block is not None and block is not _QR_STANDARD_BLOCK and block is not _STANDARD_PAIR_BLOCK)
             or type(solver) is not str or solver == "qr"
             or (maxiter is not None and type(maxiter) is not int)):
         return 1
@@ -863,7 +873,7 @@ def _dispatch_batch_size(design, rows, solver, maxiter, block_size, n_blocks, wo
 
 
 def project_rows(design, rows, *, solver, workers, batch_size, native_threads, maxiter,
-                 _qr_owner=None, _qr_owned=False, _counts=None):
+                 _qr_owner=None, _qr_owned=False, _counts=None, _sensitive_pair=False):
     """Return ordered coordinates, using processes only for large batches.
 
 Repeated calls with compatible controls reuse loky workers automatically.
@@ -874,6 +884,7 @@ serialization. A first call still pays process startup cost.
     worker_type, batch_type, native_type = type(workers), type(batch_size), type(native_threads)
     workers, batch_size, native_threads = validate_projection_parameters(
         solver, workers, batch_size, native_threads, _counts=_counts)
+    block = _sensitive_pair_block if _sensitive_pair else _project_block
     if workers == 1 or len(rows) < max(512, 2 * batch_size):
         if (_project_block is _QR_STANDARD_BLOCK and type(solver) is str and solver == "qr"
                 and type(_qr_owner) is np.ndarray
@@ -885,7 +896,7 @@ serialization. A first call still pays process startup cost.
                 and _qr_mkl_controller() is not None):
             return _project_weak_block(design, rows, solver, maxiter, batch_size,
                                        native_threads, _qr_owner, _qr_owned)
-        return _project_block(design, rows, solver, maxiter, batch_size, native_threads)
+        return block(design, rows, solver, maxiter, batch_size, native_threads)
     spans = range(0, len(rows), batch_size)
     count = min(workers, len(spans))
     payload = None
@@ -913,18 +924,18 @@ serialization. A first call still pays process startup cost.
             parent_entry, payload = _qr_parent_payload(
                 design, native_threads, previous_entry, not one_wave)
     with parallel_config(backend="loky", inner_max_num_threads=native_threads):
-        dispatch_batch = _dispatch_batch_size(design, rows, solver, maxiter, batch_size, len(spans), count)
+        dispatch_batch = _dispatch_batch_size(design, rows, solver, maxiter, batch_size, len(spans), count, block=block)
         parallel = Parallel(n_jobs=count, batch_size=dispatch_batch, max_nbytes="1M",
                             mmap_mode="r", pre_dispatch="2*n_jobs")
         jobs = (
             (delayed(_project_shared_block)(design, rows[start:start + batch_size],
                  solver, maxiter, batch_size, native_threads, payload)
              if payload is not None else
-             delayed(_project_block)(design, rows[start:start + batch_size],
+             delayed(block)(design, rows[start:start + batch_size],
                  solver, maxiter, batch_size, native_threads))
             for start in spans
         )
-        attached = _attach_search_pool(parallel, design, rows, solver, maxiter, batch_size, native_threads, payload)
+        attached = _attach_search_pool(parallel, design, rows, solver, maxiter, batch_size, native_threads, payload, block)
         try:
             chunks = _run_projection_jobs(parallel, jobs)
         finally:

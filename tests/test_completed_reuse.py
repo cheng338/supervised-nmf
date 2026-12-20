@@ -428,21 +428,46 @@ def test_invalid_grid_hint_preserves_authoritative_invalid_data_precedence(tmp_p
     inactive_threads()
 
 
-def test_tiny_saved_scores_defer_without_changing_strict_underflow(monkeypatch, completed):
+def test_bad_prediction_entry_precedes_quiet_score_deferral(monkeypatch, completed):
     directories, _, describe, invoke, X, y = completed
+    path = sorted((directories[1] / "folds").glob("*.json"))[0]
+    record = study._read_receipt(path)
+    first, second = (record["neighbors"][k] for k in ("1", "3"))
+    first["score"] = first["accuracy"] = 1e-200
+    second["neighbor_prediction_started"] = 1
+    study._write_receipt(path, record)
+    before = [committed(d) for d in directories]
+    monkeypatch.setattr(study, "_run_representation_fold", lambda *a, **k: pytest.fail("new fit"))
+    with pytest.raises(ValueError, match="prediction entry"):
+        reuse._try_completed([0, 1], 1, describe=describe, invoke=invoke)
+    with pytest.raises(ValueError, match="prediction entry"):
+        study.calibration_knn_grid(KNeighborsClassifier(n_jobs=1), {"n_neighbors": [1, 3]}, X, y,
+                                   cv=3, seed=17, threads=1, checkpoint_dir=directories[1])
+    assert [committed(d) for d in directories] == before
+    inactive_threads()
+
+
+@pytest.mark.parametrize("match_metric", [False, True])
+def test_tiny_saved_scores_defer_then_fail_before_strict_underflow(monkeypatch, completed, match_metric):
+    directories, _, describe, invoke, X, y = completed
+    monkeypatch.setattr(study, "_run_representation_fold", lambda *a, **k: pytest.fail("new fit"))
     for index, path in enumerate(sorted((directories[1] / "folds").glob("*.json"))):
         record = study._read_receipt(path)
-        record["neighbors"]["1"]["score"] = 1e-200 if index == 1 else 0.0
+        head = record["neighbors"]["1"]
+        head["score"] = 1e-200 if index == 1 else 0.0
+        if match_metric:
+            head["accuracy"] = head["score"]
         study._write_receipt(path, record)
     before = [committed(d) for d in directories]
     original = np.geterr()
-    with np.errstate(all="raise"):
+    with np.errstate(all="raise"), warnings.catch_warnings():
+        warnings.simplefilter("error")
         strict = np.geterr()
         assert reuse._try_completed([0, 1], 1, describe=describe, invoke=invoke) is None
         assert np.geterr() == strict
-        # The original worker remains authoritative for a checksum-valid record
-        # outside the quiet eligibility. Its direct strict behavior is retained.
-        with pytest.raises(FloatingPointError, match="underflow"):
+        # Ten validation rows cannot produce a positive accuracy below 0.1.
+        # Direct replay must reject the score before computing the variance.
+        with pytest.raises(ValueError, match="impossible" if match_metric else "score"):
             study.calibration_knn_grid(KNeighborsClassifier(n_jobs=1), {"n_neighbors": [1, 3]}, X, y,
                                        cv=3, seed=17, threads=1, checkpoint_dir=directories[1])
         assert np.geterr() == strict

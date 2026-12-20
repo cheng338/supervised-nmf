@@ -24,6 +24,7 @@ from ._calibration_parameters import (
     _refinement_key, _string_items,
 )
 from ._svm_quality import _MAX_STEPS, qualification_warning, repair_budget
+from ._svm_tall import tall_design, validate_tall
 from ._svm_wide import validate_wide, wide_eligible
 
 
@@ -93,8 +94,12 @@ def _may_need_balanced_hits(score, a, b):
     return targets * (common + 1) > _BALANCED_HIT_SEARCH_LIMIT
 
 
-def _possible_balanced_score(score, a, b):
-    """Return True for a scorer witness, False for impossibility, or None at the search limit."""
+def _possible_balanced_score(score, a, b, *, exhaustive=False):
+    """Return True for a witness, False for impossibility, or None at the archive limit.
+
+    Only exhaust the hit pairs for class counts computed from live validation
+    rows. Keep the search bounded for counts supplied by a saved report.
+    """
     if score in (0, 0.5, 1):
         return True
     if not _between_nontrivial_scores(score, max(a, b)):
@@ -120,8 +125,9 @@ def _possible_balanced_score(score, a, b):
     # Find bounded integer solutions of hits_a * step_a + hits_b * step_b
     # == target. Coprime steps give one residue for hits_a.
     inverse = pow(step_a, -1, step_b)
-    remaining = _BALANCED_HIT_SEARCH_LIMIT
-    for target in targets[:_BALANCED_HIT_SEARCH_LIMIT]:
+    limit = None if exhaustive else _BALANCED_HIT_SEARCH_LIMIT
+    remaining = limit
+    for target in targets[:limit]:
         residue = (target * inverse) % step_b
         minimum = max(0, -((step_b * b - target) // step_a))
         maximum = min(a, target // step_a)
@@ -132,10 +138,18 @@ def _possible_balanced_score(score, a, b):
             if solutions and target / denominator == score:
                 return True
             continue
-        for hits_a in solutions[:remaining]:
+        candidates = solutions[:remaining]
+        if exhaustive and len(solutions) > 4096:
+            # On large live folds, rounding can put the first witness far
+            # from either end. Try a few interior pairs before the full scan.
+            interior = (solutions[k * (len(solutions) - 1) // 16] for k in range(1, 16))
+            candidates = chain(solutions[:8], interior, solutions[8:])
+        for hits_a in candidates:
             hits_b = (target - hits_a * step_a) // step_b
             if (hits_a / a + hits_b / b) / 2 == score:
                 return True
+        if remaining is None:
+            continue
         if len(solutions) > remaining:
             # Double rounding can vary as the same total is split between
             # the two classes. Also sample the full unexamined interval.
@@ -150,7 +164,7 @@ def _possible_balanced_score(score, a, b):
                 return False
             return None
         remaining -= len(solutions)
-    return None if targets.stop - targets.start > _BALANCED_HIT_SEARCH_LIMIT else False
+    return None if limit is not None and targets.stop - targets.start > limit else False
 
 
 _EXTRA_LABEL_WARNING = "y_pred contains classes not in y_true"
@@ -1454,6 +1468,11 @@ def _balanced_fold_scores(fold, report, estimator, declaration, scores, extra_la
         and w.get("is_convergence_warning", False) is False for w in warnings[:end]
     ):
         extra_label_scores[index].add(score)
+    elif scores is None:
+        # Partial replay already has both validation class counts. An
+        # ordinary score needs no joint search over unknown supports.
+        _require_score_support(_possible_balanced_score(score, *identity["validation_class_counts"][index]),
+                               "Balanced accuracy is impossible for the validation fold.")
     else:
         scores[index].add(score)
 
@@ -1552,7 +1571,9 @@ _RANK_TRANSFORMS = (_NMF_CLASSIFIER, "supervised_nmf.decomposition.FeatureSPA",
                     "sklearn.decomposition._pca.PCA")
 _TRACKED_HEADS = {"supervised_nmf.evaluation._TrackedLogisticRegression", _TRACKED_SVM}
 _SVM_POLICIES = ("direct", "recover")
-_SVM_EVIDENCE_VERSION = 3
+_SVM_EVIDENCE_VERSION = 5
+_SVM_TALL_VERSIONS = (4, _SVM_EVIDENCE_VERSION)
+_SVM_DIMENSION_VERSIONS = (3, *_SVM_TALL_VERSIONS)
 _SVM_HEAD_FIELDS = frozenset(("svm_diagnostics", "svm_input_width", "svm_max_iter", "svm_positive_rows"))
 _SVM_FIT_FIELDS = frozenset(("svm_fit_warning_stop", "svm_prefix_fits", "rejected_svm_fit"))
 
@@ -1720,7 +1741,7 @@ def _repair_rows(weights, total, counts, labels, sklearn_version, version):
             return (total,)
         keys = _weight_keys(labels, sklearn_version) if counts else None
         if (keys is not None and all(flag is not None for _, flag in items)
-                and (version == _SVM_EVIDENCE_VERSION
+                and (version in _SVM_DIMENSION_VERSIONS
                      or all(key["kind"] in ("str", "float", "int", "bool") for key, _ in items))):
             known = {_weight_mapping_key(key, keys): flag for key, flag in items}
             if None not in known and (known.keys() <= set(keys) or set(keys) <= known.keys()):
@@ -1757,7 +1778,11 @@ def _check_svm_repair(info, expected, possible_rows, width, cap, version, arithm
                 or width is not None and columns-width not in biases
                 or columns <= (intercept or 0)):
             raise ValueError("SVM repair dimensions contradict the declared head.")
-        if version == _SVM_EVIDENCE_VERSION and wide_eligible(rows, columns):
+        if version in _SVM_TALL_VERSIONS and tall_design(rows, columns):
+            validate_tall(repair, rows, columns, _literal_iteration_limit(cap) - native, arithmetic_failure,
+                          sensitive="sensitivity" in info["triggers"], bias=columns > width, legacy=version == 4)
+            return
+        if version in _SVM_DIMENSION_VERSIONS and wide_eligible(rows, columns):
             if repair["method"] != "active_set_lsqr":
                 raise ValueError("SVM repair method disagrees with the wide design.")
             inner = validate_wide(repair, rows, columns, remaining=_literal_iteration_limit(cap) - native,
@@ -1824,7 +1849,7 @@ def _check_svm_head(diagnostics, identity, expected, training_rows, counts=None,
         indices = diagnostics["selected_feature_indices"]
         if type(indices) is not list or len(indices) != width:
             raise ValueError("SVM input width disagrees with screening.")
-    if version == _SVM_EVIDENCE_VERSION:
+    if version in _SVM_DIMENSION_VERSIONS:
         # A transform can hide the terminal width, and a NumPy cap can
         # have only a digest in the declaration. Bind both fitted values
         # before checking the solver, remaining iterations and work.
@@ -1874,7 +1899,7 @@ def _check_svm_head(diagnostics, identity, expected, training_rows, counts=None,
     if repair is not None:
         possible = _repair_rows(expected.weights, training_rows, counts, labels,
                                 identity.get("software", {}).get("scikit-learn"), version)
-        if version == _SVM_EVIDENCE_VERSION:
+        if version in _SVM_DIMENSION_VERSIONS:
             retained = diagnostics["svm_positive_rows"]
             if type(retained) is not int or retained not in possible:
                 raise ValueError("SVM retained rows disagree with the training weights.")
@@ -1885,7 +1910,7 @@ def _check_svm_head(diagnostics, identity, expected, training_rows, counts=None,
             or diagnostics[prefix + "converged"] is not (not messages)
             or bool(messages) != (status in ("unqualified", "native_warning"))
             or status == "unqualified" and messages[-1] != qualification_warning(triggers, legacy=version in (None, 1))
-            or version == _SVM_EVIDENCE_VERSION and status == "unqualified" and len(messages) != 1
+            or version in _SVM_DIMENSION_VERSIONS and status == "unqualified" and len(messages) != 1
             or status == "native_warning" and any(m.startswith("Linear SVM fit not qualified: ") for m in messages)
             or triggers == ["iteration_limit"] and
             "Liblinear failed to converge, increase the number of iterations." not in messages):
@@ -1896,7 +1921,7 @@ def _check_svm_head(diagnostics, identity, expected, training_rows, counts=None,
 def _check_svm_fit(row, identity, expected, training_rows, counts, labels):
     """Bind each stock SVM to its training warnings before using a fold or refit."""
     diagnostics = row.get("diagnostics", {})
-    if identity.get("svm_evidence_version") == _SVM_EVIDENCE_VERSION:
+    if identity.get("svm_evidence_version") in _SVM_DIMENSION_VERSIONS:
         if (not expected and not _SVM_FIT_FIELDS.isdisjoint(row)
                 or "" not in (expected or {}) and not _SVM_HEAD_FIELDS.isdisjoint(diagnostics)):
             raise ValueError("Unexpected SVM evidence without a declared fit.")
@@ -2052,7 +2077,56 @@ def _checked_candidate_grid(report):
     return estimator, grid
 
 
+def _check_knn_identity(identity, estimator, grid):
+    """Read the archived constructor and overrides for this policy."""
+    if identity["estimator"] != _NMF_CLASSIFIER or estimator.get("kind") != "estimator":
+        return
+    base = _string_items(estimator["parameters"])
+    if base is None:
+        return
+    requested = set()
+    checked = []
+    for index, entry in enumerate(grid["items"]):
+        params = base.copy()
+        for key, value in entry["items"]:
+            name = _text_choice(key, base)
+            if name is not None:
+                params[name] = value
+        policy = (_text_choice(params["knn_policy"], ("stock", "checked", "auto"))
+                  if "knn_policy" in params and params["knn_policy"]["kind"] != "none" else "stock")
+        head = _text_choice(params.get("classifier", {"kind": "str", "value": "knn"}), ("knn", "linear_svm", "logistic"))
+        if policy == "auto":
+            policy = "checked" if head == "knn" else "stock"
+        if policy == "checked":
+            checked.append(index)
+        if "knn_backend" in params:
+            raise ValueError("Unexpected KNN backend declaration.")
+        if head == "knn" or policy != "stock":
+            requested.add(policy)
+    decision = identity.get("knn_decision")
+    if requested <= {"stock"} and decision is None:
+        return
+    if (type(decision) is not dict or requested != {"checked"}
+            or decision.get("backend") != "portable"):
+        raise ValueError("KNN decision disagrees with the archived calibration grid.")
+    indices = decision.get("checked_indices")
+    if len(checked) != len(grid["items"]):
+        if _json_digest(indices) != _json_digest(checked):
+            raise ValueError("Checked KNN candidate indices disagree with the archived grid.")
+    elif "checked_indices" in decision:
+        raise ValueError("Unexpected checked KNN candidate indices.")
+    sources = identity["source_sha256"]
+    names = ("_knn_policy.py", "_knn_preflight.py", "_checked.py", "_checked_math.py", "_checked_index.py", "_neighbors.py")
+    if decision.get("implementation") != {k: sources[k] for k in names}:
+        raise ValueError("Inconsistent checked KNN sources.")
+    if "companion" in decision:
+        raise ValueError("Unexpected native evidence for a portable search.")
+
+
 def _validate_outcomes(report):
+    from ._knn_policy import check_decision_records
+
+    check_decision_records(report)
     identity = report["identity"]
     if "fold_evidence_version" in identity and (type(identity["fold_evidence_version"]) is not int
                                                 or not 1 <= identity["fold_evidence_version"] <= 6):
@@ -2071,6 +2145,7 @@ def _validate_outcomes(report):
             raise ValueError("Balanced accuracy is missing its target label-cache observations.")
     other = "balanced_accuracy" if scoring == "accuracy" else "accuracy"
     estimator, grid = _checked_candidate_grid(report)
+    _check_knn_identity(identity, estimator, grid)
     candidates = report["candidates"]
     if identity.get("fold_evidence_version", 0) >= 5:
         recorded_modes = _recorded_inactive_modes(report, estimator, grid["items"])
@@ -3546,13 +3621,16 @@ def _check_coverage_checkpoint_contents(report, *, checked_outcomes=False):
     identity = report["identity"]
     candidates, attempts = report["candidates"], report["final_fit_attempts"]
     pending = report.get("pending_final_fit")
+    if not checked_outcomes and "knn_decision" in identity:
+        estimator, grid = _checked_candidate_grid(report)
+        _check_knn_identity(identity, estimator, grid)
     svm_policy, svm_heads = _svm_grid(identity)
     if identity.get("svm_policy") != svm_policy:
         raise ValueError("Calibration SVM policy disagrees with the declared candidates.")
     if "svm_evidence_version" in identity and (not svm_heads or type(identity["svm_evidence_version"]) is not int
-                                                or identity["svm_evidence_version"] not in (1, 2, _SVM_EVIDENCE_VERSION)):
+                                                or identity["svm_evidence_version"] not in (1, 2, *_SVM_DIMENSION_VERSIONS)):
         raise ValueError("Unsupported SVM evidence version.")
-    if identity.get("svm_evidence_version") == _SVM_EVIDENCE_VERSION:
+    if identity.get("svm_evidence_version") in _SVM_DIMENSION_VERSIONS:
         raw_width = identity.get("svm_raw_input_width")
         if type(raw_width) is not int or not 1 <= raw_width <= sys.maxsize:
             raise ValueError("Invalid raw input width for SVM calibration.")
@@ -3562,7 +3640,7 @@ def _check_coverage_checkpoint_contents(report, *, checked_outcomes=False):
                                     or not _SVM_HEAD_FIELDS.isdisjoint(pending.get("diagnostics", {}))):
             raise ValueError("Pending refit cannot contain completed SVM evidence.")
     elif "svm_raw_input_width" in identity:
-        raise ValueError("Unexpected SVM calibration width without version 3 evidence.")
+        raise ValueError("Unexpected SVM calibration width in legacy evidence.")
     if svm_heads:
         totals, labels = report["class_counts"], report["class_labels"]
         validation = identity.get("validation_class_counts")
@@ -3685,6 +3763,18 @@ def _check_coverage_checkpoint_contents(report, *, checked_outcomes=False):
                 score = fold["score"]
                 if not _number(score) or not 0 <= score <= 1 or not _number(fold[scoring]) or score != fold[scoring]:
                     raise ValueError("Invalid calibration fold score or metric alias.")
+                if not checked_outcomes and identity.get("fold_evidence_version") == 6:
+                    # A resumed search can skip this fold before the completed
+                    # report reader checks its metric evidence.
+                    if scoring == "accuracy":
+                        size = len(identity["folds"][fold["fold"]][1])
+                        if not size or score != round(score * size) / size:
+                            raise ValueError("Fold accuracy is inconsistent with the validation sample count.")
+                    else:
+                        config = _string_items(identity["structural_configuration"])
+                        _balanced_fold_scores(fold, report, config["estimator"],
+                                              config["candidates"]["items"][index], None, None,
+                                              _fold_target_evidence(fold, identity))
             # CV-only loading checks the full solver and score evidence below.
             # A partial run also needs the recorded convergence decision before
             # it consumes a saved fold in preference to executing it again.

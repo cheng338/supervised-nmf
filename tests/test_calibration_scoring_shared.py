@@ -201,7 +201,7 @@ def test_shared_grid_warns_once_and_marks_inactive_cutoff_refinement(tmp_path):
     y = np.tile([0, 1], 12)
     with pytest.warns(UserWarning, match="Inactive screening grid") as caught:
         report = calibration_knn_grid(
-            NMFClassifier(screening="none", n_components=1, random_state=3),
+            NMFClassifier(knn_policy="stock", screening="none", n_components=1, random_state=3),
             {"score_threshold": [1, 2], "n_neighbors": [1]}, X, y, cv=2,
             checkpoint_dir=tmp_path / "inactive",
         )
